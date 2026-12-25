@@ -193,9 +193,9 @@ func gpt2ByteTokens() [256]string {
 }
 
 type tinyTensor struct {
-	name  string
-	dims  []uint64 // GGUF order: ne[0] first
-	data  []float32
+	name string
+	dims []uint64 // GGUF order: ne[0] first
+	data []float32
 }
 
 // writeTinyGGUF writes a llama-architecture model with one 16-wide

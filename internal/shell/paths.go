@@ -59,13 +59,13 @@ func (c Classifier) secret(w word) bool {
 		}
 	}
 	for _, base := range c.bases(t) {
-		if c.isSecret(c.canon(base)) {
+		if isSecret(canon(base)) {
 			return true
 		}
 		if w.glob {
 			matches, _ := filepath.Glob(base)
 			for _, m := range matches {
-				if c.isSecret(c.canon(m)) {
+				if isSecret(canon(m)) {
 					return true
 				}
 			}

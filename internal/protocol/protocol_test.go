@@ -299,7 +299,7 @@ func TestGrammarEmbedded(t *testing.T) {
 	for _, line := range strings.Split(g, "\n") {
 		trimmed := strings.TrimSpace(line)
 		switch {
-		case strings.HasPrefix(trimed, "#"):
+		case strings.HasPrefix(trimmed, "#"):
 			// comment
 		case strings.HasPrefix(trimmed, "//"):
 			t.Errorf("grammar uses a // comment, which llama.cpp rejects: %q", line)

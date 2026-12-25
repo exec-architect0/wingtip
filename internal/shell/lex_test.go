@@ -143,13 +143,13 @@ func TestLexWordExpansions(t *testing.T) {
 
 func TestLexQuoteRemoval(t *testing.T) {
 	cases := map[string]string{
-		`'$HOME'`:            "$HOME",
-		`"it's"`:             "it's",
-		`"a\"b"`:             `a"b`,
-		`"a\\b"`:             `a\b`,
-		`"a\qb"`:             `a\qb`,
-		"a\\b":               `a\b`,
-		`"x\<newline>y"`:     "xy",
+		`'$HOME'`:        "$HOME",
+		`"it's"`:         "it's",
+		`"a\"b"`:         `a"b`,
+		`"a\\b"`:         `a\b`,
+		`"a\qb"`:         `a\qb`,
+		"a\\b":           `a\b`,
+		`"x\<newline>y"`: "xy",
 	}
 	for in, want := range cases {
 		in = strings.ReplaceAll(in, `<newline>`, "\n")

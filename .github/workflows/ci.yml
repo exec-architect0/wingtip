@@ -13,14 +13,18 @@ jobs:
       - uses: actions/checkout@v5
       - uses: actions/setup-go@v6
         with: { go-version: '1.27' }
+      - run: go vet ./...
+      - run: go run honnef.co/go/tools/cmd/staticcheck@latest ./...
+      # last, and with the diff in the log: an unformatted file is a
+      # style slip and must not hide what vet and staticcheck found
       - name: gofmt
         run: |
           unformatted=$(gofmt -l .)
           if [ -n "$unformatted" ]; then
-            echo "not gofmt-clean:"; echo "$unformatted"; exit 1
+            echo "not gofmt-clean:"; echo "$unformatted"
+            gofmt -d . | head -400
+            exit 1
           fi
-      - run: go vet ./...
-      - run: go run honnef.co/go/tools/cmd/staticcheck@latest ./...
 
   test:
     runs-on: ubuntu-latest
@@ -76,3 +80,6 @@ jobs:
         run: go test -count=1 -timeout 45m -v -run TestRealLlamaServer ./internal/llamacpp/
         env:
           WINGTIP_TEST_LLAMA_DOWNLOAD: "1"
+          # the release lookup through the GitHub API is authenticated, so
+          # a shared runner IP cannot run out of anonymous requests
+          GH_TOKEN: ${{ github.token }}

@@ -24,10 +24,10 @@ type command struct {
 }
 
 type script struct {
-	cmds    []command
-	redirect bool      // an input redirection or a here-document
-	write    bool      // an output redirection to anything but /dev/null
-	other    bool      // a background job, a subshell or a process substitution
+	cmds     []command
+	redirect bool // an input redirection or a here-document
+	write    bool // an output redirection to anything but /dev/null
+	other    bool // a background job, a subshell or a process substitution
 }
 
 var errSyntax = errors.New("unterminated quote, escape or redirection")

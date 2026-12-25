@@ -248,7 +248,7 @@ func (c *Client) VerifyGrammar(ctx context.Context) error {
 	}
 	// 1. enforcement: a grammar that only allows the canary string
 	wr := c.wireRequest(Request{
-		Messages: []Message{UserText("Write one sentence about the weather.")},
+		Messages:  []Message{UserText("Write one sentence about the weather.")},
 		MaxTokens: 24,
 	})
 	wr.Grammar = CanaryGrammar
