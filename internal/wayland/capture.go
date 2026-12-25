@@ -2,9 +2,9 @@ package wayland
 
 import (
 	"context"
-	"os"
 	"fmt"
 	"image"
+	"os"
 	"sync"
 	"time"
 
@@ -15,10 +15,10 @@ import (
 type ScreencopyCapturer struct {
 	client *Client
 
-	mu      sync.Mutex
-	pool    *ShmPool
-	poolW   int
-	poolH   int
+	mu    sync.Mutex
+	pool  *ShmPool
+	poolW int
+	poolH int
 }
 
 // NewScreencopyCapturer wires the capturer.
@@ -42,11 +42,11 @@ func (s *ScreencopyCapturer) Capture(ctx context.Context) (*agent.Frame, error) 
 		format, width, height, stride uint32
 	}
 	var (
-		info      frameInfo
-		haveInfo  bool
-		failed    bool
-		ready     bool
-		yInvert   bool
+		info     frameInfo
+		haveInfo bool
+		failed   bool
+		ready    bool
+		yInvert  bool
 	)
 	cond := make(chan struct{}, 1)
 	frameID := conn.NewID()
@@ -191,9 +191,9 @@ func argbToRGBA(data []byte, w, h, stride int, yInvert bool) *image.RGBA {
 type ExtCopyCapturer struct {
 	client *Client
 
-	mu    sync.Mutex
-	pool  *ShmPool
-	sess  uint32
+	mu           sync.Mutex
+	pool         *ShmPool
+	sess         uint32
 	sessW, sessH uint32
 }
 
@@ -214,9 +214,9 @@ func (e *ExtCopyCapturer) Capture(ctx context.Context) (*agent.Frame, error) {
 	if e.sess == 0 {
 		sessID := conn.NewID()
 		var (
-			w, h  uint32
-			fmts  []uint32
-			done  bool
+			w, h uint32
+			fmts []uint32
+			done bool
 		)
 		cond := make(chan struct{}, 2)
 		conn.Register(sessID, "ext_image_copy_capture_session_v1", func(opcode uint16, r *Reader, _ []*os.File) {

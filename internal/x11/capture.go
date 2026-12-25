@@ -19,13 +19,13 @@ import (
 type Capturer struct {
 	conn *Conn
 
-	mu       sync.Mutex
-	shmID    int
-	shmBuf   []byte
-	shmLen   int
-	shmseg   shm.Seg
+	mu          sync.Mutex
+	shmID       int
+	shmBuf      []byte
+	shmLen      int
+	shmseg      shm.Seg
 	shmAttached bool
-	shmBroken bool
+	shmBroken   bool
 }
 
 // NewCapturer wires capture to the connection.

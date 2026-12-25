@@ -94,7 +94,7 @@ func (a *Actor) motion(x, y int) {
 	a.fake(xproto.MotionNotify, 0, int16(x), int16(y))
 }
 
-func (a *Actor) buttonPress(b byte)  { a.fake(xproto.ButtonPress, b, 0, 0) }
+func (a *Actor) buttonPress(b byte)   { a.fake(xproto.ButtonPress, b, 0, 0) }
 func (a *Actor) buttonRelease(b byte) { a.fake(xproto.ButtonRelease, b, 0, 0) }
 func (a *Actor) keyPress(code xproto.Keycode) {
 	a.fake(xproto.KeyPress, byte(code), 0, 0)
@@ -328,7 +328,7 @@ func isModifier(s string) bool {
 
 var modifierKeysyms = map[string]uint32{
 	"ctrl": keysymControlL, "control": keysymControlL,
-	"alt": keysymAltL,
+	"alt":   keysymAltL,
 	"shift": keysymShift,
 	"super": keysymSuperL, "win": keysymSuperL, "windows": keysymSuperL,
 	"meta": keysymMetaL,
@@ -351,11 +351,11 @@ func releaseModifier(a *Actor, sym uint32) {
 // --- keysym tables -------------------------------------------------------
 
 const (
-	keysymShift   = 0xffe1 // Shift_L
+	keysymShift    = 0xffe1 // Shift_L
 	keysymControlL = 0xffe3
-	keysymAltL    = 0xffe9
-	keysymMetaL   = 0xffe7
-	keysymSuperL  = 0xffeb
+	keysymAltL     = 0xffe9
+	keysymMetaL    = 0xffe7
+	keysymSuperL   = 0xffeb
 )
 
 // namedKeysyms maps special key names to keysyms.

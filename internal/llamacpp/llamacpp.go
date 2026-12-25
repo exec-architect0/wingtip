@@ -27,13 +27,13 @@ type Spec struct {
 	MMProj   string // mmproj in the repo (optional)
 	Lora     string // optional LoRA adapter
 
-	ModelURL   string // direct fallback
-	MMProjURL  string
+	ModelURL  string // direct fallback
+	MMProjURL string
 
-	Quant    string
-	Port     int    // 0 = auto
-	Context  int    // default 16384 (the 8 GB laptop sanity baseline)
-	Threads  int
+	Quant     string
+	Port      int // 0 = auto
+	Context   int // default 16384 (the 8 GB laptop sanity baseline)
+	Threads   int
 	GPULayers int
 }
 

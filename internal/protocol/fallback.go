@@ -1,9 +1,9 @@
 package protocol
 
 import (
-        "fmt"
-        "regexp"
-        "strings"
+	"fmt"
+	"regexp"
+	"strings"
 )
 
 // Fallback parsing for cloud endpoints without grammar enforcement.
@@ -19,34 +19,34 @@ var spaces = regexp.MustCompile(`\s+`)
 // quoted speech exists, the result is a pure-speech message with nil
 // action.
 func ParseFallback(raw string) (Message, error) {
-        clean := strings.ReplaceAll(raw, "```", "")
-        // Speech lines: quoted runs appearing before the verb.
-        verbLoc := verbLine.FindStringSubmatchIndex(clean)
-        head := clean
-        if verbLoc != nil {
-                head = clean[:verbLoc[0]]
-        }
-        var speech []string
-        for _, m := range sayRe.FindAllStringSubmatchIndex(head, -1) {
-                if t := clean[m[2]:m[3]]; t != "" {
-                        speech = append(speech, t)
-                }
-        }
+	clean := strings.ReplaceAll(raw, "```", "")
+	// Speech lines: quoted runs appearing before the verb.
+	verbLoc := verbLine.FindStringSubmatchIndex(clean)
+	head := clean
+	if verbLoc != nil {
+		head = clean[:verbLoc[0]]
+	}
+	var speech []string
+	for _, m := range sayRe.FindAllStringSubmatchIndex(head, -1) {
+		if t := clean[m[2]:m[3]]; t != "" {
+			speech = append(speech, t)
+		}
+	}
 
-        if verbLoc == nil {
-                if len(speech) > 0 {
-                        return Message{Speech: speech, Raw: raw}, nil
-                }
-                return Message{}, fmt.Errorf("no action or speech in response")
-        }
+	if verbLoc == nil {
+		if len(speech) > 0 {
+			return Message{Speech: speech, Raw: raw}, nil
+		}
+		return Message{}, fmt.Errorf("no action or speech in response")
+	}
 
-        line := strings.TrimSpace(clean[verbLoc[2]:verbLoc[3]])
-        line = spaces.ReplaceAllString(line, " ")
-        act, _, err := parseAction(line)
-        if err != nil {
-                return Message{}, err
-        }
-        return Message{Speech: speech, Action: act, Raw: raw}, nil
+	line := strings.TrimSpace(clean[verbLoc[2]:verbLoc[3]])
+	line = spaces.ReplaceAllString(line, " ")
+	act, _, err := parseAction(line)
+	if err != nil {
+		return Message{}, err
+	}
+	return Message{Speech: speech, Action: act, Raw: raw}, nil
 }
 
 // Canonical renders a Message back to canonical wire form (speech lines

@@ -23,7 +23,7 @@ type Event struct {
 	Time  time.Time
 	Type  uint16 // EV_KEY etc.
 	Code  uint16 // key/button code
-	Value int32 // 1 = down, 0 = up, 2 = repeat
+	Value int32  // 1 = down, 0 = up, 2 = repeat
 }
 
 // HumanInput reports whether the event is actual user activity (key or
@@ -169,27 +169,27 @@ type Uinput struct {
 
 // linux/input-event-codes.h + uinput.h constants.
 const (
-	evSyn     = 0x00
-	evKey     = 0x01
-	evRel     = 0x02
-	evAbs     = 0x03
-	keyEsc     = 1
-	keyEnter   = 28
-	keyTab     = 15
-	keySpace   = 57
-	keyLeftCtrl = 29
+	evSyn        = 0x00
+	evKey        = 0x01
+	evRel        = 0x02
+	evAbs        = 0x03
+	keyEsc       = 1
+	keyEnter     = 28
+	keyTab       = 15
+	keySpace     = 57
+	keyLeftCtrl  = 29
 	keyLeftShift = 42
-	keyLeftAlt = 56
-	keyLeftMeta = 125
-	btnLeft    = 0x110
-	btnRight   = 0x111
-	btnMiddle  = 0x112
-	btnTouch   = 0x14a
-	relX       = 0x00
-	relY       = 0x01
-	relWheel   = 0x08
-	absX       = 0x00
-	absY       = 0x01
+	keyLeftAlt   = 56
+	keyLeftMeta  = 125
+	btnLeft      = 0x110
+	btnRight     = 0x111
+	btnMiddle    = 0x112
+	btnTouch     = 0x14a
+	relX         = 0x00
+	relY         = 0x01
+	relWheel     = 0x08
+	absX         = 0x00
+	absY         = 0x01
 
 	// uinput ioctls (from linux/uinput.h)
 	uiSetEvbit   = 0x40045564
@@ -217,23 +217,37 @@ func OpenUinput() (*Uinput, error) {
 	}
 	u := &Uinput{fd: fd}
 	// capabilities
-	if err := ioctl3(fd, uiSetEvbit, uintptr(evSyn)); err != nil { return nil, err }
-	if err := ioctl3(fd, uiSetEvbit, uintptr(evKey)); err != nil { return nil, err }
-	if err := ioctl3(fd, uiSetEvbit, uintptr(evRel)); err != nil { return nil, err }
-	if err := ioctl3(fd, uiSetEvbit, uintptr(evAbs)); err != nil { return nil, err }
+	if err := ioctl3(fd, uiSetEvbit, uintptr(evSyn)); err != nil {
+		return nil, err
+	}
+	if err := ioctl3(fd, uiSetEvbit, uintptr(evKey)); err != nil {
+		return nil, err
+	}
+	if err := ioctl3(fd, uiSetEvbit, uintptr(evRel)); err != nil {
+		return nil, err
+	}
+	if err := ioctl3(fd, uiSetEvbit, uintptr(evAbs)); err != nil {
+		return nil, err
+	}
 	for _, code := range []int{keyEsc, keyEnter, keyTab, keySpace, keyLeftCtrl, keyLeftShift, keyLeftAlt, keyLeftMeta,
 		btnLeft, btnRight, btnMiddle} {
-		if err := ioctl3(fd, uiSetKeybit, uintptr(code)); err != nil { return nil, err }
+		if err := ioctl3(fd, uiSetKeybit, uintptr(code)); err != nil {
+			return nil, err
+		}
 	}
 	for _, code := range []int{relX, relY, relWheel} {
-		if err := ioctl3(fd, uiSetRelbit, uintptr(code)); err != nil { return nil, err }
+		if err := ioctl3(fd, uiSetRelbit, uintptr(code)); err != nil {
+			return nil, err
+		}
 	}
 	for _, code := range []int{absX, absY} {
-		if err := ioctl3(fd, uiSetAbsbit, uintptr(code)); err != nil { return nil, err }
+		if err := ioctl3(fd, uiSetAbsbit, uintptr(code)); err != nil {
+			return nil, err
+		}
 		// uinput_abs_setup: code u16 + absinfo (value,min,max,fuzz,flat,res 6×i32)
 		setup := make([]byte, 2+24)
 		binary.LittleEndian.PutUint16(setup[0:2], uint16(code))
-		binary.LittleEndian.PutUint32(setup[6:10], 0)  // min
+		binary.LittleEndian.PutUint32(setup[6:10], 0)     // min
 		binary.LittleEndian.PutUint32(setup[10:14], 1000) // max
 		if err := ioctl3(fd, uiAbsSetup, uintptr(unsafe.Pointer(&setup[0]))); err != nil {
 			return nil, fmt.Errorf("uinput: abs setup: %w", err)
@@ -382,7 +396,7 @@ func runeToKeyCode(r rune) (uint16, bool, bool) {
 		return keyTab, false, true
 	}
 	specials := map[rune]struct {
-		code uint16
+		code  uint16
 		shift bool
 	}{
 		'!': {2, true}, '@': {3, true}, '#': {4, true}, '$': {5, true},

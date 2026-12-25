@@ -46,7 +46,7 @@ type recSpeaker struct {
 func (s *recSpeaker) Say(line string)             { s.said = append(s.said, line) }
 func (s *recSpeaker) SayUrgent(line string)       { s.urg = append(s.urg, line) }
 func (s *recSpeaker) InterruptAndSay(line string) { s.intr = append(s.intr, line) }
-func (s *recSpeaker) StopSpeaking()              { s.stop++ }
+func (s *recSpeaker) StopSpeaking()               { s.stop++ }
 
 // TestFullStackX11 drives the whole system against a scripted model.
 func TestFullStackX11(t *testing.T) {
@@ -66,7 +66,7 @@ func TestFullStackX11(t *testing.T) {
 	)
 	client := &llm.Client{
 		BaseURL: mock.URL(),
-		Model:  "mock-vision",
+		Model:   "mock-vision",
 		Grammar: "root ::= x", // llama-family mode
 	}
 	_ = client
@@ -261,7 +261,7 @@ func (m *modelAdapter) Complete(ctx context.Context, req llm.Request) (llm.Respo
 
 type testLogger struct{ t *testing.T }
 
-func (l testLogger) Printf(f string, v ...any)  { l.t.Logf(f, v...) }
+func (l testLogger) Printf(f string, v ...any) { l.t.Logf(f, v...) }
 func (l testLogger) Println(v ...any)          { l.t.Log(v...) }
 
 var _ = render.EdgeFlip

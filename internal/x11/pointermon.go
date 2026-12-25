@@ -17,11 +17,11 @@ import (
 // evdev (/dev/input/event*, see internal/takeover) is preferred when
 // readable; this monitor is the X11-anywhere fallback.
 type TakeoverMonitor struct {
-	conn    *Conn
-	actor   *Actor
-	events  chan struct{}
-	poll    time.Duration
-	grace   time.Duration
+	conn   *Conn
+	actor  *Actor
+	events chan struct{}
+	poll   time.Duration
+	grace  time.Duration
 
 	lastX, lastY int16
 	started      bool

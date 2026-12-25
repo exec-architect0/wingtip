@@ -52,7 +52,7 @@ func TestValidate(t *testing.T) {
 	c.Inference.Managed.Repo = "ggml-org/SmolVLM-500M-GGUF"
 	c.Inference.Managed.Filename = "SmolVLM-500M-Q4_K_M.gguf"
 	if err := c.Validate(); err != nil {
-	t.Fatal(err)
+		t.Fatal(err)
 	}
 }
 

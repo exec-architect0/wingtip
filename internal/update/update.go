@@ -349,7 +349,6 @@ func extractBinary(tarPath, binPath string) error {
 	return fmt.Errorf("update: wingtip binary not in archive")
 }
 
-
 // copyFile duplicates a file with mode preserved.
 func copyFile(src, dst string) error {
 	in, err := os.Open(src)
@@ -371,7 +370,6 @@ func copyFile(src, dst string) error {
 	}
 	return os.Chmod(dst, si.Mode())
 }
-
 
 // authorize attaches the optional token and a user agent.
 func (c *Client) authorize(req *http.Request) {

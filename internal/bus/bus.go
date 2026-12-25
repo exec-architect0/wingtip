@@ -46,7 +46,7 @@ func (Resumed) Kind() string { return "task.resumed" }
 
 // Bus is a minimal fan-out event bus.
 type Bus struct {
-	mu  sync.Mutex
+	mu   sync.Mutex
 	subs []chan Event
 }
 

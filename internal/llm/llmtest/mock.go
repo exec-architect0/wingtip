@@ -46,7 +46,7 @@ type wireReq struct {
 // Script is one scripted response: the full assistant text to stream out.
 type Script struct {
 	Text   string
-	Status int    // non-200 replies with this status and Body
+	Status int // non-200 replies with this status and Body
 	Body   string
 	Slow   bool // stream slowly so ctx cancellation can interrupt
 }

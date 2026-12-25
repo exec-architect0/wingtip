@@ -1,9 +1,9 @@
 package wayland
 
 import (
-	"os"
 	"fmt"
 	"image"
+	"os"
 
 	"github.com/exec-architect0/wingtip/internal/render"
 )
@@ -18,10 +18,10 @@ type Overlay struct {
 	region  uint32
 	layerS  uint32
 
-	pool   *ShmPool
-	bufID  uint32
-	w, h   int
-	x, y   int
+	pool    *ShmPool
+	bufID   uint32
+	w, h    int
+	x, y    int
 	visible bool
 }
 

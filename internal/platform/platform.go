@@ -35,12 +35,12 @@ func (s SessionType) String() string {
 
 // Session is the detected desktop environment.
 type Session struct {
-	Type          SessionType
-	Desktop       string // XDG_CURRENT_DESKTOP (KDE, GNOME, sway…)
-	Compositor    string // best-effort guess for reporting
+	Type           SessionType
+	Desktop        string // XDG_CURRENT_DESKTOP (KDE, GNOME, sway…)
+	Compositor     string // best-effort guess for reporting
 	WaylandDisplay string
-	XDisplay      string
-	Scale         float64
+	XDisplay       string
+	Scale          float64
 }
 
 // Detect inspects the environment (parameters are injectable for tests;
@@ -53,9 +53,9 @@ func Detect(env map[string]string) Session {
 		return os.Getenv(k)
 	}
 	s := Session{
-		Desktop:       get("XDG_CURRENT_DESKTOP"),
+		Desktop:        get("XDG_CURRENT_DESKTOP"),
 		WaylandDisplay: get("WAYLAND_DISPLAY"),
-		XDisplay:      get("DISPLAY"),
+		XDisplay:       get("DISPLAY"),
 	}
 	switch {
 	case get("XDG_SESSION_TYPE") == "wayland" || s.WaylandDisplay != "":
@@ -132,10 +132,10 @@ func ScaleFactor(get func(string) string, s Session) float64 {
 
 // Check is one doctor row.
 type Check struct {
-	Name    string
-	Detail  string
-	OK      bool
-	Fix     string // exact one-line fix command, empty when OK
+	Name   string
+	Detail string
+	OK     bool
+	Fix    string // exact one-line fix command, empty when OK
 }
 
 // Doctor assembles the doctor report rows for the detected session.

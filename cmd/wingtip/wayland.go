@@ -81,7 +81,7 @@ func runWayland(ctx context.Context, c config.Config, client *llm.Client) error 
 		SysPrompt:     func() string { return sys },
 		Bus:           bus.New(),
 		ContextWindow: c.EffectiveContext(),
-		Logger:         slogLogger{},
+		Logger:        slogLogger{},
 	})
 	registerOutcomeRecorder(ag, dirs)
 	_ = streamSize
@@ -120,7 +120,7 @@ func waylandInput(wl *wayland.Client) (agent.Actor, [2]int, error) {
 type uinputActor struct{ u *takeover.Uinput }
 
 func (a uinputActor) Click(x, y int) error          { return a.u.Click(x, y) }
-func (a uinputActor) DoubleClick(x, y int) error   { return a.u.Click(x, y) }
+func (a uinputActor) DoubleClick(x, y int) error    { return a.u.Click(x, y) }
 func (a uinputActor) RightClick(x, y int) error     { return a.u.Click(x, y) }
 func (a uinputActor) Move(x, y int) error           { return a.u.MoveAbs(x, y) }
 func (a uinputActor) Drag(x1, y1, x2, y2 int) error { return a.u.MoveAbs(x1, y1) }

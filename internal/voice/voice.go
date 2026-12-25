@@ -31,7 +31,7 @@ type VAD struct {
 	// Energy threshold (0..32767 RMS) — defaults work for typical mics.
 	Energy float64
 
-	history []bool // frame history for hangover
+	history     []bool // frame history for hangover
 	constFrames int
 }
 
@@ -206,9 +206,9 @@ type SherpaSTT struct {
 // NewSherpaSTT uses the standard install location.
 func NewSherpaSTT() *SherpaSTT {
 	return &SherpaSTT{
-		Binary:  "sherpa-onnx-offline",
+		Binary:   "sherpa-onnx-offline",
 		ModelDir: voiceDir() + "/sherpa-parakeet",
-		Tokens:  "tokens.txt",
+		Tokens:   "tokens.txt",
 	}
 }
 
@@ -392,31 +392,31 @@ func pcmFromBytes(b []byte) []int16 {
 // Every already-executed action is already in the agent transcript, so
 // nothing double-submits.
 type BargeIn struct {
-	STT    STTEngine
-	VAD    *VAD
+	STT STTEngine
+	VAD *VAD
 
 	// OnConfirmed fires with the confirmed transcript.
 	OnConfirmed func(text string)
 
 	// MinSpeechFrames triggers STT after this many consecutive voiced
 	// frames; MaxUtteranceFrames ends an utterance.
-	MinSpeechFrames int
+	MinSpeechFrames    int
 	MaxUtteranceFrames int
 
-	mu       sync.Mutex
-	buffer   []int16
-	voicedN  int
-	inUtter  bool
-	lastAt   int
+	mu      sync.Mutex
+	buffer  []int16
+	voicedN int
+	inUtter bool
+	lastAt  int
 }
 
 // NewBargeIn wires the detector.
 func NewBargeIn(stt STTEngine, onConfirmed func(string)) *BargeIn {
 	return &BargeIn{
-		STT:             stt,
-		VAD:             NewVAD(),
-		OnConfirmed:     onConfirmed,
-		MinSpeechFrames:  8,  // ~240ms of speech
+		STT:                stt,
+		VAD:                NewVAD(),
+		OnConfirmed:        onConfirmed,
+		MinSpeechFrames:    8,   // ~240ms of speech
 		MaxUtteranceFrames: 100, // ~3s
 	}
 }

@@ -58,10 +58,10 @@ func TestScreencopyCaptureEndToEnd(t *testing.T) {
 	time.Sleep(350 * time.Millisecond)
 	log := m.Log()
 	want := map[string]bool{
-		"wl_shm:0":                      false, // create_pool (fd)
-		"zwlr_screencopy_manager_v1:0":  false, // capture_output
-		"zwlr_screencopy_frame_v1:0":     false, // copy
-		"zwlr_screencopy_frame_v1:1":    false, // destroy frame
+		"wl_shm:0":                     false, // create_pool (fd)
+		"zwlr_screencopy_manager_v1:0": false, // capture_output
+		"zwlr_screencopy_frame_v1:0":   false, // copy
+		"zwlr_screencopy_frame_v1:1":   false, // destroy frame
 	}
 	for _, e := range log {
 		if _, ok := want[e]; ok {

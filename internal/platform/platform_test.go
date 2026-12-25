@@ -7,8 +7,8 @@ import (
 
 func TestDetectX11(t *testing.T) {
 	s := Detect(map[string]string{
-		"XDG_SESSION_TYPE": "x11",
-		"DISPLAY":          ":0",
+		"XDG_SESSION_TYPE":    "x11",
+		"DISPLAY":             ":0",
 		"XDG_CURRENT_DESKTOP": "XFCE",
 	})
 	if s.Type != SessionX11 || s.Desktop != "XFCE" {
@@ -21,7 +21,7 @@ func TestDetectX11(t *testing.T) {
 
 func TestDetectWayland(t *testing.T) {
 	s := Detect(map[string]string{
-		"WAYLAND_DISPLAY":  "wayland-0",
+		"WAYLAND_DISPLAY":     "wayland-0",
 		"XDG_CURRENT_DESKTOP": "Hyprland",
 	})
 	if s.Type != SessionWayland || !strings.Contains(s.Compositor, "Hyprland") {

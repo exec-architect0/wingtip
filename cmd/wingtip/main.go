@@ -6,17 +6,17 @@ package main
 
 import (
 	"context"
-	"os/exec"
 	"flag"
 	"fmt"
 	"os"
+	"os/exec"
 	"os/signal"
 	"syscall"
 
 	"github.com/exec-architect0/wingtip/build/grammar"
 	"github.com/exec-architect0/wingtip/internal/config"
-	"github.com/exec-architect0/wingtip/internal/llm"
 	"github.com/exec-architect0/wingtip/internal/llamacpp"
+	"github.com/exec-architect0/wingtip/internal/llm"
 	"github.com/exec-architect0/wingtip/internal/platform"
 	"github.com/exec-architect0/wingtip/internal/update"
 	"github.com/exec-architect0/wingtip/internal/version"
@@ -237,15 +237,15 @@ func engineFor(c config.Config) (*llm.Client, *llamacpp.Server, error) {
 	switch c.Inference.Mode {
 	case config.ModeManaged:
 		spec := llamacpp.Spec{
-			Repo:     c.Inference.Managed.Repo,
-			Filename: c.Inference.Managed.Filename,
-			MMProj:   c.Inference.Managed.MMProj,
-			Lora:     c.Inference.Managed.Lora,
-			ModelURL: c.Inference.Managed.ModelURL,
+			Repo:      c.Inference.Managed.Repo,
+			Filename:  c.Inference.Managed.Filename,
+			MMProj:    c.Inference.Managed.MMProj,
+			Lora:      c.Inference.Managed.Lora,
+			ModelURL:  c.Inference.Managed.ModelURL,
 			MMProjURL: c.Inference.Managed.MMProjURL,
-			Port:     c.Inference.Managed.Port,
-			Context:  c.Inference.Managed.Context,
-			Threads:  c.Inference.Managed.Threads,
+			Port:      c.Inference.Managed.Port,
+			Context:   c.Inference.Managed.Context,
+			Threads:   c.Inference.Managed.Threads,
 			GPULayers: c.Inference.Managed.GPULayers,
 		}
 		files, err := llamacpp.ResolveModels(spec)

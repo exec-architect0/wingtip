@@ -14,9 +14,9 @@ import (
 type Mode string
 
 const (
-	ModeCloud        Mode = "cloud"         // any OpenAI-compatible vision endpoint + key
-	ModeLocalServer  Mode = "local-server"  // user's existing llama.cpp/vLLM/…
-	ModeManaged      Mode = "managed"       // wingtip-managed llama-server
+	ModeCloud       Mode = "cloud"        // any OpenAI-compatible vision endpoint + key
+	ModeLocalServer Mode = "local-server" // user's existing llama.cpp/vLLM/…
+	ModeManaged     Mode = "managed"      // wingtip-managed llama-server
 )
 
 // Config is the on-disk configuration.
@@ -52,19 +52,19 @@ type Inference struct {
 type Managed struct {
 	// Model spec: either an HF GGUF repo ("ggml-org/SmolVLM-500M-GGUF")
 	// plus filename, or direct URLs.
-	Repo     string `toml:"repo"`      // huggingface repo
-	Filename string `toml:"filename"`  // gguf file in repo
-	MMProj   string `toml:"mmproj"`    // mmproj filename in repo (optional)
-	Lora     string `toml:"lora"`      // optional LoRA filename
+	Repo     string `toml:"repo"`     // huggingface repo
+	Filename string `toml:"filename"` // gguf file in repo
+	MMProj   string `toml:"mmproj"`   // mmproj filename in repo (optional)
+	Lora     string `toml:"lora"`     // optional LoRA filename
 	// OR direct URLs
-	ModelURL string `toml:"model_url"`
+	ModelURL  string `toml:"model_url"`
 	MMProjURL string `toml:"mmproj_url"`
 
-	Quant   string `toml:"quant"`   // e.g. "q4_k_m" when repo has several
-	Port    int    `toml:"port"`    // 0 = auto
-	Context int    `toml:"context"` // context size (default 16384)
-	Threads int    `toml:"threads"`
-	GPULayers int  `toml:"gpu_layers"`
+	Quant     string `toml:"quant"`   // e.g. "q4_k_m" when repo has several
+	Port      int    `toml:"port"`    // 0 = auto
+	Context   int    `toml:"context"` // context size (default 16384)
+	Threads   int    `toml:"threads"`
+	GPULayers int    `toml:"gpu_layers"`
 }
 
 // Voice configures STT/TTS engines.

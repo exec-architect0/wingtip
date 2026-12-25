@@ -43,15 +43,15 @@ type Router struct {
 
 	Coalesce time.Duration // silent-update coalescing (default 700ms)
 
-	mu   sync.Mutex
-	ctx  context.Context
+	mu          sync.Mutex
+	ctx         context.Context
 	speakCancel func()
 
-	busy    bool           // TTS active
-	line    string        // currently displayed line
-	pending string        // coalesced pending line
-	guard   *time.Timer   // coalescing guard
-	t       *ttsDone      // completion signal for the active utterance
+	busy    bool        // TTS active
+	line    string      // currently displayed line
+	pending string      // coalesced pending line
+	guard   *time.Timer // coalescing guard
+	t       *ttsDone    // completion signal for the active utterance
 	hidden  bool
 }
 

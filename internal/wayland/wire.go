@@ -48,7 +48,7 @@ type Object struct {
 
 // Conn is the wire-level connection.
 type Conn struct {
-	sock   *net.UnixConn
+	sock    *net.UnixConn
 	writeMu sync.Mutex
 
 	objectsMu sync.Mutex

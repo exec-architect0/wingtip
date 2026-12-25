@@ -80,10 +80,10 @@ func (f *fakeModel) snapshot() []llm.Request {
 }
 
 type fakeCapture struct {
-	mu     sync.Mutex
-	frames []*Frame
+	mu      sync.Mutex
+	frames  []*Frame
 	current *Frame
-	calls  int
+	calls   int
 }
 
 func newFakeCapture(initial *Frame) *fakeCapture {
@@ -152,10 +152,14 @@ type fakeSpeaker struct {
 	stop int
 }
 
-func (f *fakeSpeaker) Say(s string)             { f.mu.Lock(); f.said = append(f.said, s); f.mu.Unlock() }
-func (f *fakeSpeaker) SayUrgent(s string)       { f.mu.Lock(); f.urg = append(f.urg, s); f.mu.Unlock() }
-func (f *fakeSpeaker) InterruptAndSay(s string) { f.mu.Lock(); f.intr = append(f.intr, s); f.mu.Unlock() }
-func (f *fakeSpeaker) StopSpeaking()            { f.mu.Lock(); f.stop++; f.mu.Unlock() }
+func (f *fakeSpeaker) Say(s string)       { f.mu.Lock(); f.said = append(f.said, s); f.mu.Unlock() }
+func (f *fakeSpeaker) SayUrgent(s string) { f.mu.Lock(); f.urg = append(f.urg, s); f.mu.Unlock() }
+func (f *fakeSpeaker) InterruptAndSay(s string) {
+	f.mu.Lock()
+	f.intr = append(f.intr, s)
+	f.mu.Unlock()
+}
+func (f *fakeSpeaker) StopSpeaking() { f.mu.Lock(); f.stop++; f.mu.Unlock() }
 
 func (f *fakeSpeaker) snap() (said, urg, intr []string) {
 	f.mu.Lock()
@@ -199,7 +203,7 @@ type tlog struct{ t *testing.T }
 var _ Logger = (*tlog)(nil)
 
 func (l *tlog) Printf(f string, v ...interface{}) { l.t.Logf(f, v...) }
-func (l *tlog) Println(v ...interface{})           { l.t.Log(fmt.Sprintln(v...)) }
+func (l *tlog) Println(v ...interface{})          { l.t.Log(fmt.Sprintln(v...)) }
 
 type harness struct {
 	agent  *Agent

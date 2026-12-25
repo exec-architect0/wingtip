@@ -4,8 +4,8 @@ import (
 	"fmt"
 	"image"
 
-	"github.com/jezek/xgb/shm"
 	"github.com/jezek/xgb/shape"
+	"github.com/jezek/xgb/shm"
 	"github.com/jezek/xgb/xproto"
 	"golang.org/x/sys/unix"
 

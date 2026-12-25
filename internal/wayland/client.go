@@ -8,27 +8,27 @@ import (
 
 // Core protocol opcodes (constants used by the client).
 const (
-	displaySync        = 0
-	displayGetRegistry = 1
-	registryBind       = 0
-	registryGlobal     = 0
-	callbackDone       = 0
-	shmCreatePool      = 0
-	shmEvFormat        = 0
-	poolCreateBuffer   = 0
-	poolDestroy       = 1
-	bufferDestroy     = 0
-	bufferReleaseEv   = 0
+	displaySync             = 0
+	displayGetRegistry      = 1
+	registryBind            = 0
+	registryGlobal          = 0
+	callbackDone            = 0
+	shmCreatePool           = 0
+	shmEvFormat             = 0
+	poolCreateBuffer        = 0
+	poolDestroy             = 1
+	bufferDestroy           = 0
+	bufferReleaseEv         = 0
 	compositorCreateSurface = 0
 	compositorCreateRegion  = 1
-	surfaceAttach      = 0
-	surfaceDamage      = 1
-	surfaceFrame       = 2
-	surfaceSetOpaqueRegion = 3
-	surfaceSetInputRegion  = 4
-	surfaceCommit      = 5
-	surfaceSetBufferScale  = 7
-	regionAdd          = 0
+	surfaceAttach           = 0
+	surfaceDamage           = 1
+	surfaceFrame            = 2
+	surfaceSetOpaqueRegion  = 3
+	surfaceSetInputRegion   = 4
+	surfaceCommit           = 5
+	surfaceSetBufferScale   = 7
+	regionAdd               = 0
 )
 
 // SHM formats.
@@ -53,39 +53,39 @@ const (
 
 // ext-image-copy-capture-v1.
 const (
-	extCopyCreateSession    = 0
-	extCopyDestroyManager  = 2
-	sessCreateFrame        = 0
-	sessDestroy            = 1
-	sessAttachBuffer       = 2
-	sessDamageBuffer       = 3
-	sessCapture            = 4
-	sessEvBufferSize       = 0
-	sessEvShmFormat        = 1
-	sessEvDone             = 4
-	sessEvStopped          = 5
-	frmDestroy             = 0
-	frmAttachBuffer        = 1
-	frmDamageBuffer        = 2
-	frmCapture             = 3
-	frmEvTransform         = 0
-	frmEvReady             = 3
-	frmEvFailed            = 4
+	extCopyCreateSession  = 0
+	extCopyDestroyManager = 2
+	sessCreateFrame       = 0
+	sessDestroy           = 1
+	sessAttachBuffer      = 2
+	sessDamageBuffer      = 3
+	sessCapture           = 4
+	sessEvBufferSize      = 0
+	sessEvShmFormat       = 1
+	sessEvDone            = 4
+	sessEvStopped         = 5
+	frmDestroy            = 0
+	frmAttachBuffer       = 1
+	frmDamageBuffer       = 2
+	frmCapture            = 3
+	frmEvTransform        = 0
+	frmEvReady            = 3
+	frmEvFailed           = 4
 )
 
 // wlr-layer-shell-unstable-v1.
 const (
-	layerShellGetLayerSurface              = 0
-	layerShellDestroy                     = 1
-	layerSurfaceSetSize                   = 0
-	layerSurfaceSetAnchor                 = 1
-	layerSurfaceSetExclusiveZone          = 2
-	layerSurfaceSetMargin                 = 3
-	layerSurfaceSetKeyboardInteractivity  = 4
-	layerSurfaceAckConfigure               = 6
-	layerSurfaceDestroy                    = 7
-	layerSurfaceEvConfigure                = 0
-	layerSurfaceEvClosed                   = 1
+	layerShellGetLayerSurface            = 0
+	layerShellDestroy                    = 1
+	layerSurfaceSetSize                  = 0
+	layerSurfaceSetAnchor                = 1
+	layerSurfaceSetExclusiveZone         = 2
+	layerSurfaceSetMargin                = 3
+	layerSurfaceSetKeyboardInteractivity = 4
+	layerSurfaceAckConfigure             = 6
+	layerSurfaceDestroy                  = 7
+	layerSurfaceEvConfigure              = 0
+	layerSurfaceEvClosed                 = 1
 )
 
 // Layer enum.

@@ -127,22 +127,24 @@ type wirePart struct {
 	ImageURL *imageURL `json:"image_url,omitempty"`
 }
 
-type imageURL struct{ URL string `json:"url"` }
+type imageURL struct {
+	URL string `json:"url"`
+}
 
 type wireMessage struct {
-	Role    string     `json:"role"`
+	Role    string      `json:"role"`
 	Content interface{} `json:"content"`
 }
 
 type wireRequest struct {
-	Model         string       `json:"model"`
+	Model         string        `json:"model"`
 	Messages      []wireMessage `json:"messages"`
-	Stream        bool         `json:"stream"`
-	MaxTokens     int          `json:"max_tokens,omitempty"`
-	Temperature   *float64     `json:"temperature,omitempty"`
-	Grammar       string       `json:"grammar,omitempty"`
-	CachePrompt   *bool        `json:"cache_prompt,omitempty"`
-	StreamOptions *streamOpts  `json:"stream_options,omitempty"`
+	Stream        bool          `json:"stream"`
+	MaxTokens     int           `json:"max_tokens,omitempty"`
+	Temperature   *float64      `json:"temperature,omitempty"`
+	Grammar       string        `json:"grammar,omitempty"`
+	CachePrompt   *bool         `json:"cache_prompt,omitempty"`
+	StreamOptions *streamOpts   `json:"stream_options,omitempty"`
 }
 
 type streamOpts struct {

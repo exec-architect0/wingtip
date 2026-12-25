@@ -14,9 +14,9 @@ import (
 type mockPortal struct {
 	mu sync.Mutex
 
-	sessions  map[dbus.ObjectPath]chan *dbus.Signal
-	requestN  int
-	lastNotify string
+	sessions       map[dbus.ObjectPath]chan *dbus.Signal
+	requestN       int
+	lastNotify     string
 	lastNotifyArgs []any
 }
 
@@ -248,8 +248,8 @@ func mockLast(t *testing.T) (string, []any) {
 var _ = testing.Short
 
 var (
-	mu            sync.Mutex
-	lastNotify    string
+	mu             sync.Mutex
+	lastNotify     string
 	lastNotifyArgs []any
 )
 

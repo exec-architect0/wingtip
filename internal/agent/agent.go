@@ -56,7 +56,7 @@ type Deps struct {
 	Settle time.Duration
 	// WatchPoll is the @W screen-change poll interval (default 400ms).
 	WatchPoll time.Duration
-	Logger   Logger
+	Logger    Logger
 }
 
 // Logger is the agent's minimal logging interface (satisfied by
@@ -118,8 +118,8 @@ type Sheller interface {
 type Agent struct {
 	deps Deps
 
-	mu      sync.Mutex
-	task    *taskState
+	mu   sync.Mutex
+	task *taskState
 
 	// outer-loop channels (created once)
 	submitCh    chan submit
@@ -140,12 +140,12 @@ type taskState struct {
 	lastThumb  []byte
 	lastImage  *Frame // frame whose image was last SENT to the model
 	steps      int
-	sameAct     int
-	sameActKey  string
-	unchanged   int // unchanged-after-action streak
-	noAction    int // consecutive turns without an action
-	log         []string
-	compacted   bool
+	sameAct    int
+	sameActKey string
+	unchanged  int // unchanged-after-action streak
+	noAction   int // consecutive turns without an action
+	log        []string
+	compacted  bool
 	// lastTurnExecuted: the previous turn executed an input action (for
 	// the unchanged-after-action anti-loop streak).
 	lastTurnExecuted bool

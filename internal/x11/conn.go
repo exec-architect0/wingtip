@@ -10,8 +10,8 @@ import (
 	"fmt"
 
 	"github.com/jezek/xgb"
-	"github.com/jezek/xgb/shm"
 	"github.com/jezek/xgb/shape"
+	"github.com/jezek/xgb/shm"
 	"github.com/jezek/xgb/xproto"
 	"github.com/jezek/xgb/xtest"
 )
@@ -28,9 +28,9 @@ type Conn struct {
 	hasShape bool
 
 	// shared ids
-	pixmap     xproto.Pixmap
-	gc         xproto.Gcontext
-	shmseg     shm.Seg
+	pixmap      xproto.Pixmap
+	gc          xproto.Gcontext
+	shmseg      shm.Seg
 	shmAttached bool
 }
 
@@ -87,7 +87,6 @@ func (x *Conn) Size() (int, int) { return int(x.w), int(x.h) }
 
 // Flush syncs pending requests.
 func (x *Conn) Flush() { x.c.Sync() }
-
 
 // X exposes the underlying connection (tests, advanced wiring).
 func (x *Conn) X() *xgb.Conn { return x.c }

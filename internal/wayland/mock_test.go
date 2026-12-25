@@ -21,11 +21,11 @@ type mockCompositor struct {
 	sockPath string
 	listener *net.UnixListener
 
-	mu       sync.Mutex
-	binds    map[uint32]string // client object id -> interface
-	log      []string          // "iface:opcode" of every request
-	poolFDs  []int             // fds received via create_pool
-	closed   bool
+	mu      sync.Mutex
+	binds   map[uint32]string // client object id -> interface
+	log     []string          // "iface:opcode" of every request
+	poolFDs []int             // fds received via create_pool
+	closed  bool
 }
 
 func startMockCompositor(t *testing.T) *mockCompositor {
@@ -130,7 +130,7 @@ func parseSCMRights(oob []byte) []int {
 		}
 		if level == 1 && typ == 1 { // SOL_SOCKET / SCM_RIGHTS
 			for off := 16; off+4 <= length; off += 4 {
-				out = append(out, int(int32(binary.LittleEndian.Uint32(oob[off : off+4]))))
+				out = append(out, int(int32(binary.LittleEndian.Uint32(oob[off:off+4]))))
 			}
 		}
 		oob = oob[length:]
@@ -290,10 +290,10 @@ func (m *mockCompositor) serveCopyDone(c *net.UnixConn, frameID uint32) {
 			buf := make([]byte, stride*h)
 			for row := 0; row < h; row++ {
 				for x := 0; x < w; x++ {
-					buf[row*stride+x*4+0] = 0                    // B
-					buf[row*stride+x*4+1] = byte(200 - row*10)    // G
-					buf[row*stride+x*4+2] = 30                    // R
-					buf[row*stride+x*4+3] = 90                    // X unused
+					buf[row*stride+x*4+0] = 0                  // B
+					buf[row*stride+x*4+1] = byte(200 - row*10) // G
+					buf[row*stride+x*4+2] = 30                 // R
+					buf[row*stride+x*4+3] = 90                 // X unused
 				}
 			}
 			f := os.NewFile(uintptr(poolFD), "pool")
@@ -307,9 +307,9 @@ func (m *mockCompositor) serveCopyDone(c *net.UnixConn, frameID uint32) {
 
 func (m *mockCompositor) sendGlobals(c net.Conn, regID uint32) {
 	type g struct {
-		name   uint32
-		iface  string
-		ver    uint32
+		name  uint32
+		iface string
+		ver   uint32
 	}
 	for _, gg := range []g{
 		{1, "wl_shm", 1},

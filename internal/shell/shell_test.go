@@ -84,7 +84,7 @@ func TestRunnerAutoExecutes(t *testing.T) {
 func TestRunnerConfirmDenied(t *testing.T) {
 	r := Runner{
 		Classifier: Classifier{Home: "/home/test"},
-		Confirm:   func(context.Context, string, Risk) bool { return false },
+		Confirm:    func(context.Context, string, Risk) bool { return false },
 	}
 	out, ran, _ := r.Run(context.Background(), "rm -rf /tmp/x")
 	if ran {
@@ -98,7 +98,7 @@ func TestRunnerConfirmDenied(t *testing.T) {
 func TestRunnerConfirmAccepted(t *testing.T) {
 	r := Runner{
 		Classifier: Classifier{Home: "/home/test"},
-		Confirm:   func(context.Context, string, Risk) bool { return true },
+		Confirm:    func(context.Context, string, Risk) bool { return true },
 	}
 	out, ran, err := r.Run(context.Background(), "echo confirmed-run")
 	if err != nil || !ran || !strings.Contains(out, "confirmed-run") {
@@ -121,7 +121,7 @@ func TestRunnerTimeoutDenyDefault(t *testing.T) {
 func TestRunnerCommandTimeout(t *testing.T) {
 	r := Runner{
 		Classifier: Classifier{Home: "/home/test"},
-		Timeout:   300 * time.Millisecond,
+		Timeout:    300 * time.Millisecond,
 	}
 	out, ran, err := r.Run(context.Background(), "sleep 5")
 	if err != nil {
