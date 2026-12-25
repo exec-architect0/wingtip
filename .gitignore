@@ -1,0 +1,21 @@
+# binaries
+/wingtip
+/wingtip-*
+dist/
+bin/
+
+# test artifacts
+*.test
+coverage.out
+
+# editors
+.idea/
+.vscode/
+*.swp
+
+# OS
+.DS_Store
+
+# never commit credentials
+.env
+*.token

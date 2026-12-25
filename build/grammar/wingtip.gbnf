@@ -1,0 +1,56 @@
+// wingtip @-verb protocol — single static grammar, v0.1.0
+//
+// One grammar, always the same, for every request. The model may write a
+// short "speech" line before its action — or omit it and emit only the
+// action. Speech lines are separated from the following verb by a single
+// space (no newline), which saves tokens; the wingtip parser is lenient
+// and also accepts a stray newline there for servers without grammar
+// enforcement (cloud fallback mode).
+//
+// Every assistant response is exactly: (speech " ")* final
+// where final is either one action verb (ends the turn, EOS) or a bare
+// speech line ending in "\n" (pure-speech turn: "said something, no action").
+//
+// Coordinates are normalized 0..1000 over the visible screen image.
+// The Go-side parser validates ranges and clamps out-of-range values.
+//
+// Verbs:
+//   @C x y          left click            @M x y      move pointer (hover)
+//   @2 x y          double click          @G x1 y1 x2 y2  press-drag-release
+//   @R x y          right click           @S dx dy     scroll (±1000 scale)
+//   @I "text"       type text             @K "combo"   key combo (ctrl+alt+t)
+//   @X "command"    built-in shell (gated)            @T    think (reasoning pass)
+//   @W sec          watch: wait for screen change or timeout
+//   @P sec          pause: plain interruptible sleep
+//   @Q "q" "a" "b" [ "c" "d" ]  interactive multiple-choice card (2–4 options)
+//   @D              done: exit inner task loop, interrupt TTS, speak completion
+//
+// Speech text excludes ", newline and @ so a speech line can never be
+// confused with an action verb. Argument text (for @I/@K/@X/@Q) excludes
+// only " and newline — typing text with @ and apostrophes must work.
+
+root     ::= message
+message  ::= (say " ")* final
+final    ::= action | close
+close    ::= say "\n"
+say      ::= "\"" speech "\""
+speech   ::= [^"\n@]+
+action   ::= act-c | act-2 | act-r | act-m | act-i | act-k | act-s
+           | act-g | act-x | act-w | act-p | act-q | act-t | act-d
+act-c    ::= "@C " num " " num "\n"
+act-2    ::= "@2 " num " " num "\n"
+act-r    ::= "@R " num " " num "\n"
+act-m    ::= "@M " num " " num "\n"
+act-i    ::= "@I " arg "\n"
+act-k    ::= "@K " arg "\n"
+act-s    ::= "@S " num " " num "\n"
+act-g    ::= "@G " num " " num " " num " " num "\n"
+act-x    ::= "@X " arg "\n"
+act-w    ::= "@W " sec "\n"
+act-p    ::= "@P " sec "\n"
+act-q    ::= "@Q " arg " " arg (" " arg)* "\n"
+act-t    ::= "@T\n"
+act-d    ::= "@D\n"
+arg      ::= "\"" [^\n"]+ "\""
+num      ::= [0-9]+
+sec      ::= [0-9]+
