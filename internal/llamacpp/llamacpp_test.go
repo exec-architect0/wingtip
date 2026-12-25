@@ -64,59 +64,112 @@ func TestServerArchiveURL(t *testing.T) {
 	}
 }
 
-func TestResolveBuild(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/org/repo/releases/download/latest/nightly-tag.txt":
-			_, _ = io.WriteString(w, "b13368\n")
-		case "/org/repo/releases/download/v1.2.0/nightly-tag.txt":
-			_, _ = io.WriteString(w, "b12000")
-		case "/api/repos/org/repo/releases/latest":
-			_ = json.NewEncoder(w).Encode(map[string]string{"tag_name": "v1.2.0"})
+// releaseStub answers like GitHub for org/repo. The API names the
+// latest release (or answers apiStatus), the releases/latest page
+// redirects to it, and markers maps a release tag to its marker body; a
+// build release has no marker.
+func releaseStub(latest string, markers map[string]string, apiStatus int) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/repos/org/repo/releases/latest":
+			if apiStatus != 0 {
+				http.Error(w, "rate limit", apiStatus)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]string{"tag_name": latest})
+		case r.URL.Path == "/org/repo/releases/latest":
+			http.Redirect(w, r, "/org/repo/releases/tag/"+latest, http.StatusFound)
+		case strings.HasPrefix(r.URL.Path, "/org/repo/releases/download/"):
+			rest := strings.TrimPrefix(r.URL.Path, "/org/repo/releases/download/")
+			tag, name, ok := strings.Cut(rest, "/")
+			if ok && name == markerAsset {
+				if body, found := markers[tag]; found {
+					_, _ = io.WriteString(w, body)
+					return
+				}
+			}
+			http.NotFound(w, r)
 		default:
 			http.NotFound(w, r)
 		}
-	}))
+	})
+}
+
+func TestResolveBuild(t *testing.T) {
+	srv := httptest.NewServer(releaseStub("v1.2.0", map[string]string{"v1.2.0": "b12000\n"}, 0))
 	defer srv.Close()
 	restore := patchBases(srv.URL, srv.URL+"/api")
 	defer restore()
 
 	ctx := context.Background()
-	for ref, want := range map[string]string{
-		"":        "b13368",
-		"latest":  "b13368",
-		"v1.2.0":  "b12000",
-		"b99999":  "b99999", // no marker: the ref is the build
-		"other/x": "",       // not a tag
-	} {
-		got, err := resolveBuild(ctx, "org/repo", ref)
-		if want == "" {
+	cases := []struct{ ref, want string }{
+		{"", "b12000"},
+		{"latest", "b12000"},
+		{"v1.2.0", "b12000"},
+		{"b7", "b7"}, // a build release carries the binaries itself
+		{"v3.0.0", ""},
+		{"other/x", ""},
+		{"..", ""},
+	}
+	for _, c := range cases {
+		got, err := resolveBuild(ctx, "org/repo", c.ref)
+		if c.want == "" {
 			if err == nil {
-				t.Errorf("ref %q: expected an error, got %q", ref, got)
+				t.Errorf("ref %q: expected an error, got %q", c.ref, got)
 			}
 			continue
 		}
-		if err != nil || got != want {
-			t.Errorf("ref %q: got %q, %v; want %q", ref, got, err, want)
+		if err != nil || got != c.want {
+			t.Errorf("ref %q: got %q, %v; want %q", c.ref, got, err, c.want)
 		}
 	}
 }
 
-func TestResolveBuildAPITag(t *testing.T) {
-	// a release without a marker falls back to the REST API for "latest"
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/repos/org/repo/releases/latest" {
-			_ = json.NewEncoder(w).Encode(map[string]string{"tag_name": "b4242"})
-			return
-		}
-		http.NotFound(w, r)
-	}))
+// The API answers 60 anonymous requests per hour; past that limit the
+// redirect of the releases/latest page still names the release.
+func TestResolveBuildWithoutAPI(t *testing.T) {
+	srv := httptest.NewServer(releaseStub("v1.2.0", map[string]string{"v1.2.0": "b12000\n"}, http.StatusForbidden))
+	defer srv.Close()
+	restore := patchBases(srv.URL, srv.URL+"/api")
+	defer restore()
+	got, err := resolveBuild(context.Background(), "org/repo", "")
+	if err != nil || got != "b12000" {
+		t.Fatalf("got %q, %v", got, err)
+	}
+}
+
+// A fork whose latest release is a build has no marker to read.
+func TestResolveBuildLatestIsABuild(t *testing.T) {
+	srv := httptest.NewServer(releaseStub("b4242", nil, 0))
 	defer srv.Close()
 	restore := patchBases(srv.URL, srv.URL+"/api")
 	defer restore()
 	got, err := resolveBuild(context.Background(), "org/repo", "latest")
 	if err != nil || got != "b4242" {
 		t.Fatalf("got %q, %v", got, err)
+	}
+}
+
+func TestResolveBuildUnreachable(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	defer srv.Close()
+	restore := patchBases(srv.URL, srv.URL+"/api")
+	defer restore()
+	if got, err := resolveBuild(context.Background(), "org/repo", "latest"); err == nil {
+		t.Fatalf("got %q without a reachable API or release page", got)
+	}
+}
+
+func TestValidTag(t *testing.T) {
+	for _, tag := range []string{"v1.2.0", "b13368", "release_1", "A1"} {
+		if !validTag(tag) {
+			t.Errorf("validTag(%q) = false", tag)
+		}
+	}
+	for _, tag := range []string{"", ".", "..", "../x", "a b", "a/b", "-x", "v1.2.0?x=1", strings.Repeat("a", 65)} {
+		if validTag(tag) {
+			t.Errorf("validTag(%q) = true", tag)
+		}
 	}
 }
 
@@ -163,16 +216,14 @@ func TestDownloadServer(t *testing.T) {
 		"llama-b13368/llama-server-x": "#!/bin/sh\n",
 	})
 	var hits atomic.Int32
+	stub := releaseStub("v1.2.0", map[string]string{"v1.2.0": "b13368\n"}, 0)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
-		switch r.URL.Path {
-		case "/org/repo/releases/download/latest/nightly-tag.txt":
-			_, _ = io.WriteString(w, "b13368\n")
-		case "/org/repo/releases/download/b13368/llama-b13368-bin-ubuntu-" + cpuArch() + ".tar.gz":
+		if r.URL.Path == "/org/repo/releases/download/b13368/llama-b13368-bin-ubuntu-"+cpuArch()+".tar.gz" {
 			_, _ = w.Write(archive)
-		default:
-			http.NotFound(w, r)
+			return
 		}
+		stub.ServeHTTP(w, r)
 	}))
 	defer srv.Close()
 	// the resolver is wired to the official repo; swap it for the test host
@@ -235,12 +286,13 @@ func TestDownloadServer(t *testing.T) {
 func TestDownloadServerMissingBinary(t *testing.T) {
 	t.Setenv("XDG_CACHE_HOME", t.TempDir())
 	archive := writeServerArchive(t, "b1", map[string]string{"llama-b1/llama-cli": "#!/bin/sh\n"})
+	stub := releaseStub("b1", nil, 0)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(r.URL.Path, "nightly-tag.txt") {
-			_, _ = io.WriteString(w, "b1\n")
+		if strings.Contains(r.URL.Path, "/releases/download/") && !strings.HasSuffix(r.URL.Path, markerAsset) {
+			_, _ = w.Write(archive)
 			return
 		}
-		_, _ = w.Write(archive)
+		stub.ServeHTTP(w, r)
 	}))
 	defer srv.Close()
 	restore := patchBases(srv.URL, srv.URL+"/api")

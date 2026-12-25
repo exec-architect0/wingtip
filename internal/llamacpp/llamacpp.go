@@ -16,6 +16,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -46,8 +47,13 @@ const (
 	// archives are `llama-<build>-bin-ubuntu-<arch>.tar.gz`, each holding a
 	// `llama-<build>/` directory with the binaries. The stable release (for
 	// example `v1.2.0`) carries only markerAsset, a text file naming the
-	// build it tracks, so the build is resolved at download time.
+	// build it tracks, so the build is resolved at download time. There is
+	// no release called "latest": which release is the latest is known to
+	// the API and to the redirect of the releases/latest page only.
 	markerAsset = "nightly-tag.txt"
+	// metaTimeout bounds a release-metadata request (API, marker,
+	// redirect); only file transfers get downloadTimeout.
+	metaTimeout = 20 * time.Second
 	// downloadTimeout bounds one whole file transfer; GGUF models are
 	// gigabytes and transfers resume from the `.part` file on retry.
 	downloadTimeout = 30 * time.Minute
@@ -65,6 +71,8 @@ var (
 	apiBase = "https://api.github.com"
 	// httpClient is shared so tests can shorten the timeout.
 	httpClient = &http.Client{Timeout: downloadTimeout}
+	// metaClient fetches release metadata.
+	metaClient = &http.Client{Timeout: metaTimeout}
 )
 
 // Server binary cache location.
@@ -105,59 +113,153 @@ func serverArchiveURL(base, repo, build, arch string) string {
 	return fmt.Sprintf("%s/%s/releases/download/%s/llama-%s-bin-ubuntu-%s.tar.gz", base, repo, build, build, arch)
 }
 
-// resolveBuild returns the llama.cpp build tag for a release ref.
+// resolveBuild returns the llama.cpp build tag for a release ref: "" or
+// "latest" tracks the stable release, "v1.2.0" a stable tag, and "b13368"
+// a build release, which carries its binaries itself.
 func resolveBuild(ctx context.Context, repo, ref string) (string, error) {
 	if ref == "" {
 		ref = "latest"
 	}
-	marker := fmt.Sprintf("%s/%s/releases/download/%s/%s", releaseBase, repo, ref, markerAsset)
-	body, status, err := getBody(ctx, marker)
-	if err != nil {
-		return "", err
-	}
-	if status == http.StatusOK {
-		tag := strings.TrimSpace(string(body))
-		if validTag(tag) {
-			return tag, nil
+	if ref == "latest" {
+		var err error
+		if ref, err = latestReleaseTag(ctx, repo); err != nil {
+			return "", err
 		}
-		return "", fmt.Errorf("llamacpp: %s does not name a build: %q", markerAsset, clampS(tag))
 	}
-	// No marker on this release: the ref is either a build tag itself
-	// (b13368) or a fork that still tags its releases the old way.
-	if ref != "latest" {
-		if validTag(ref) {
-			return ref, nil
-		}
+	if isBuildTag(ref) {
+		return ref, nil
+	}
+	if !validTag(ref) {
 		return "", fmt.Errorf("llamacpp: %q is not a llama.cpp release tag", ref)
 	}
-	api := fmt.Sprintf("%s/repos/%s/releases/latest", apiBase, repo)
-	body, status, err = getBody(ctx, api)
+	build, err := markerBuild(ctx, repo, ref)
 	if err != nil {
 		return "", err
 	}
-	if status != http.StatusOK {
-		return "", fmt.Errorf("GET %s: %s", api, http.StatusText(status))
+	if build == "" {
+		return "", fmt.Errorf("llamacpp: release %s has no %s; pin a build tag such as b13368", ref, markerAsset)
+	}
+	return build, nil
+}
+
+// isBuildTag reports whether tag names a build release (b13368).
+func isBuildTag(tag string) bool {
+	digits := strings.TrimPrefix(tag, "b")
+	if digits == tag || digits == "" || len(digits) > 7 {
+		return false
+	}
+	for _, r := range digits {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// markerBuild reads markerAsset from the release tagged tag: the build a
+// stable release tracks. An empty string means the release has no marker.
+func markerBuild(ctx context.Context, repo, tag string) (string, error) {
+	u := fmt.Sprintf("%s/%s/releases/download/%s/%s", releaseBase, repo, tag, markerAsset)
+	body, status, err := getBody(ctx, u)
+	if err != nil {
+		return "", err
+	}
+	switch status {
+	case http.StatusOK:
+		build := strings.TrimSpace(string(body))
+		if !isBuildTag(build) {
+			return "", fmt.Errorf("llamacpp: %s does not name a build: %q", markerAsset, clampS(build))
+		}
+		return build, nil
+	case http.StatusNotFound:
+		return "", nil
+	}
+	return "", fmt.Errorf("GET %s: %s", u, http.StatusText(status))
+}
+
+// latestReleaseTag returns the tag of the repository's latest release.
+// The REST API answers first; when it is unreachable or has exhausted
+// its anonymous rate limit, the redirect of the releases/latest page
+// names the same tag.
+func latestReleaseTag(ctx context.Context, repo string) (string, error) {
+	tag, apiErr := apiReleaseTag(ctx, fmt.Sprintf("%s/repos/%s/releases/latest", apiBase, repo))
+	if apiErr == nil && validTag(tag) {
+		return tag, nil
+	}
+	web, webErr := redirectReleaseTag(ctx, fmt.Sprintf("%s/%s/releases/latest", releaseBase, repo))
+	if webErr == nil && validTag(web) {
+		return web, nil
+	}
+	if apiErr == nil {
+		apiErr = errors.New("llamacpp: could not resolve the latest llama.cpp release")
+	}
+	return "", apiErr
+}
+
+// apiReleaseTag asks the GitHub REST API which release is the latest.
+func apiReleaseTag(ctx context.Context, api string) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, api, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	// The API answers 60 anonymous requests per hour. A token in the
+	// environment raises that limit; it is only ever sent to GitHub.
+	if tok := os.Getenv("GH_TOKEN"); tok != "" && req.URL.Hostname() == "api.github.com" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+	resp, err := metaClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("GET %s: %s", api, http.StatusText(resp.StatusCode))
 	}
 	var m struct {
 		TagName string `json:"tag_name"`
 	}
-	if err := json.Unmarshal(body, &m); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxMarkerBytes)).Decode(&m); err != nil {
 		return "", fmt.Errorf("llamacpp: latest release: %w", err)
 	}
-	if !validTag(m.TagName) {
-		return "", errors.New("llamacpp: could not resolve the latest llama.cpp release")
-	}
 	return m.TagName, nil
+}
+
+// redirectReleaseTag follows nothing: it reads the tag from the redirect
+// target of the releases/latest page.
+func redirectReleaseTag(ctx context.Context, page string) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, page, nil)
+	if err != nil {
+		return "", err
+	}
+	client := *metaClient
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	loc := resp.Header.Get("Location")
+	if (resp.StatusCode != http.StatusFound && resp.StatusCode != http.StatusMovedPermanently) || loc == "" {
+		return "", fmt.Errorf("GET %s: %s without a release redirect", page, http.StatusText(resp.StatusCode))
+	}
+	u, err := url.Parse(loc)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Base(u.Path), nil
 }
 
 func validTag(tag string) bool {
 	if tag == "" || len(tag) > 64 {
 		return false
 	}
-	for _, r := range tag {
+	for i, r := range tag {
 		ok := r == '.' || r == '-' || r == '_' ||
 			(r >= '0' && r <= '9') || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')
-		if !ok {
+		// the first character must be alphanumeric: "." and ".." would
+		// otherwise walk out of the download directory
+		if !ok || (i == 0 && (r == '.' || r == '-' || r == '_')) {
 			return false
 		}
 	}
@@ -171,7 +273,7 @@ func getBody(ctx context.Context, url string) ([]byte, int, error) {
 	if err != nil {
 		return nil, 0, err
 	}
-	resp, err := httpClient.Do(req)
+	resp, err := metaClient.Do(req)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -501,7 +603,7 @@ func downloadHTTP(ctx context.Context, url, dst string) error {
 		}
 		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
 			resp.Body.Close()
-			return fmt.Errorf("GET %s: %s", clampS(url), resp.Status)
+			return fmt.Errorf("GET %s: %s", url, resp.Status)
 		}
 		err = storeBody(resp, part, offset)
 		resp.Body.Close()
@@ -513,7 +615,7 @@ func downloadHTTP(ctx context.Context, url, dst string) error {
 		}
 		return nil
 	}
-	return fmt.Errorf("GET %s: server does not resume transfers", clampS(url))
+	return fmt.Errorf("GET %s: server does not resume transfers", url)
 }
 
 // storeBody appends (offset > 0) or writes the body to part and checks
