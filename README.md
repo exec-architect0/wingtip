@@ -6,7 +6,7 @@ wingtip is an open competitor to OpenAI Skydive for everyone on Linux: it sees y
 
 - **For everyday users:** works out of the box with any OpenAI-compatible cloud key, with a clean voice + chat experience and a `wingtip doctor` that tells you exactly what to fix if something is missing.
 - **For power users:** point it at your own local `llama.cpp` / `ik_llama.cpp` server, or let wingtip *manage* one for you (GGUF + mmproj + LoRA). Everything is configurable; nothing phones home.
-- **For every desktop:** native Wayland (KDE Plasma 6, GNOME, Sway, Hyprland, wlroots) *and* X11 (KDE, XFCE, i3, Openbox) through clean auto-detected backends.
+- **For every desktop:** X11 fully verified end-to-end; native Wayland for wlroots compositors and Plasma 6.1+ (screencopy / ext-image-copy-capture + RemoteDesktop portal with restore-token consent); GNOME input via portal with capture landing in v0.2 — never black XWayland frames, never Electron.
 
 ## What it does
 
@@ -94,6 +94,6 @@ Two independent loops: the **outer loop** (always on) listens for voice, chat, a
 
 ## Status
 
-v0.1.0 — core engine, protocol, X11 backends and the self-updater are exercised end-to-end in CI (Xvfb, D-Bus mock portal, mock model server); Wayland portal flows are exercised against a mock portal; interactive portal consent dialogs and real-microphone AEC require a desktop session and are documented for manual verification (`docs/backends.md#manual-checks`).
+v0.1.0 — the core engine (two loops, GBNF protocol, screen-diff gating, pre-click diff checks, anti-loop, compaction), the **X11 backends and the whole agent run are verified end-to-end in CI under a real Xvfb server** (real frames captured, real clicks delivered, shell output round-tripped); the Wayland client and portal flows are verified against protocol-faithful mocks; interactive portal consent and real-microphone AEC need a desktop session and are documented as manual checks (`docs/backends.md`). The chat interface in v0.1.0 is the terminal (TUI) + the click-through tooltip; the GTK floating pill/chat window is on the v0.2 roadmap — the shipped binary is fully static with zero cgo.
 
 MIT licensed. Contributions welcome — see `CONTRIBUTING.md`.

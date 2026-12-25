@@ -5,13 +5,10 @@ LDFLAGS := -s -w -X github.com/exec-architect0/wingtip/internal/version.Build=$(
 
 BUILD_VER ?= 0.0.0-dev
 
-.PHONY: build build-gtk test test-e2e lint vet clean install
+.PHONY: build test test-race test-e2e vet lint clean install
 
 build:            ## headless flavor: CGO_ENABLED=0, fully static
 	CGO_ENABLED=0 $(GO) build -trimpath -ldflags '$(LDFLAGS)' -o $(BIN)$(TAG) ./cmd/wingtip
-
-build-gtk:        ## chat-window flavor: links system GTK4 (needs libgtk-4-dev)
-	$(GO) build -trimpath -tags gtk -ldflags '$(LDFLAGS)' -o $(BIN)-gtk$(TAG) ./cmd/wingtip
 
 test:
 	$(GO) test ./... 

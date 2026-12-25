@@ -173,7 +173,7 @@ func Doctor(sess Session, probe func(string) string) []Check {
 	add("takeover (evdev)",
 		"/dev/input/event* readable",
 		evdevOK,
-		"sudo usermod -aG input $USER  # then re-login (X11 uses XRecord fallback automatically)")
+		"sudo usermod -aG input $USER  # then re-login (X11 falls back to a pointer-motion monitor automatically)")
 	if probe("uinput_writable") != "yes" {
 		add("uinput", "/dev/uinput writable (optional input fallback)", false,
 			"sudo usermod -aG input $USER && sudo chmod 0660 /dev/uinput  # then re-login")

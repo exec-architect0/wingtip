@@ -1,0 +1,55 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version: '1.27' }
+      - run: go vet ./...
+      - run: go run honnef.co/go/tools/cmd/staticcheck@latest ./...
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version: '1.27' }
+      - name: unit tests
+        run: go test ./... 
+
+  race:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version: '1.27' }
+      - name: race-detector tests
+        run: go test -race ./...
+
+  e2e-x11:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version: '1.27' }
+      - name: install X11 + D-Bus tooling
+        run: sudo apt-get update && sudo apt-get install -y xvfb dbus-x11
+      - name: full-stack e2e (Xvfb real X server + mock model)
+        run: xvfb-run -a go test -count=1 -timeout 120s -v ./internal/e2e/ ./internal/x11/
+
+  e2e-portal:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version: '1.27' }
+      - name: install D-Bus session tooling
+        run: sudo apt-get update && sudo apt-get install -y dbus
+      - name: mock-portal D-Bus tests
+        run: dbus-run-session -- go test -count=1 -timeout 60s -v ./internal/portal/

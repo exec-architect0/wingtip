@@ -1,0 +1,30 @@
+name: release
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version: '1.27' }
+      - name: build static binaries
+        run: |
+          make build BUILD_VER=${GITHUB_REF_NAME}
+          make build BUILD_VER=${GITHUB_REF_NAME} BIN=wingtip-arm64 GOARCH=arm64
+          mkdir -p dist
+          tar czf dist/wingtip-linux-amd64.tar.gz wingtip
+          tar czf dist/wingtip-linux-arm64.tar.gz wingtip-arm64
+          cd dist && sha256sum wingtip-linux-*.tar.gz > SHA256SUMS
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/wingtip-linux-amd64.tar.gz
+            dist/wingtip-linux-arm64.tar.gz
+            dist/SHA256SUMS
+          generate_release_notes: true

@@ -1,13 +1,12 @@
 # Contributing to wingtip
 
-wingtip is pure Go (plus optional GTK4 via build tags) and keeps a hard line on lightness: no Electron, no Chromium, no cgo in the default (headless) build, no new heavyweight dependencies without a very good reason.
+wingtip is pure Go (CGO_ENABLED=0 everywhere; cgo never enters the default build) and keeps a hard line on lightness: no Electron, no Chromium, no cgo in the default (headless) build, no new heavyweight dependencies without a very good reason.
 
 ## Dev setup
 
 ```bash
 go 1.27+
-make build          # headless flavor (CGO_ENABLED=0, static)
-make build-gtk      # chat-window flavor (needs libgtk-4-dev; used by CI too)
+make build          # static binary (CGO_ENABLED=0)
 make test           # unit tests
 make test-e2e       # needs Xvfb + dbus-daemon: X11 e2e + mock portal + mock model server
 make lint           # go vet + staticcheck (if installed)
