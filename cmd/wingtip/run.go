@@ -44,7 +44,7 @@ func runAgent(ctx context.Context, args []string) error {
 	case platform.SessionX11:
 		return runX11(ctx, c, client)
 	case platform.SessionWayland:
-		return fmt.Errorf("wingtip: Wayland input needs the portal (org.freedesktop.portal.RemoteDesktop) and capture via screencopy compositors; v0.1 auto-wiring is X11; run `wingtip doctor`")
+		return runWayland(ctx, c, client)
 	default:
 		return fmt.Errorf("wingtip needs a desktop session (DISPLAY or WAYLAND_DISPLAY); `wingtip doctor` explains")
 	}
