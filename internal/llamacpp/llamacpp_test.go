@@ -158,10 +158,9 @@ func writeServerArchive(t *testing.T, build string, files map[string]string) []b
 func TestDownloadServer(t *testing.T) {
 	t.Setenv("XDG_CACHE_HOME", t.TempDir())
 	archive := writeServerArchive(t, "b13368", map[string]string{
-		"llama-b13368/":                 "",
-		"llama-b13368/llama-cli":        "#!/bin/sh\n",
-		"llama-b13368/llama-server":     "#!/bin/sh\necho server\n",
-		"llama-b13368/llama-server-x":   "#!/bin/sh\n",
+		"llama-b13368/llama-cli":      "#!/bin/sh\n",
+		"llama-b13368/llama-server":   "#!/bin/sh\necho server\n",
+		"llama-b13368/llama-server-x": "#!/bin/sh\n",
 	})
 	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -317,6 +316,10 @@ func TestDownloadHTTPResume(t *testing.T) {
 
 func TestDownloadHTTPServerIgnoresRange(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/f" {
+			http.NotFound(w, r)
+			return
+		}
 		w.Header().Set("Content-Length", "5")
 		_, _ = io.WriteString(w, "12345")
 	}))
