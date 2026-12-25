@@ -54,43 +54,22 @@ func ParseFallback(raw string) (Message, error) {
 // joined by spaces, then the verb). Used when wingtip echoes an assistant
 // turn into the transcript — minimal tokens, cache-friendly.
 func (m Message) Canonical() string {
-        var b strings.Builder
-        for _, s := range m.Speech {
-                b.WriteString(`"`)
-                b.WriteString(s)
-                b.WriteString(`" `)
-        }
-        if a := m.Action; a != nil {
-                switch a.Kind {
-                case KClick, KDblClick, KRightClick, KMove:
-                        b.WriteString(fmt.Sprintf("%s %d %d\n", a.Kind, a.X, a.Y))
-                case KDrag:
-                        b.WriteString(fmt.Sprintf("%s %d %d %d %d\n", a.Kind, a.X, a.Y, a.X2, a.Y2))
-                case KScroll:
-                        b.WriteString(fmt.Sprintf("%s %d %d\n", a.Kind, a.DX, a.DY))
-                case KType, KKey:
-                        b.WriteString(fmt.Sprintf("%s \"%s\"\n", a.Kind, sanitize(a.Text)))
-                case KShell:
-                        b.WriteString(fmt.Sprintf("%s \"%s\"\n", a.Kind, sanitize(a.Text)))
-                case KWatch, KPause:
-                        b.WriteString(fmt.Sprintf("%s %d\n", a.Kind, a.Seconds))
-                case KAsk:
-                        b.WriteString(fmt.Sprintf("%s \"%s\"", a.Kind, sanitize(a.Question)))
-                        for _, o := range a.Options {
-                                b.WriteString(fmt.Sprintf(" \"%s\"", sanitize(o)))
-                        }
-                        b.WriteString("\n")
-                case KThink, KDone:
-                        b.WriteString(fmt.Sprintf("%s\n", a.Kind))
-                }
-        } else {
-                // pure speech: quote the last line and end the turn
-                b.WriteString("\n")
-        }
-        return b.String()
+	var b strings.Builder
+	for _, sp := range m.Speech {
+		b.WriteString(`"`)
+		b.WriteString(sp)
+		b.WriteString(`" `)
+	}
+	if a := m.Action; a != nil {
+		b.WriteString(a.Wire())
+		b.WriteString("\n")
+	} else {
+		b.WriteString("\n") // pure speech turn
+	}
+	return b.String()
 }
 
 func sanitize(s string) string {
-        r := strings.NewReplacer("\"", "'", "\n", " ", "\r", "")
-        return r.Replace(s)
+	r := strings.NewReplacer(`"`, "'", "\n", " ", "\r", "")
+	return r.Replace(s)
 }

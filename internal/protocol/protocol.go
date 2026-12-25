@@ -436,3 +436,32 @@ func trimTo(s string, n int) string {
         }
         return s
 }
+
+// Wire renders the action's canonical wire form (used for logs, the
+// anti-loop key, and echoing executed actions back into the transcript).
+func (a *Action) Wire() string {
+	switch a.Kind {
+	case KClick, KDblClick, KRightClick, KMove:
+		return fmt.Sprintf("%s %d %d", a.Kind, a.X, a.Y)
+	case KDrag:
+		return fmt.Sprintf("%s %d %d %d %d", a.Kind, a.X, a.Y, a.X2, a.Y2)
+	case KScroll:
+		return fmt.Sprintf("%s %d %d", a.Kind, a.DX, a.DY)
+	case KType, KKey:
+		return fmt.Sprintf("%s \"%s\"", a.Kind, sanitize(a.Text))
+	case KShell:
+		return fmt.Sprintf("%s \"%s\"", a.Kind, sanitize(a.Text))
+	case KWatch, KPause:
+		return fmt.Sprintf("%s %d", a.Kind, a.Seconds)
+	case KAsk:
+		var b strings.Builder
+		fmt.Fprintf(&b, "%s \"%s\"", a.Kind, sanitize(a.Question))
+		for _, o := range a.Options {
+			fmt.Fprintf(&b, " \"%s\"", sanitize(o))
+		}
+		return b.String()
+	case KThink, KDone:
+		return a.Kind.String()
+	}
+	return "?"
+}

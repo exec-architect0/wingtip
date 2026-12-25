@@ -1,0 +1,870 @@
+// Package agent implements wingtip's two independent loops. The outer loop
+// (Run) listens for user input (chat/voice submissions, interrupts,
+// pause/resume, stop) and never exits when a task finishes. The inner
+// loop runs capture → screen-diff gate → stream LLM → action → settle
+// while a task is active, under a context that hardware-takeover,
+// barge-in, and stop all cancel instantly and race-free.
+//
+// Safety properties baked in:
+//   - pre-click diff check (observation-bound actions): a click whose
+//     target box changed since the model saw the frame is cancelled;
+//   - anti-loop guard: 3 identical actions or 3 unchanged post-action
+//     frames trigger an automatic @T reasoning pass;
+//   - every executed action is appended to the transcript before any
+//     replan, so interrupts never double-submit;
+//   - one explicit compaction pass near 80% of the context window.
+package agent
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"image"
+	"image/jpeg"
+	"log"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	xdraw "golang.org/x/image/draw"
+
+	"github.com/exec-architect0/wingtip/internal/bus"
+	"github.com/exec-architect0/wingtip/internal/diff"
+	"github.com/exec-architect0/wingtip/internal/llm"
+	"github.com/exec-architect0/wingtip/internal/protocol"
+)
+
+// Deps are the agent's collaborator interfaces: backends, UI, voice and
+// the model client implement them; tests swap in fakes.
+type Deps struct {
+	// ModelIface completes one turn (grammar-constrained when applicable).
+	ModelIface Model
+	Capture    Capturer
+	Actor      Actor
+	Speaker    Speaker
+	Asker      Asker
+	Shell      Sheller
+	SysPrompt  func() string
+	Bus        *bus.Bus
+	// ContextWindow is the configured context (tokens) for compaction.
+	ContextWindow int
+	// OverlayRect returns the tooltip/overlay rectangle in FRAME pixel
+	// coordinates for diff masking (nil disables masking).
+	OverlayRect func() image.Rectangle
+	// Settle is the post-action settle window (default 250ms).
+	Settle time.Duration
+	// WatchPoll is the @W screen-change poll interval (default 400ms).
+	WatchPoll time.Duration
+	Logger   Logger
+}
+
+// Logger is the agent's minimal logging interface (satisfied by
+// *log.Logger).
+type Logger interface {
+	Printf(format string, v ...any)
+	Println(v ...any)
+}
+
+// Model completes one chat turn.
+type Model interface {
+	Complete(ctx context.Context, req llm.Request) (llm.Response, error)
+}
+
+// Capturer captures a full screen frame.
+type Capturer interface {
+	Capture(ctx context.Context) (*Frame, error)
+}
+
+// Frame is a captured screen image.
+type Frame struct {
+	Image image.Image // full-resolution RGBA
+	W, H  int
+	When  time.Time
+}
+
+// Actor executes input in NORMALIZED coordinates (0..1000 over the
+// captured frame). Backends map normalized → physical/logical pixels.
+type Actor interface {
+	Click(x, y int) error
+	DoubleClick(x, y int) error
+	RightClick(x, y int) error
+	Move(x, y int) error
+	Drag(x1, y1, x2, y2 int) error
+	Scroll(dx, dy int) error // normalized deltas (±1000)
+	Type(text string) error
+	Key(combo string) error
+}
+
+// Speaker routes model speech through the tooltip/TTS router.
+type Speaker interface {
+	Say(line string)             // routine update: tooltip + TTS-if-free
+	SayUrgent(line string)       // bypass coalescing (@T/@Q/@D/errors)
+	InterruptAndSay(line string) // stop TTS, then speak
+	StopSpeaking()
+}
+
+// Asker renders an @Q choice card.
+type Asker interface {
+	Ask(ctx context.Context, question string, options []string) (int, bool)
+}
+
+// Sheller runs a gated @X command.
+type Sheller interface {
+	Run(ctx context.Context, command string) (output string, ran bool)
+}
+
+// Agent is the outer loop.
+type Agent struct {
+	deps Deps
+
+	mu      sync.Mutex
+	task    *taskState
+
+	// outer-loop channels (created once)
+	submitCh    chan submit
+	pauseCh     chan struct{}
+	resumeCh    chan struct{}
+	interruptCh chan string
+	stopCh      chan struct{}
+}
+
+type submit struct {
+	objective string
+}
+
+// taskState is one task's mutable state (owned by the task goroutine).
+type taskState struct {
+	objective  string
+	transcript []llm.Message
+	lastThumb  []byte
+	lastImage  *Frame // frame whose image was last SENT to the model
+	steps      int
+	sameAct     int
+	sameActKey  string
+	unchanged   int // unchanged-after-action streak
+	noAction    int // consecutive turns without an action
+	log         []string
+	compacted   bool
+	// lastTurnExecuted: the previous turn executed an input action (for
+	// the unchanged-after-action anti-loop streak).
+	lastTurnExecuted bool
+}
+
+// New creates the agent.
+func New(deps Deps) *Agent {
+	if deps.Bus == nil {
+		deps.Bus = bus.New()
+	}
+	if deps.Logger == nil {
+		deps.Logger = log.Default()
+	}
+	if deps.Settle == 0 {
+		deps.Settle = 250 * time.Millisecond
+	}
+	if deps.WatchPoll == 0 {
+		deps.WatchPoll = 400 * time.Millisecond
+	}
+	return &Agent{
+		deps:        deps,
+		submitCh:    make(chan submit, 8),
+		pauseCh:     make(chan struct{}, 8),
+		resumeCh:    make(chan struct{}, 8),
+		interruptCh: make(chan string, 8),
+		stopCh:      make(chan struct{}, 1),
+	}
+}
+
+// Submit starts a new task, or steers the running one (interrupt + inject).
+func (a *Agent) Submit(objective string) {
+	select {
+	case a.submitCh <- submit{objective: objective}:
+	default:
+	}
+}
+
+// Pause requests a hardware-takeover pause.
+func (a *Agent) Pause() {
+	select {
+	case a.pauseCh <- struct{}{}:
+	default:
+	}
+}
+
+// Resume lifts a takeover pause.
+func (a *Agent) Resume() {
+	select {
+	case a.resumeCh <- struct{}{}:
+	default:
+	}
+}
+
+// Interrupt aborts the active turn and injects a user message (barge-in).
+func (a *Agent) Interrupt(message string) {
+	select {
+	case a.interruptCh <- message:
+	default:
+	}
+}
+
+// StopTask ends the running task (the agent keeps listening).
+func (a *Agent) StopTask() {
+	select {
+	case a.stopCh <- struct{}{}:
+	default:
+	}
+}
+
+// Run is the outer loop: it listens forever (never exits when a task
+// finishes) and blocks until ctx is done.
+func (a *Agent) Run(ctx context.Context) error {
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case s := <-a.submitCh:
+			a.mu.Lock()
+			steering := a.task != nil
+			a.mu.Unlock()
+			if steering {
+				// steering mid-task: goes through the interrupt path so the
+				// active turn aborts and the message is injected
+				a.Interrupt(s.objective)
+				continue
+			}
+			a.startTask(ctx, s.objective)
+		}
+	}
+}
+
+func (a *Agent) startTask(ctx context.Context, objective string) {
+	a.drainSignals()
+	t := &taskState{objective: objective}
+	if a.deps.SysPrompt != nil {
+		t.transcript = append(t.transcript, llm.Sys(a.deps.SysPrompt()))
+	}
+	t.transcript = append(t.transcript, llm.UserText("TASK OBJECTIVE: "+objective))
+	a.mu.Lock()
+	a.task = t
+	a.mu.Unlock()
+	a.deps.Bus.Publish(bus.TaskStarted{Objective: objective})
+	a.runTask(ctx, t)
+}
+
+// drainSignals clears stale pause/interrupt signals between tasks.
+func (a *Agent) drainSignals() {
+	for {
+		select {
+		case <-a.pauseCh:
+			continue
+		case <-a.interruptCh:
+			continue
+		case <-a.resumeCh:
+			continue
+		default:
+			return
+		}
+	}
+}
+
+func (a *Agent) endTask() {
+	a.mu.Lock()
+	a.task = nil
+	a.mu.Unlock()
+}
+
+func (a *Agent) runTask(ctx context.Context, t *taskState) {
+	for {
+		res := a.innerLoop(ctx, t)
+		switch res.kind {
+		case rDone:
+			a.endTask()
+			return
+		case rStopped:
+			a.deps.Speaker.StopSpeaking()
+			a.endTask()
+			return
+		case rFailed:
+			a.deps.Bus.Publish(bus.TaskFailed{Reason: res.err})
+			a.deps.Speaker.SayUrgent("I hit an error and stopped: " + res.err)
+			a.endTask()
+			return
+		case rPaused:
+			a.deps.Bus.Publish(bus.Paused{})
+			a.deps.Speaker.SayUrgent("[paused — you have control]")
+			select {
+			case <-a.resumeCh:
+				a.deps.Bus.Publish(bus.Resumed{})
+			case msg := <-a.interruptCh:
+				t.appendUser(llm.UserText(msg))
+				a.deps.Bus.Publish(bus.Resumed{})
+			case s := <-a.submitCh:
+				t.appendUser(llm.UserText(s.objective))
+				a.deps.Bus.Publish(bus.Resumed{})
+			case <-a.stopCh:
+				a.endTask()
+				return
+			case <-ctx.Done():
+				return
+			}
+			a.drainSignals()
+		case rInterrupted:
+			for _, m := range res.pending {
+				t.appendUser(llm.UserText(m))
+			}
+			// loop restarts with a fresh capture; already-executed actions
+			// are already in the transcript, so nothing double-submits
+		}
+	}
+}
+
+type resultKind int
+
+const (
+	rDone resultKind = iota
+	rPaused
+	rInterrupted
+	rStopped
+	rFailed
+)
+
+type result struct {
+	kind    resultKind
+	pending []string // user messages from interrupts
+	err     string
+}
+
+// innerLoop is the task loop: capture → diff gate → stream → act → settle.
+func (a *Agent) innerLoop(taskCtx context.Context, t *taskState) result {
+	loopCtx, cancel := context.WithCancel(taskCtx)
+	defer cancel()
+
+	var reason atomic.Pointer[result]
+	exit := func(r result) result {
+		old := reason.Load()
+		if old != nil {
+			return *old
+		}
+		return r
+	}
+
+	// signal watcher: converts outer-loop events into instant cancellation.
+	sigDone := make(chan struct{})
+	go func() {
+		select {
+		case <-a.pauseCh:
+			reason.Store(&result{kind: rPaused})
+			cancel()
+		case m := <-a.interruptCh:
+			reason.Store(&result{kind: rInterrupted, pending: []string{m}})
+			cancel()
+		case s := <-a.submitCh: // steering submission mid-task
+			reason.Store(&result{kind: rInterrupted, pending: []string{s.objective}})
+			cancel()
+		case <-a.stopCh:
+			reason.Store(&result{kind: rStopped})
+			cancel()
+		case <-taskCtx.Done():
+			reason.Store(&result{kind: rStopped})
+			cancel()
+		case <-sigDone:
+		}
+	}()
+	defer close(sigDone)
+
+	retries := 0
+	for {
+		if loopCtx.Err() != nil {
+			return exit(result{kind: rStopped})
+		}
+
+		// 1. capture
+		frame, err := a.deps.Capture.Capture(loopCtx)
+		if err != nil {
+			if loopCtx.Err() != nil {
+				return exit(result{kind: rStopped})
+			}
+			if a.retryOrFail(&retries, "capture", err.Error(), t) {
+				return result{kind: rFailed, err: "capture failed 3 times: " + err.Error()}
+			}
+			continue
+		}
+		thumb := diff.Thumbnail(frame.Image)
+
+		// 2. screen-diff gate: unchanged frames are never re-sent
+		changed := diff.Gate(thumb, t.lastThumb, a.maskRect(frame))
+		if t.lastTurnExecuted {
+			if !changed {
+				t.unchanged++
+			} else {
+				t.unchanged = 0
+			}
+		}
+		var parts []llm.Part
+		if changed || t.lastImage == nil {
+			parts = append(parts, llm.Part{Image: &llm.ImageRef{Data: encodeFrame(frame.Image), Mime: "image/jpeg"}})
+			t.lastImage = frame
+		} else {
+			parts = append(parts, llm.Part{Text: diff.UnchangedMarker})
+		}
+		t.lastThumb = thumb
+
+		// 3. stream the model
+		msgs := append(append([]llm.Message(nil), t.transcript...), llm.User(parts...))
+		resp, err := a.deps.ModelIface.Complete(loopCtx, llm.Request{Messages: msgs})
+		if err != nil {
+			if loopCtx.Err() != nil {
+				return exit(result{kind: rStopped})
+			}
+			if a.retryOrFail(&retries, "model", err.Error(), t) {
+				return result{kind: rFailed, err: "model failed 3 times: " + err.Error()}
+			}
+			continue
+		}
+		retries = 0
+		t.appendUser(llm.User(parts...))
+
+		// 4. parse (strict, then tolerant fallback)
+		m, perr := protocol.Parse(resp.Text)
+		if perr != nil {
+			m, perr = protocol.ParseFallback(resp.Text)
+			if perr != nil {
+				a.deps.Logger.Printf("protocol: unparseable response: %v", perr)
+				t.appendAssistant(llm.Assistant(resp.Text))
+				t.appendUser(llm.UserText("[protocol error: your response was not a valid action; reply with exactly one @verb]"))
+				t.noAction++
+				if t.noAction >= 3 {
+					t.noAction = 0
+					a.autoThink(loopCtx, t, "your last 3 replies were not valid actions")
+				}
+				continue
+			}
+		}
+		t.appendAssistant(llm.Assistant(resp.Text))
+
+		// 5. speech — @D turns defer their speech to the interrupting
+		// completion speak inside dispatch
+		if m.Action == nil || m.Action.Kind != protocol.KDone {
+			for _, s := range m.Speech {
+				a.deps.Speaker.Say(s)
+			}
+		}
+
+		// 6. dispatch the action
+		if m.Action == nil {
+			t.noAction++
+			if t.noAction >= 3 {
+				t.noAction = 0
+				a.autoThink(loopCtx, t, "you have only spoken for 3 turns; act or finish")
+			}
+			if loopCtx.Err() != nil {
+				return exit(result{kind: rStopped})
+			}
+			continue
+		}
+		t.noAction = 0
+		if a.dispatch(loopCtx, t, m.Action, m.Speech) {
+			return result{kind: rDone}
+		}
+		if loopCtx.Err() != nil {
+			return exit(result{kind: rStopped})
+		}
+
+		// 7. settle before the next capture (actions need time to land)
+		a.settle(loopCtx, t, frame)
+
+		// 8. anti-loop accounting
+		key := m.Action.Wire()
+		if key == t.sameActKey {
+			t.sameAct++
+		} else {
+			t.sameAct = 1
+			t.sameActKey = key
+		}
+		if t.sameAct >= 3 || t.unchanged >= 3 {
+			t.sameAct = 0
+			t.unchanged = 0
+			a.autoThink(loopCtx, t, "the last actions repeated or did not change the screen")
+		}
+
+		// 9. one explicit compaction pass near 80% of the window
+		if !t.compacted && a.deps.ContextWindow > 0 {
+			if est := llm.EstimateTokens(t.transcript); est >= a.deps.ContextWindow*80/100 {
+				a.compact(loopCtx, t)
+			}
+		}
+	}
+}
+
+// retryOrFail backs off on transient errors (3 strikes). Returns true when
+// the task should fail. The transcript keeps a truthful diagnostic note.
+func (a *Agent) retryOrFail(retries *int, what, msg string, t *taskState) bool {
+	*retries++
+	if *retries >= 3 {
+		return true
+	}
+	a.deps.Speaker.SayUrgent(fmt.Sprintf("[retrying: %s error]", what))
+	t.appendUser(llm.UserText(fmt.Sprintf("[system: %s failed (%s); retrying]", what, msg)))
+	time.Sleep(time.Duration(*retries) * 300 * time.Millisecond)
+	return false
+}
+
+// dispatch executes one action; returns true when the task is done.
+func (a *Agent) dispatch(ctx context.Context, t *taskState, act *protocol.Action, speech []string) bool {
+	t.lastTurnExecuted = false
+	step := t.steps
+	t.steps++
+	broadcast := func(executed bool) {
+		a.deps.Bus.Publish(bus.StepDone{Index: step, Action: act.Wire(), Executed: executed})
+	}
+
+	// pre-click diff (observation-bound action): fresh capture compared
+	// against the frame the model actually saw
+	if preClickAction(act) && t.lastImage != nil {
+		fresh, err := a.deps.Capture.Capture(ctx)
+		if err == nil && a.staleTarget(t, act, fresh) {
+			a.deps.Speaker.SayUrgent("[target moved — re-looking]")
+			t.appendUser(llm.UserText("[wingtip: the target area changed while you were generating; the click was cancelled; a fresh frame follows]"))
+			broadcast(false)
+			return false
+		}
+	}
+
+	var err error
+	switch act.Kind {
+	case protocol.KClick:
+		err = a.deps.Actor.Click(act.X, act.Y)
+	case protocol.KDblClick:
+		err = a.deps.Actor.DoubleClick(act.X, act.Y)
+	case protocol.KRightClick:
+		err = a.deps.Actor.RightClick(act.X, act.Y)
+	case protocol.KMove:
+		err = a.deps.Actor.Move(act.X, act.Y)
+	case protocol.KDrag:
+		err = a.deps.Actor.Drag(act.X, act.Y, act.X2, act.Y2)
+	case protocol.KScroll:
+		err = a.deps.Actor.Scroll(act.DX, act.DY)
+	case protocol.KType:
+		err = a.deps.Actor.Type(act.Text)
+	case protocol.KKey:
+		err = a.deps.Actor.Key(act.Text)
+	case protocol.KWatch:
+		a.watch(ctx, t, act)
+		return false
+	case protocol.KPause:
+		a.plainPause(ctx, act)
+		return false
+	case protocol.KAsk:
+		a.ask(ctx, t, act)
+		return false
+	case protocol.KShell:
+		a.shell(ctx, t, act)
+		return false
+	case protocol.KThink:
+		a.think(ctx, t, "explicit reasoning request")
+		return false
+	case protocol.KDone:
+		completion := strings.Join(speech, " ")
+		if completion == "" {
+			if len(t.log) > 0 {
+				completion = fmt.Sprintf("Done. %d steps: %s", len(t.log), strings.Join(t.log, "; "))
+			} else {
+				completion = "Done."
+			}
+		}
+		a.deps.Speaker.InterruptAndSay(completion)
+		t.appendUser(llm.UserText("[task complete]"))
+		a.deps.Bus.Publish(bus.TaskDone{Summary: completion})
+		broadcast(true)
+		return true
+	}
+	if err != nil {
+		t.appendUser(llm.UserText("[action failed: " + err.Error() + "]"))
+		broadcast(false)
+		return false
+	}
+	t.log = append(t.log, act.Wire())
+	t.lastTurnExecuted = true
+	broadcast(true)
+	return false
+}
+
+// staleTarget reports whether the target box changed since the frame the
+// model saw (t.lastImage).
+func (a *Agent) staleTarget(t *taskState, act *protocol.Action, fresh *Frame) bool {
+	x, y := normalizedToPixel(act.X, fresh.W), normalizedToPixel(act.Y, fresh.H)
+	r := fresh.W / 50
+	if r > fresh.H/50 {
+		r = fresh.H / 50
+	}
+	if r < 4 {
+		r = 4
+	}
+	return diff.BoxChanged(t.lastImage.Image, fresh.Image, diff.BoxAt(x, y, fresh.W, fresh.H, r))
+}
+
+func preClickAction(act *protocol.Action) bool {
+	switch act.Kind {
+	case protocol.KClick, protocol.KDblClick, protocol.KRightClick, protocol.KDrag:
+		return true
+	}
+	return false
+}
+
+// settle waits a short window, ending early when two quick frames match,
+// so animations and page fades are not misread as failed clicks.
+func (a *Agent) settle(ctx context.Context, t *taskState, before *Frame) {
+	deadline := time.Now().Add(a.deps.Settle)
+	time.Sleep(60 * time.Millisecond) // let the action land first
+	var prev []byte
+	for time.Now().Before(deadline) {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(90 * time.Millisecond):
+		}
+		f, err := a.deps.Capture.Capture(ctx)
+		if err != nil {
+			return
+		}
+		th := diff.Thumbnail(f.Image)
+		if prev != nil && !diff.Gate(th, prev, a.maskRect(f)) {
+			return // two consecutive quick frames match: settled
+		}
+		if prev == nil && !diff.Gate(th, diff.Thumbnail(before.Image), a.maskRect(f)) {
+			return // first quick frame already matches pre-action state
+		}
+		prev = th
+	}
+}
+
+// watch implements @W: wait until the screen changes or the timeout;
+// wakes immediately on interrupt (loopCtx cancellation).
+func (a *Agent) maskRect(f *Frame) image.Rectangle {
+	if a.deps.OverlayRect == nil {
+		return image.Rectangle{}
+	}
+	return diff.MaskRectInThumb(a.deps.OverlayRect(), f.W, f.H)
+}
+
+func (a *Agent) watch(ctx context.Context, t *taskState, act *protocol.Action) {
+	deadline := time.After(time.Duration(act.Seconds) * time.Second)
+	base := t.lastThumb
+	tick := time.NewTicker(a.deps.WatchPoll)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			t.appendUser(llm.UserText("[watch interrupted by user]"))
+			return
+		case <-deadline:
+			t.appendUser(llm.UserText(fmt.Sprintf("[watch: %ds timeout, screen still unchanged]", act.Seconds)))
+			return
+		case <-tick.C:
+			f, err := a.deps.Capture.Capture(ctx)
+			if err != nil {
+				continue
+			}
+			th := diff.Thumbnail(f.Image)
+			if diff.Gate(th, base, a.maskRect(f)) {
+				t.lastThumb = th
+				t.appendUser(llm.UserText("[watch: screen changed]"))
+				return
+			}
+		}
+	}
+}
+
+// plainPause implements @P: plain interruptible sleep.
+func (a *Agent) plainPause(ctx context.Context, act *protocol.Action) {
+	select {
+	case <-ctx.Done():
+	case <-time.After(time.Duration(act.Seconds) * time.Second):
+	}
+}
+
+// ask implements the @Q choice card.
+func (a *Agent) ask(ctx context.Context, t *taskState, act *protocol.Action) {
+	idx, ok := a.deps.Asker.Ask(ctx, act.Question, act.Options)
+	if !ok || idx < 0 || idx >= len(act.Options) {
+		t.appendUser(llm.UserText("[user did not answer the question]"))
+		return
+	}
+	t.appendUser(llm.UserText(fmt.Sprintf("[user chose option %d: %s]", idx+1, act.Options[idx])))
+}
+
+// shell implements the @X gated command.
+func (a *Agent) shell(ctx context.Context, t *taskState, act *protocol.Action) {
+	a.deps.Speaker.SayUrgent("[shell] " + act.Text)
+	out, ran := a.deps.Shell.Run(ctx, act.Text)
+	var note string
+	if ran {
+		note = fmt.Sprintf("[shell output: %s]\n%s", act.Text, out)
+	} else {
+		note = fmt.Sprintf("[shell not run: %s]\n%s", act.Text, out)
+	}
+	t.appendUser(llm.UserText(note))
+}
+
+// think implements @T: a separate reasoning-on request whose content is
+// retained in context even if the screen shifted meanwhile (the pre-click
+// diff still protects stale clicks).
+func (a *Agent) think(ctx context.Context, t *taskState, why string) {
+	a.deps.Speaker.SayUrgent("[thinking]")
+	prompt := buildReasoningPrompt(t, why)
+	resp, err := a.deps.ModelIface.Complete(ctx, llm.Request{Messages: prompt, Reasoning: true, MaxTokens: 600})
+	if err != nil {
+		t.appendUser(llm.UserText("[reasoning request failed: " + err.Error() + "]"))
+		return
+	}
+	t.appendUser(llm.UserText("[retained reasoning]: " + strings.TrimSpace(resp.Text)))
+}
+
+// autoThink triggers the @T reasoning pass after anti-loop detection.
+func (a *Agent) autoThink(ctx context.Context, t *taskState, why string) {
+	a.think(ctx, t, "loop guard: "+why)
+}
+
+func buildReasoningPrompt(t *taskState, why string) []llm.Message {
+	var msgs []llm.Message
+	msgs = append(msgs, llm.Sys(
+		"You are the reasoning channel of a desktop agent. Analyze the situation and output a SHORT plan (under 120 words): what to try differently, which exact @verb action to take next, and what to verify. Plain text only, no @verbs."))
+	recent := t.transcript
+	if len(recent) > 6 {
+		recent = recent[len(recent)-6:]
+	}
+	for _, m := range recent {
+		if m.Text() == "" {
+			continue
+		}
+		msgs = append(msgs, llm.UserText(m.Role+": "+m.Text()))
+	}
+	msgs = append(msgs, llm.UserText("Reason now. Context: "+why+". Objective: "+t.objective))
+	return msgs
+}
+
+// compact performs the one explicit compaction pass: GOAL/DONE/STATE/OPEN.
+func (a *Agent) compact(ctx context.Context, t *taskState) {
+	prompt := append([]llm.Message(nil), t.transcript...)
+	prompt = append(prompt, llm.Sys(
+		"Compress the task history above into exactly four lines, each starting with the exact label, no extra formatting:\n"+
+			"GOAL: <the user's objective>\n"+
+			"DONE: <executed actions and shell outputs, so nothing is ever re-run>\n"+
+			"STATE: <what is currently visible/open on screen>\n"+
+			"OPEN: <remaining steps or pending questions>"))
+	resp, err := a.deps.ModelIface.Complete(ctx, llm.Request{Messages: prompt, Reasoning: true, MaxTokens: 300})
+	if err != nil {
+		a.deps.Logger.Printf("compaction failed: %v", err)
+		return
+	}
+	if !validCompaction(resp.Text) {
+		a.deps.Logger.Printf("compaction response invalid; deferring")
+		return
+	}
+	// rebuild: system + compacted block + newest live image turn
+	kept := []llm.Message{t.transcript[0]} // system prompt
+	kept = append(kept, llm.UserText("[CONTEXT SUMMARY]\n"+strings.TrimSpace(resp.Text)))
+	for i := len(t.transcript) - 1; i > 0; i-- {
+		if hasImage(t.transcript[i]) {
+			kept = append(kept, stripToImage(t.transcript[i]))
+			break
+		}
+	}
+	t.transcript = kept
+	t.compacted = true
+	a.deps.Logger.Printf("compacted transcript to %d messages", len(kept))
+}
+
+func hasImage(m llm.Message) bool {
+	for _, p := range m.Parts {
+		if p.Image != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func stripToImage(m llm.Message) llm.Message {
+	var parts []llm.Part
+	for _, p := range m.Parts {
+		if p.Image != nil {
+			parts = append(parts, p)
+		}
+	}
+	return llm.Message{Role: m.Role, Parts: parts}
+}
+
+func validCompaction(s string) bool {
+	for _, k := range []string{"GOAL:", "DONE:", "STATE:", "OPEN:"} {
+		if !strings.Contains(s, k) {
+			return false
+		}
+	}
+	return true
+}
+
+// --- helpers -----------------------------------------------------------
+
+// normalizedToPixel maps a 0..1000 normalized coordinate onto frame pixels.
+func normalizedToPixel(n, max int) int {
+	if max <= 0 {
+		return 0
+	}
+	v := n * max / 1000
+	if v > max-1 {
+		v = max - 1
+	}
+	if v < 0 {
+		v = 0
+	}
+	return v
+}
+
+// encodeFrame downscales to at most 1600px wide and JPEG-encodes.
+func encodeFrame(img image.Image) []byte {
+	if img == nil {
+		return nil
+	}
+	b := img.Bounds()
+	dst := img
+	if b.Dx() > 1600 {
+		w := 1600
+		h := int(float64(b.Dy()) * 1600.0 / float64(b.Dx()))
+		if h < 1 {
+			h = 1
+		}
+		out := image.NewRGBA(image.Rect(0, 0, w, h))
+		xdraw.CatmullRom.Scale(out, out.Bounds(), img, b, xdraw.Over, nil)
+		dst = out
+	}
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, dst, &jpeg.Options{Quality: 80}); err != nil {
+		return nil
+	}
+	return buf.Bytes()
+}
+
+// --- transcript appends with live-image budget -------------------------
+
+func (t *taskState) appendUser(m llm.Message)      { t.append(m) }
+func (t *taskState) appendAssistant(m llm.Message) { t.append(m) }
+
+func (t *taskState) append(m llm.Message) {
+	t.transcript = append(t.transcript, m)
+	// keep only the last 2 live screenshots; older ones become markers
+	seen := 0
+	for i := len(t.transcript) - 1; i >= 0; i-- {
+		msg := &t.transcript[i]
+		if !hasImage(*msg) {
+			continue
+		}
+		seen++
+		if seen > 2 {
+			for j := range msg.Parts {
+				if msg.Parts[j].Image != nil {
+					msg.Parts[j] = llm.Part{Text: "[older screenshot omitted]"}
+				}
+			}
+		}
+	}
+}
