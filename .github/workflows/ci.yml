@@ -63,7 +63,7 @@ jobs:
         run: dbus-run-session -- go test -count=1 -timeout 60s -v ./internal/portal/
 
   real-llama:
-    name: integration: real llama-server
+    name: integration with a real llama-server
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
