@@ -1,16 +1,25 @@
 # The wingtip `@`-verb protocol and the single static GBNF grammar
 
-*Version 0.1.0 — the normative spec.*
+*The normative spec of what the model may say and how wingtip reads it.*
 
-wingtip's model-facing action language is a set of short `@`-verbs. One assistant response = an **optional short speech line** followed by **exactly one action** (or a speech-only "closing line"). There is deliberately no JSON, no function-calling wrapper, no per-tool schemas: the verbs are terse enough to keep tokens (and prompt/KV caches) hot, and constrained enough to parse deterministically.
+wingtip's model-facing action language is a set of short `@`-verbs. One assistant response is **zero or more short speech lines followed by exactly one action**, or a **bare speech line** that says something without acting. There is no JSON, no function-calling wrapper and no per-tool schemas: the verbs are terse enough to keep tokens (and the prompt/KV cache) hot, and constrained enough to parse deterministically.
+
+## Grammar-required, with no fallback
+
+- **One static GBNF grammar** (`build/grammar/wingtip.gbnf`, embedded in the binary) is sent as the top-level `grammar` field of **every** action request. There is no "normal" and no "quiet" mode and nothing is switched at runtime: the grammar always gives the model the *option* of speech lines before its action, and the **system prompt** guides judgment about *when* to speak.
+- **The server must enforce the grammar.** At startup (and in `wingtip doctor`) wingtip runs two probes against the configured server before any task can start:
+  1. a canary request whose grammar admits exactly one string, `WINGTIP-GBNF-OK`, attached to an unrelated question ("Write one sentence about the weather."). A server that enforces grammars can only answer with the canary; a server that ignores the `grammar` field answers the question.
+  2. a one-token request carrying wingtip's own grammar, which proves the server's GBNF dialect parses it.
+  A server that ignores the field, rejects it, or rejects wingtip's grammar is refused with an actionable error naming the endpoint and what it did. An unreachable server is reported as a connection problem, not as a grammar verdict.
+- **There is no lenient parser.** Before 1.0, endpoints without grammar support were served without the grammar and their prose was scraped for verb lines. That path is gone: without a server-side constraint nothing can guarantee that a turn is an action rather than commentary, and every "repair" on the client side silently changes what the model asked for. Anything that does not parse is a broken turn (see below).
+- **Endpoints.** Both inference modes end at a llama.cpp-compatible server: `local-server` (your own `llama-server`, optionally on another machine) or `managed` (wingtip downloads and starts `llama-server`). `api_key` exists only for an authenticated self-hosted server.
 
 ## Grammar philosophy
 
-- **One single static GBNF file** (`build/grammar/wingtip.gbnf`) is used for *every* request to llama.cpp-compatible servers. There are no "normal" and "quiet" modes and no dynamic grammar switching — the grammar always gives the model the *option* of a short `"..."` speech line before its action, and the **system prompt** guides judgment about *when* to speak:
-  - speak at meaningful phases: opening an app, navigating to a site, searching, asking a question, escalating (`@T`), finishing (`@D`);
-  - stay silent during routine work: scrolling, minor retries, intermediate clicks.
-- Speech and the following verb are separated by **a single space, not a newline** — one token cheaper, and the wingtip parser is lenient: a stray newline after the closing quote (common when no grammar enforcement exists, e.g. cloud endpoints) is tolerated. This is the "auto-inject `\n@`" trick in reverse: instead of forcing the model to emit separator tokens, wingtip's parser accepts both forms, and when *wingtip itself* echoes the assistant turn back into the transcript it writes `"speech" @C 500 500` — canonical, minimal.
-- When the grammar reaches an accepting state, llama.cpp forces EOS — so every turn is naturally exactly one action. One action per turn is a core correctness property: **capture → decide → act → settle → re-capture**; the model never queues a burst of actions against a world it can no longer see.
+- Speak at meaningful phases: opening an app, navigating to a site, searching, asking a question, escalating (`@T`), finishing (`@D`). Stay silent during routine work: scrolling, minor retries, intermediate clicks. The system prompt says so; the grammar merely allows it.
+- Speech and the following verb are separated by **a single space, not a newline**: one token cheaper, and the transcript stays one line per turn. When wingtip echoes an assistant turn back into the transcript it writes the same canonical form, `"speech" @C 500 500`.
+- When the grammar reaches an accepting state, llama.cpp forces EOS, so every turn is naturally exactly one action. One action per turn is a core correctness property: **capture → decide → act → settle → re-capture**; the model never queues a burst of actions against a world it can no longer see.
+- Numbers are capped at four digits (`[0-9]{1,4}`): nothing the agent does needs more, and a short class is cheaper to enforce while sampling.
 
 ## The verbs
 
@@ -26,49 +35,77 @@ Coordinates `x y` are **normalized 0..1000** over the visible screen image as se
 | `@S dx dy` | scroll | ±1000 scale; positive dy scrolls down |
 | `@I "text"` | type text | literal; use `@K "enter"` for newlines/submit |
 | `@K "combo"` | key combo | `enter`, `esc`, `ctrl+alt+t`, `shift+home`, `f5`… |
-| `@X "command"` | built-in shell tool | gated: allowlist auto-runs, everything else asks |
+| `@X "command"` | built-in shell tool | gated: allowlisted commands auto-run, everything else asks |
 | `@W sec` | **watch** | wait until the screen *changes* or `sec` elapses; wakes immediately on interrupt |
 | `@P sec` | **pause** | plain interruptible sleep |
-| `@Q "q" "a" "b" ["c" "d"]` | multiple-choice card | 2–4 clickable options rendered in the chat UI; timeout = no answer |
+| `@Q "q" "a" "b" ["c" ["d"]]` | multiple-choice card | 2–4 clickable options; timeout = no answer |
 | `@T` | **think** | triggers a separate reasoning-on request; the reasoned content is retained in context even if the screen shifted meanwhile (the pre-click diff still protects stale clicks) |
 | `@D` | **done** | exits the inner task loop back to the always-listening outer loop; interrupts active TTS and speaks the completion line |
 
-Speech lines `"..."` may not contain `"`, newline, or `@` (grammar-enforced) so a speech line can never be confused with a verb. Typed text and command arguments may contain `@` and apostrophes (only `"` and newline are excluded).
+Speech text may not contain `"`, a newline or `@` (grammar-enforced), so a speech line can never be confused with a verb. Typed text and command arguments may contain `@` and apostrophes; only `"` and newline are excluded, and wingtip replaces those two characters when it echoes such text back.
 
-## Grammar (exact)
+## How a speech-only turn ends
 
-See `build/grammar/wingtip.gbnf` (embedded into the binary via `go:embed`). Normalized summary:
+A turn that only talks has no verb. Two designs were considered:
+
+| Design | Wire form | Extra tokens per speech-only turn | Reliability under the grammar |
+| --- | --- | --- | --- |
+| **A. Bare speech closed by a newline** (chosen) | `"I'm still looking at the page."` + newline | 0 | The grammar forces the newline after the closing quote; the model cannot forget it |
+| B. Explicit say-only verb | `"I'm still looking at the page." @E` + newline | 2–3 (space, verb, newline) | Also forced by the grammar |
+
+Both are equally reliable once the server enforces the grammar, because neither terminator can be omitted; B only adds tokens to every conversational turn and one more rule the model has to learn from the transcript. The grammar is therefore:
 
 ```
 root     ::= message
 message  ::= (say " ")* final
 final    ::= action | close
-close    ::= say "\n"          # pure-speech turn end
+close    ::= say "\n"
 say      ::= "\"" speech "\""
 speech   ::= [^"\n@]+
 action   ::= act-c | act-2 | act-r | act-m | act-i | act-k | act-s
            | act-g | act-x | act-w | act-p | act-q | act-t | act-d
-act-c    ::= "@C " num " " num "\n"      # ... etc, per file
+act-c    ::= "@C " num " " num "\n"
+act-2    ::= "@2 " num " " num "\n"
+act-r    ::= "@R " num " " num "\n"
+act-m    ::= "@M " num " " num "\n"
+act-i    ::= "@I " arg "\n"
+act-k    ::= "@K " arg "\n"
+act-s    ::= "@S " snum " " snum "\n"
+act-g    ::= "@G " num " " num " " num " " num "\n"
+act-x    ::= "@X " arg "\n"
+act-w    ::= "@W " sec "\n"
+act-p    ::= "@P " sec "\n"
+act-q    ::= "@Q " arg " " arg (" " arg)? (" " arg)? "\n"
+act-t    ::= "@T\n"
+act-d    ::= "@D\n"
+arg      ::= "\"" [^\n"]+ "\""
+num      ::= [0-9]{1,4}
+snum     ::= "-" num | num
+sec      ::= [0-9]{1,4}
 ```
 
-`num` and `sec` are digit strings; the Go parser validates `0..1000` and seconds bounds, clamping with a logged warning rather than failing the turn.
+The form stays unambiguous for the parser because of what `speech` excludes: a closing quote followed by a newline can only end a speech-only turn, and a closing quote followed by a space must be followed by another speech line or an action.
+
+## Strict parsing
+
+`internal/protocol.Parse` accepts exactly what the grammar can produce, plus CRLF line endings and trailing whitespace. Everything else is an error:
+
+- prose, Markdown fences or commentary around or after a verb;
+- a newline between a speech line and its verb (not in the grammar);
+- more than one action in a turn, or content after a complete action;
+- fewer than 2 or more than 4 options for `@Q`.
+
+When a turn does not parse, the agent logs the reason, keeps the raw text in the transcript together with a `[protocol error: …]` note so the model can recover, executes nothing, and after three broken turns in a row runs a reasoning pass. On a server that passed the startup probes this path is only reachable if the server's grammar enforcement is broken; wingtip never guesses at what a malformed turn meant.
+
+Coordinates and seconds outside their bounds (`0..1000`, `0..3600`) are clamped to the bound rather than failing the turn.
 
 ## Anti-loop guardrail
 
-If the model repeats the exact same action **3 times**, or the screen is unchanged after **3 consecutive post-action captures**, wingtip automatically injects a `@T` reasoning pass (a separate reasoning-on request whose result is retained in context) and feeds the fresh frame, breaking the loop.
-
-## Fallback parser (cloud endpoints)
-
-Cloud endpoints don't accept GBNF, so the server-side grammar is omitted and the response is parsed with a tolerant scanner:
-
-1. Strip markdown fences/backticks.
-2. Speech lines: quoted runs matching the say pattern.
-3. The first well-formed verb line (see the regex table in `internal/protocol/fallback.go`) wins; trailing prose after the verb is ignored.
-4. Out-of-range coordinates are clamped and logged.
+If the model repeats the exact same action **3 times**, or the screen is unchanged after **3 consecutive post-action captures**, wingtip automatically injects a reasoning pass (a separate unconstrained request whose result is retained in context) and feeds the fresh frame, breaking the loop.
 
 ## Compaction contract (context)
 
-wingtip never rewrites context per-turn (cache preservation). At ~80% of the configured context window it performs **one** explicit compaction pass through the same configured server, strictly:
+wingtip never rewrites context per-turn (cache preservation). When the prompt reaches ~80% of the configured context window it performs an explicit compaction pass through the same server, with the grammar lifted for that one request, strictly:
 
 ```
 GOAL:  <the user's objective>
@@ -77,4 +114,4 @@ STATE: <what is currently visible/open on screen>
 OPEN:  <remaining steps or pending questions>
 ```
 
-Older turns are replaced by the compacted block; the last 1–2 live screenshots and recent turns are preserved. `[screen unchanged]` markers keep unchanged frames out of the transcript entirely.
+Older turns are replaced by the compacted block; the newest live screenshot is preserved. `[screen unchanged]` markers keep unchanged frames out of the transcript entirely. The size is measured with the **token count the server reports** for the request it just answered (llama-server reports it in the final streaming chunk), plus an estimate for the few messages appended since; without a reported count the whole transcript is estimated from its characters (about four characters per token, plus a fixed cost per image). Compaction can therefore repeat in a long task, but at most once every eight turns, so a summary that fails to shrink the transcript cannot trigger a loop.

@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -80,16 +81,27 @@ func TestParseCanonical(t *testing.T) {
 	}
 }
 
-func TestParseLenientNewlineAfterSpeech(t *testing.T) {
-	m, err := Parse("\"opening chrome\"\n@C 512 300\n")
+// A newline between speech and verb is not in the grammar; a
+// grammar-constrained server can never produce it, and the parser must not
+// paper over a broken turn.
+func TestParseRejectsNewlineAfterSpeech(t *testing.T) {
+	if _, err := Parse("\"opening chrome\"\n@C 512 300\n"); err == nil {
+		t.Fatal("a newline between speech and verb must not parse")
+	}
+	// CRLF line endings and trailing whitespace are tolerated
+	m, err := Parse("\"opening chrome\" @C 512 300\r\n")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(m.Speech) != 1 || m.Speech[0] != "opening chrome" {
-		t.Fatalf("speech: %v", m.Speech)
-	}
 	if m.Action == nil || m.Action.Kind != KClick || m.Action.X != 512 {
 		t.Fatalf("action: %+v", m.Action)
+	}
+	// a speech line must be closed by a newline
+	if _, err := Parse("\"just talking\""); err == nil {
+		t.Fatal("an unterminated speech turn must not parse")
+	}
+	if _, err := Parse("\"dangling\" "); err == nil {
+		t.Fatal("speech without a following action must not parse")
 	}
 }
 
@@ -101,12 +113,27 @@ func TestParseQ(t *testing.T) {
 	if m.Action.Kind != KAsk || m.Action.Question != "Which site?" || len(m.Action.Options) != 2 {
 		t.Fatalf("%+v", m.Action)
 	}
-	m, err = Parse("@Q \"q?\" \"a\" \"b\" \"c\" \"d\"\n")
-	if err != nil {
-		t.Fatal(err)
+	for n := 3; n <= 4; n++ {
+		in := "@Q \"q?\""
+		for i := 0; i < n; i++ {
+			in += fmt.Sprintf(" \"opt %d\"", i)
+		}
+		m, err = Parse(in + "\n")
+		if err != nil {
+			t.Fatalf("%d options: %v", n, err)
+		}
+		if len(m.Action.Options) != n {
+			t.Fatalf("want %d opts, got %v", n, m.Action.Options)
+		}
 	}
-	if len(m.Action.Options) != 4 {
-		t.Fatalf("want 4 opts, got %v", m.Action.Options)
+	// the grammar allows 2..4 options; more (or fewer) is a broken turn
+	for _, in := range []string{
+		"@Q \"q?\" \"a\"\n",
+		"@Q \"q?\" \"a\" \"b\" \"c\" \"d\" \"e\"\n",
+	} {
+		if _, err := Parse(in); err == nil {
+			t.Errorf("Parse(%q): expected error", in)
+		}
 	}
 }
 
@@ -152,39 +179,50 @@ func TestParseErrors(t *testing.T) {
 	}
 }
 
-func TestParseFallback(t *testing.T) {
-	in := "I'll open Firefox for you.\n\n```@C 100 200\n```\nDone!"
-	m, err := ParseFallback(in)
-	if err != nil {
-		t.Fatal(err)
+// Prose, fences and commentary are not the protocol. There is no lenient
+// parser any more: a grammar-constrained server cannot emit these, and an
+// endpoint that does is refused before it ever gets a task.
+func TestParseRejectsProse(t *testing.T) {
+	for _, in := range []string{
+		"I'll open Firefox for you.\n\n```@C 100 200\n```\nDone!",
+		"\"Opening Chrome.\" @C 55 66\n(ignore this)",
+		"\"I'm still looking at the page.\"",
+		"@W 3 (waiting for the page to load)",
+		"Sure! @C 1 2",
+	} {
+		if _, err := Parse(in); err == nil {
+			t.Errorf("Parse(%q): expected error", in)
+		}
 	}
-	if m.Action == nil || m.Action.Kind != KClick || m.Action.X != 100 || m.Action.Y != 200 {
-		t.Fatalf("%+v", m.Action)
+}
+
+func TestCanonical(t *testing.T) {
+	cases := [][2]string{
+		{"\"opening chrome\" @C 500 250\n", "\"opening chrome\" @C 500 250\n"},
+		{"@T\n", "@T\n"},
+		{"@Q \"which?\" \"a\" \"b\"\n", "@Q \"which?\" \"a\" \"b\"\n"},
+		{"\"just talking\"\n", "\"just talking\"\n"},
+		{"\"a\" \"b\"\n", "\"a\" \"b\"\n"},
+		{"\"a\" \"b\" @D\n", "\"a\" \"b\" @D\n"},
 	}
-	// prose speech recognized before the verb
-	in = "\"Opening Chrome.\" @C 55 66\n(ignore this)"
-	m, err = ParseFallback(in)
-	if err != nil {
-		t.Fatal(err)
+	for _, c := range cases {
+		m, err := Parse(c[0])
+		if err != nil {
+			t.Fatalf("Parse(%q): %v", c[0], err)
+		}
+		if got := m.Canonical(); got != c[1] {
+			t.Errorf("Canonical(%q) = %q, want %q", c[0], got, c[1])
+		}
+		// the canonical form is itself a valid turn
+		if _, err := Parse(m.Canonical()); err != nil {
+			t.Errorf("Canonical(%q) does not re-parse: %v", c[0], err)
+		}
 	}
-	if len(m.Speech) != 1 || m.Speech[0] != "Opening Chrome." {
-		t.Fatalf("speech %v", m.Speech)
-	}
-	// no verb: pure speech
-	m, err = ParseFallback("\"I'm still looking at the page.\"")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if m.Action != nil || len(m.Speech) != 1 {
-		t.Fatalf("%+v", m)
-	}
-	// verb with prose after numbers
-	m, err = ParseFallback("@W 3 (waiting for the page to load)")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if m.Action.Kind != KWatch || m.Action.Seconds != 3 {
-		t.Fatalf("%+v", m.Action)
+	// text that cannot appear inside a quoted argument is rewritten so the
+	// echoed turn stays parseable
+	m := Message{Action: &Action{Kind: KType, Text: "a\"b\nc"}}
+	if got, want := m.Canonical(), "@I \"a'b c\"\n"; got != want {
+		t.Errorf("Canonical escapes: got %q, want %q", got, want)
 	}
 }
 
@@ -239,5 +277,45 @@ func TestGrammarEmbedded(t *testing.T) {
 		if !strings.Contains(g, verb+"    ::=") {
 			t.Errorf("grammar missing rule %s", verb)
 		}
+	}
+	// the parser and the grammar agree on the limits
+	for _, rule := range []string{
+		`close    ::= say "\n"`,
+		`act-q    ::= "@Q " arg " " arg (" " arg)? (" " arg)? "\n"`,
+		`num      ::= [0-9]{1,4}`,
+		`sec      ::= [0-9]{1,4}`,
+		`speech   ::= [^"\n\r@]+`,
+	} {
+		if !strings.Contains(g, rule) {
+			t.Errorf("grammar missing rule %q", rule)
+		}
+	}
+	if strings.Contains(g, "fallback") {
+		t.Error("grammar header still describes a fallback mode")
+	}
+	// llama.cpp's GBNF parser ends a rule at the newline, has only "#"
+	// comments, and the file stays plain ASCII: both parser rules were
+	// learned the hard way against a real llama-server.
+	for _, line := range strings.Split(g, "\n") {
+		trimmed := strings.TrimSpace(line)
+		switch {
+		case strings.HasPrefix(trimed, "#"):
+			// comment
+		case strings.HasPrefix(trimmed, "//"):
+			t.Errorf("grammar uses a // comment, which llama.cpp rejects: %q", line)
+		case strings.HasPrefix(trimmed, "|"):
+			t.Errorf("rule wraps onto a second line, which llama.cpp rejects: %q", line)
+		case strings.Contains(trimmed, "\"@") && !strings.HasSuffix(trimmed, "\"\n\""):
+			t.Errorf("action rule must end the turn with a newline literal: %q", line)
+		}
+	}
+	for i := 0; i < len(g); i++ {
+		if g[i] > 0x7e || (g[i] < 0x20 && g[i] != '\n') {
+			t.Errorf("grammar must stay plain ASCII, found byte 0x%02x", g[i])
+			break
+		}
+	}
+	if !strings.HasPrefix(strings.TrimSpace(strings.SplitN(g, "\n", 2)[0]), "# wingtip") {
+		t.Error("grammar must open with a # header comment")
 	}
 }

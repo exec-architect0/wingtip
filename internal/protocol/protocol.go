@@ -1,14 +1,17 @@
-// Package protocol implements the wingtip @-verb action language: the
-// strict parser (for grammar-constrained llama.cpp servers) and a lenient
-// fallback parser (for cloud endpoints without grammar support).
+// Package protocol implements the wingtip @-verb action language and its
+// strict parser. The wire form is exactly what build/grammar/wingtip.gbnf
+// allows a llama.cpp server to produce:
 //
-// The wire form is:   ("speech ")* (action | "speech"\n)
-// Speech lines are quoted; the parser is tolerant of stray newlines the
-// model might emit between the closing quote and the verb when no
-// server-side grammar enforcement exists.
+//	("speech ")* final
+//
+// where final is one @-verb or a bare speech line closed by a newline.
+// There is no lenient second parser: every action request is grammar
+// constrained on the server, so anything that does not parse is a broken
+// turn and is reported as such.
 package protocol
 
 import (
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -142,41 +145,34 @@ func sdelta(s string) (int, error) {
 	return sign * v, nil
 }
 
-// Parse parses one assistant turn in strict (canonical) mode. It accepts
-// the grammar form plus minor leniency: optional newlines between the
-// speech quote and the verb, and trailing whitespace after the action.
-// Anything else is an error; callers should then try ParseFallback.
+// Parse parses one assistant turn in canonical form. It accepts the
+// grammar's wire form plus CRLF line endings and trailing whitespace;
+// anything else is an error.
 func Parse(raw string) (Message, error) {
 	s := strings.TrimLeft(raw, " \t\r\n")
 	var speech []string
 
-	// Consume speech lines: `"text"` followed by a separator.
-	// Canonical separator is a single space; a newline is accepted
-	// leniently. A speech followed by newline+EOF is a "close"
-	// (pure-speech turn, nil action).
+	// Consume speech lines: `"text"` followed by a single space. A speech
+	// line followed by a newline is the turn's close (pure speech).
 	for {
 		rest, line, ok := readSay(s)
 		if !ok {
 			break
 		}
+		speech = append(speech, line)
 		switch {
-		case rest == "" || strings.HasPrefix(rest, " \t"[0:1]) || strings.HasPrefix(rest, "\t"):
-			// space separator (canonical) or end of input
-			tail := strings.TrimLeft(rest, " \t")
-			speech = append(speech, line)
-			if tail == "" {
-				return Message{Speech: speech, Raw: raw}, nil
+		case strings.HasPrefix(rest, " "):
+			s = strings.TrimLeft(rest[1:], " \t")
+			if s == "" {
+				return Message{}, errors.New("speech is not followed by an action")
 			}
-			s = tail
-		case strings.HasPrefix(rest, "\n"):
-			tail := strings.TrimLeft(rest, " \t\r\n")
-			speech = append(speech, line)
-			if tail == "" {
-				return Message{Speech: speech, Raw: raw}, nil // close
+		case strings.HasPrefix(rest, "\n"), strings.HasPrefix(rest, "\r\n"):
+			if strings.TrimSpace(rest) != "" {
+				return Message{}, fmt.Errorf("unexpected content after a closing speech line")
 			}
-			s = tail
+			return Message{Speech: speech, Raw: raw}, nil
 		default:
-			return Message{}, fmt.Errorf("unexpected %q after speech", rest[0])
+			return Message{}, fmt.Errorf("unexpected %q after speech", firstRune(rest))
 		}
 	}
 
@@ -188,6 +184,13 @@ func Parse(raw string) (Message, error) {
 		return Message{}, fmt.Errorf("unexpected trailing content %q", clamp(rest, 40))
 	}
 	return Message{Speech: speech, Action: act, Raw: raw}, nil
+}
+
+func firstRune(s string) string {
+	if s == "" {
+		return ""
+	}
+	return s[:1]
 }
 
 func clamp(s string, n int) string {
@@ -394,7 +397,7 @@ func readAsk(s string) (q string, opts []string, rest string, err error) {
 	if err != nil {
 		return "", nil, "", err
 	}
-	for len(opts) < 5 { // read at most 5 to detect over-limit
+	for len(opts) < 5 { // read one past the limit to report it
 		var o string
 		var e error
 		o, s, e = readArg(s)
@@ -403,11 +406,8 @@ func readAsk(s string) (q string, opts []string, rest string, err error) {
 		}
 		opts = append(opts, o)
 	}
-	if len(opts) < 2 {
+	if len(opts) < 2 || len(opts) > 4 {
 		return "", nil, "", fmt.Errorf("@Q needs 2..4 options, got %d", len(opts))
-	}
-	if len(opts) > 4 {
-		opts = opts[:4] // grammar's star can emit more; clamp to 4
 	}
 	return q, opts, strings.TrimLeft(s, " \t"), nil
 }
@@ -457,4 +457,31 @@ func (a *Action) Wire() string {
 		return a.Kind.String()
 	}
 	return "?"
+}
+
+// Canonical renders a Message back to canonical wire form (speech lines
+// joined by spaces, then the verb). Used when wingtip echoes an assistant
+// turn into the transcript — minimal tokens, cache-friendly. The result
+// always re-parses, so the model only ever sees grammar-shaped history.
+func (m Message) Canonical() string {
+	var b strings.Builder
+	for i, sp := range m.Speech {
+		b.WriteString(`"`)
+		b.WriteString(sp)
+		b.WriteString(`"`)
+		if i < len(m.Speech)-1 || m.Action != nil {
+			b.WriteString(" ")
+		}
+	}
+	if a := m.Action; a != nil {
+		b.WriteString(a.Wire())
+	}
+	b.WriteString("\n") // pure speech turns close on the newline
+	return b.String()
+}
+
+// sanitize makes text safe to echo inside a quoted wire argument.
+func sanitize(s string) string {
+	r := strings.NewReplacer(`"`, "'", "\n", " ", "\r", "")
+	return r.Replace(s)
 }
