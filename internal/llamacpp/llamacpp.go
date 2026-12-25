@@ -9,13 +9,17 @@ package llamacpp
 import (
 	"archive/tar"
 	"compress/gzip"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 )
@@ -31,14 +35,37 @@ type Spec struct {
 	MMProjURL string
 
 	Quant     string
-	Port      int // 0 = auto
+	Port      int // 0 = pick a free port
 	Context   int // default 16384 (the 8 GB laptop sanity baseline)
 	Threads   int
 	GPULayers int
 }
 
-// llama-server release asset name (CPU linux x64).
-const serverAsset = "llama-server-linux-x64.tar.gz"
+const (
+	// llama.cpp publishes one GitHub release per build (`bNNNNN`). Its CPU
+	// archives are `llama-<build>-bin-ubuntu-<arch>.tar.gz`, each holding a
+	// `llama-<build>/` directory with the binaries. The stable release (for
+	// example `v1.2.0`) carries only markerAsset, a text file naming the
+	// build it tracks, so the build is resolved at download time.
+	markerAsset = "nightly-tag.txt"
+	// downloadTimeout bounds one whole file transfer; GGUF models are
+	// gigabytes and transfers resume from the `.part` file on retry.
+	downloadTimeout = 30 * time.Minute
+	// maxMarkerBytes caps the marker / API responses read into memory.
+	maxMarkerBytes = 1 << 20
+)
+
+var (
+	// serverRepo is the upstream llama.cpp repository; tests point it at a
+	// local server.
+	serverRepo = "ggml-org/llama.cpp"
+	// releaseBase is the GitHub front page; tests point it at a local server.
+	releaseBase = "https://github.com"
+	// apiBase is the GitHub REST API, used only when a release has no marker.
+	apiBase = "https://api.github.com"
+	// httpClient is shared so tests can shorten the timeout.
+	httpClient = &http.Client{Timeout: downloadTimeout}
+)
 
 // Server binary cache location.
 func binDir() string {
@@ -49,48 +76,150 @@ func binDir() string {
 // ServerBin returns the cached llama-server path ("" when absent).
 func ServerBin() string {
 	p := filepath.Join(binDir(), "llama-server")
-	if _, err := os.Stat(p); err == nil {
+	if fileExists(p) {
 		return p
 	}
 	return ""
 }
 
-// DownloadServer fetches llama-server from the llama.cpp GitHub release.
-func DownloadServer(version string) (string, error) {
-	bin := filepath.Join(binDir(), "llama-server")
-	if _, err := os.Stat(bin); err == nil {
-		return bin, nil
+// ServerBuild returns the build tag of the cached llama-server ("" when
+// unknown).
+func ServerBuild() string {
+	b, err := os.ReadFile(filepath.Join(binDir(), "llama-server.build"))
+	if err != nil {
+		return ""
 	}
-	if version == "" {
-		version = "latest"
-	}
-	// llama.cpp publishes tagged releases with prebuilt server tarballs.
-	url := fmt.Sprintf("https://github.com/ggml-org/llama.cpp/releases/download/%s/%s", version, serverAsset)
-	if err := os.MkdirAll(binDir(), 0o755); err != nil {
-		return "", err
-	}
-	tmp := bin + ".tmp"
-	if err := httpGetFile(url, tmp); err != nil {
-		// fall back to the latest release assets API
-		if v, verr := latestTag(); verr == nil {
-			url = fmt.Sprintf("https://github.com/ggml-org/llama.cpp/releases/download/%s/%s", v, serverAsset)
-			if err2 := httpGetFile(url, tmp); err2 != nil {
-				return "", fmt.Errorf("llama-server download failed: %v / %v", err, err2)
-			}
-		} else {
-			return "", fmt.Errorf("llama-server download failed: %v", err)
-		}
-	}
-	// extract: the tarball contains a single llama-server binary
-	if err := extractTarGzSingle(tmp, bin, "llama-server"); err != nil {
-		return "", err
-	}
-	os.Remove(tmp)
-	_ = os.Chmod(bin, 0o755)
-	return bin, nil
+	return strings.TrimSpace(string(b))
 }
 
-// Downloaded marks model-file resolution.
+// cpuArch maps GOARCH onto the llama.cpp archive suffix.
+func cpuArch() string {
+	if runtime.GOARCH == "arm64" {
+		return "arm64"
+	}
+	return "x64"
+}
+
+// serverArchiveURL builds the CPU archive URL for one build.
+func serverArchiveURL(base, repo, build, arch string) string {
+	return fmt.Sprintf("%s/%s/releases/download/%s/llama-%s-bin-ubuntu-%s.tar.gz", base, repo, build, build, arch)
+}
+
+// resolveBuild returns the llama.cpp build tag for a release ref.
+func resolveBuild(ctx context.Context, repo, ref string) (string, error) {
+	if ref == "" {
+		ref = "latest"
+	}
+	marker := fmt.Sprintf("%s/%s/releases/download/%s/%s", releaseBase, repo, ref, markerAsset)
+	body, status, err := getBody(ctx, marker)
+	if err != nil {
+		return "", err
+	}
+	if status == http.StatusOK {
+		tag := strings.TrimSpace(string(body))
+		if validTag(tag) {
+			return tag, nil
+		}
+		return "", fmt.Errorf("llamacpp: %s does not name a build: %q", markerAsset, clampS(tag))
+	}
+	// No marker on this release: the ref is either a build tag itself
+	// (b13368) or a fork that still tags its releases the old way.
+	if ref != "latest" {
+		if validTag(ref) {
+			return ref, nil
+		}
+		return "", fmt.Errorf("llamacpp: %q is not a llama.cpp release tag", ref)
+	}
+	api := fmt.Sprintf("%s/repos/%s/releases/latest", apiBase, repo)
+	body, status, err = getBody(ctx, api)
+	if err != nil {
+		return "", err
+	}
+	if status != http.StatusOK {
+		return "", fmt.Errorf("GET %s: %s", api, http.StatusText(status))
+	}
+	var m struct {
+		TagName string `json:"tag_name"`
+	}
+	if err := json.Unmarshal(body, &m); err != nil {
+		return "", fmt.Errorf("llamacpp: latest release: %w", err)
+	}
+	if !validTag(m.TagName) {
+		return "", errors.New("llamacpp: could not resolve the latest llama.cpp release")
+	}
+	return m.TagName, nil
+}
+
+func validTag(tag string) bool {
+	if tag == "" || len(tag) > 64 {
+		return false
+	}
+	for _, r := range tag {
+		ok := r == '.' || r == '-' || r == '_' ||
+			(r >= '0' && r <= '9') || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// getBody fetches url and returns (body, status); only transport errors
+// are errors.
+func getBody(ctx context.Context, url string) ([]byte, int, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxMarkerBytes))
+	if err != nil {
+		return nil, resp.StatusCode, err
+	}
+	return body, resp.StatusCode, nil
+}
+
+// DownloadServer fetches the CPU llama-server build from the llama.cpp
+// GitHub releases. pin selects a release: "" or "latest" tracks the
+// stable release, "v1.2.0" a stable tag, "b13368" one build. A cached
+// binary is reused unless refresh is set. It returns the binary path and
+// the build tag.
+func DownloadServer(ctx context.Context, pin string, refresh bool) (string, string, error) {
+	bin := filepath.Join(binDir(), "llama-server")
+	if !refresh && fileExists(bin) {
+		build := ServerBuild()
+		if build == "" {
+			build = "cached"
+		}
+		return bin, build, nil
+	}
+	build, err := resolveBuild(ctx, serverRepo, pin)
+	if err != nil {
+		return "", "", err
+	}
+	url := serverArchiveURL(releaseBase, serverRepo, build, cpuArch())
+	if err := os.MkdirAll(binDir(), 0o755); err != nil {
+		return "", "", err
+	}
+	tmp := filepath.Join(binDir(), "llama-server.download.tar.gz")
+	if err := downloadHTTP(ctx, url, tmp); err != nil {
+		return "", "", fmt.Errorf("llama-server download failed: %w", err)
+	}
+	defer os.Remove(tmp)
+	if err := extractTarGzSingle(tmp, bin, "llama-server"); err != nil {
+		return "", "", err
+	}
+	if err := os.WriteFile(bin+".build", []byte(build+"\n"), 0o644); err != nil {
+		return "", "", err
+	}
+	return bin, build, nil
+}
+
+// ModelFiles are the resolved local model files.
 type ModelFiles struct {
 	Model  string
 	MMProj string
@@ -99,60 +228,78 @@ type ModelFiles struct {
 
 // ResolveModels ensures the model files exist locally, downloading from
 // the HF repo (or direct URLs) as needed. Returns local paths.
-func ResolveModels(s Spec) (ModelFiles, error) {
+func ResolveModels(ctx context.Context, s Spec) (ModelFiles, error) {
 	modelsDir := filepath.Join(binDir(), "models")
 	if err := os.MkdirAll(modelsDir, 0o755); err != nil {
 		return ModelFiles{}, err
 	}
 	var out ModelFiles
 
-	get := func(name, repoURL string) (string, error) {
+	get := func(name, url string) (string, error) {
 		if name == "" {
 			return "", nil
 		}
-		dst := filepath.Join(modelsDir, name)
-		if _, err := os.Stat(dst); err == nil {
+		dst, err := modelPath(modelsDir, name)
+		if err != nil {
+			return "", err
+		}
+		if fileExists(dst) {
 			return dst, nil
 		}
-		if repoURL != "" {
-			return dst, downloadHTTP(repoURL, dst)
+		if url == "" {
+			return "", fmt.Errorf("no source for %s", name)
 		}
-		return dst, fmt.Errorf("no source for %s", name)
+		return dst, downloadHTTP(ctx, url, dst)
 	}
 
-	if s.ModelURL != "" {
-		p, err := get(s.Filename, s.ModelURL)
-		if err != nil {
-			return out, err
+	modelSrc := s.ModelURL
+	if modelSrc == "" {
+		if s.Repo == "" {
+			return out, errors.New("spec needs repo or model_url")
 		}
-		out.Model = p
-	} else if s.Repo != "" {
-		if _, err := get(s.Filename, hfURL(s.Repo, s.Filename)); err != nil {
-			return out, err
-		}
-		out.Model = filepath.Join(modelsDir, s.Filename)
-	} else {
-		return out, fmt.Errorf("spec needs repo or model_url")
+		modelSrc = hfURL(s.Repo, s.Filename)
 	}
+	p, err := get(s.Filename, modelSrc)
+	if err != nil {
+		return out, err
+	}
+	out.Model = p
 
-	if s.MMProjURL != "" || s.MMProj != "" {
+	if s.MMProj != "" || s.MMProjURL != "" {
 		url := s.MMProjURL
-		name := s.MMProj
 		if url == "" {
 			url = hfURL(s.Repo, s.MMProj)
 		}
-		if _, err := get(name, url); err != nil {
+		p, err := get(s.MMProj, url)
+		if err != nil {
 			return out, err
 		}
-		out.MMProj = filepath.Join(modelsDir, name)
+		out.MMProj = p
 	}
 	if s.Lora != "" {
-		if _, err := get(s.Lora, hfURL(s.Repo, s.Lora)); err != nil {
+		p, err := get(s.Lora, hfURL(s.Repo, s.Lora))
+		if err != nil {
 			return out, err
 		}
-		out.Lora = filepath.Join(modelsDir, s.Lora)
+		out.Lora = p
 	}
 	return out, nil
+}
+
+// modelPath keeps a model file inside modelsDir. Repo files may live in
+// subdirectories, but the relative path must stay below the model cache.
+func modelPath(modelsDir, name string) (string, error) {
+	clean := filepath.Clean(filepath.FromSlash(name))
+	if clean == "." || filepath.IsAbs(clean) || clean == ".." ||
+		strings.HasPrefix(clean, ".."+string(filepath.Separator)) ||
+		strings.Contains(clean, "\\") || strings.HasPrefix(clean, "/") {
+		return "", fmt.Errorf("invalid model file name %q", name)
+	}
+	dst := filepath.Join(modelsDir, clean)
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return "", err
+	}
+	return dst, nil
 }
 
 func hfURL(repo, file string) string {
@@ -164,25 +311,31 @@ type Server struct {
 	cmd    *exec.Cmd
 	Port   int
 	Binary string
+
+	done    chan struct{}
+	exitErr error
 }
 
-// Start launches llama-server and health-polls it.
+// Start launches llama-server on a free port and health-polls it.
 func Start(s Spec, model ModelFiles) (*Server, error) {
 	bin := ServerBin()
 	if bin == "" {
-		return nil, fmt.Errorf("llamacpp: llama-server not present; run wingtip llama init")
+		return nil, errors.New("llamacpp: llama-server not present; run wingtip llama init")
 	}
 	port := s.Port
 	if port == 0 {
-		port = 8123
+		var err error
+		if port, err = pickPort(); err != nil {
+			return nil, err
+		}
 	}
-	ctx := 16384
+	ctxSize := 16384
 	if s.Context > 0 {
-		ctx = s.Context
+		ctxSize = s.Context
 	}
 	args := []string{
 		"-m", model.Model,
-		"-c", fmt.Sprint(ctx),
+		"-c", fmt.Sprint(ctxSize),
 		"--host", "127.0.0.1",
 		"--port", fmt.Sprint(port),
 		"--no-webui",
@@ -205,17 +358,82 @@ func Start(s Spec, model ModelFiles) (*Server, error) {
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("llama-server: %w", err)
 	}
-	srv := &Server{cmd: cmd, Port: port, Binary: bin}
+	srv := &Server{cmd: cmd, Port: port, Binary: bin, done: make(chan struct{})}
+	go func() {
+		srv.exitErr = cmd.Wait()
+		close(srv.done)
+	}()
 	if err := srv.waitHealthy(120 * time.Second); err != nil {
+		srv.Stop()
+		return nil, err
+	}
+	if err := srv.checkModel(model.Model); err != nil {
 		srv.Stop()
 		return nil, err
 	}
 	return srv, nil
 }
 
-// waitHealthy polls /health until ready.
+// pickPort asks the kernel for a free loopback port.
+func pickPort() (int, error) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 0, err
+	}
+	defer l.Close()
+	return l.Addr().(*net.TCPAddr).Port, nil
+}
+
+// waitHealthy polls /health until the server is ready, the deadline passes
+// or the process exits.
 func (s *Server) waitHealthy(timeout time.Duration) error {
 	url := fmt.Sprintf("http://127.0.0.1:%d/health", s.Port)
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		select {
+		case <-s.done:
+			return fmt.Errorf("llama-server exited before it became healthy: %v", s.exitErr)
+		default:
+		}
+		if err := pollHealth(url, 500*time.Millisecond, http.StatusOK); err == nil {
+			return nil
+		}
+	}
+	return fmt.Errorf("llama-server not healthy after %v", timeout)
+}
+
+// checkModel refuses a port that is already served by another
+// llama-server: /props names the loaded model, and it must be ours.
+func (s *Server) checkModel(model string) error {
+	url := fmt.Sprintf("http://127.0.0.1:%d/props", s.Port)
+	resp, err := httpClient.Get(url)
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+	var props struct {
+		ModelPath string `json:"model_path"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxMarkerBytes)).Decode(&props); err != nil {
+		return nil
+	}
+	if props.ModelPath != "" && !sameFile(props.ModelPath, model) {
+		return fmt.Errorf("port %d is served by another llama-server (model %s)", s.Port, props.ModelPath)
+	}
+	return nil
+}
+
+func sameFile(a, b string) bool {
+	if a == b {
+		return true
+	}
+	ai, errA := os.Stat(a)
+	bi, errB := os.Stat(b)
+	return errA == nil && errB == nil && os.SameFile(ai, bi)
+}
+
+// pollHealth waits until a health URL returns the wanted status.
+func pollHealth(url string, timeout time.Duration, want int) error {
 	deadline := time.Now().Add(timeout)
 	client := &http.Client{Timeout: 2 * time.Second}
 	for time.Now().Before(deadline) {
@@ -223,13 +441,13 @@ func (s *Server) waitHealthy(timeout time.Duration) error {
 		if err == nil {
 			io.Copy(io.Discard, resp.Body)
 			resp.Body.Close()
-			if resp.StatusCode == 200 {
+			if resp.StatusCode == want {
 				return nil
 			}
 		}
-		time.Sleep(500 * time.Millisecond)
+		time.Sleep(100 * time.Millisecond)
 	}
-	return fmt.Errorf("llama-server not healthy after %v", timeout)
+	return fmt.Errorf("health check timeout: %s", url)
 }
 
 // BaseURL returns the OpenAI-compatible endpoint.
@@ -237,43 +455,92 @@ func (s *Server) BaseURL() string {
 	return fmt.Sprintf("http://127.0.0.1:%d/v1", s.Port)
 }
 
-// Stop terminates the server.
+// Stop terminates the server and waits for it.
 func (s *Server) Stop() {
-	if s.cmd != nil && s.cmd.Process != nil {
-		_ = s.cmd.Process.Kill()
-		_ = s.cmd.Wait()
+	if s.cmd == nil || s.cmd.Process == nil {
+		return
+	}
+	_ = s.cmd.Process.Kill()
+	if s.done != nil {
+		<-s.done
 	}
 }
 
-// --- helpers ------------------------------------------------------------
+// --- downloads ----------------------------------------------------------
 
-func httpGetFile(url, dst string) error {
-	return downloadHTTP(url, dst)
+// downloadHTTP fetches url into dst through a `.part` file, resuming an
+// interrupted transfer when the server honours Range requests, and
+// renames it into place only once the body is complete.
+func downloadHTTP(ctx context.Context, url, dst string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	part := dst + ".part"
+	var offset int64
+	if st, err := os.Stat(part); err == nil && st.Size() > 0 {
+		offset = st.Size()
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		if err != nil {
+			return err
+		}
+		if offset > 0 {
+			req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
+		}
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			return err
+		}
+		if offset > 0 && resp.StatusCode != http.StatusPartialContent {
+			// the server ignored the range (or the partial file is stale):
+			// start over instead of appending to the wrong bytes
+			resp.Body.Close()
+			offset = 0
+			continue
+		}
+		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
+			resp.Body.Close()
+			return fmt.Errorf("GET %s: %s", clampS(url), resp.Status)
+		}
+		err = storeBody(resp, part, offset)
+		resp.Body.Close()
+		if err != nil {
+			return err
+		}
+		if err := os.Rename(part, dst); err != nil {
+			return err
+		}
+		return nil
+	}
+	return fmt.Errorf("GET %s: server does not resume transfers", clampS(url))
 }
 
-func downloadHTTP(url, dst string) error {
-	resp, err := http.Get(url)
+// storeBody appends (offset > 0) or writes the body to part and checks
+// its length against Content-Length.
+func storeBody(resp *http.Response, part string, offset int64) error {
+	flags := os.O_WRONLY | os.O_CREATE
+	if offset > 0 {
+		flags |= os.O_APPEND
+	} else {
+		flags |= os.O_TRUNC
+	}
+	f, err := os.OpenFile(part, flags, 0o644)
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		return fmt.Errorf("GET %s: %s", clampS(url), resp.Status)
-	}
-	tmp := dst + ".part"
-	f, err := os.Create(tmp)
+	n, err := io.Copy(f, resp.Body)
 	if err != nil {
-		return err
-	}
-	if _, err := io.Copy(f, resp.Body); err != nil {
 		f.Close()
-		os.Remove(tmp)
 		return err
 	}
 	if err := f.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmp, dst)
+	if resp.ContentLength >= 0 && n != resp.ContentLength {
+		return fmt.Errorf("truncated download: got %d of %d bytes", n, resp.ContentLength)
+	}
+	return nil
 }
 
 func clampS(s string) string {
@@ -283,22 +550,13 @@ func clampS(s string) string {
 	return s
 }
 
-func latestTag() (string, error) {
-	resp, err := http.Get("https://api.github.com/repos/ggml-org/llama.cpp/releases/latest")
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-	var m struct {
-		TagName string `json:"tag_name"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&m); err != nil {
-		return "", err
-	}
-	return m.TagName, nil
+func fileExists(p string) bool {
+	st, err := os.Stat(p)
+	return err == nil && st.Mode().IsRegular()
 }
 
-// extractTarGzSingle extracts one file (tar.gz) from an archive to dst.
+// extractTarGzSingle extracts the regular file called name (by base name,
+// exactly) from a tar.gz archive into dst.
 func extractTarGzSingle(archive, dst, name string) error {
 	f, err := os.Open(archive)
 	if err != nil {
@@ -318,36 +576,24 @@ func extractTarGzSingle(archive, dst, name string) error {
 		if err != nil {
 			return err
 		}
-		base := filepath.Base(hdr.Name)
-		if hdr.Typeflag == tar.TypeReg && (base == name || strings.HasSuffix(base, name)) {
-			out, err := os.Create(dst)
-			if err != nil {
-				return err
-			}
-			if _, err := io.Copy(out, tr); err != nil {
-				out.Close()
-				return err
-			}
-			return out.Close()
+		if hdr.Typeflag != tar.TypeReg || filepath.Base(hdr.Name) != name {
+			continue
 		}
+		tmp := dst + ".tmp"
+		out, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o755)
+		if err != nil {
+			return err
+		}
+		if _, err := io.Copy(out, tr); err != nil {
+			out.Close()
+			os.Remove(tmp)
+			return err
+		}
+		if err := out.Close(); err != nil {
+			os.Remove(tmp)
+			return err
+		}
+		return os.Rename(tmp, dst)
 	}
 	return fmt.Errorf("%s not found in archive", name)
-}
-
-// pollHealth waits until a health URL returns the wanted status.
-func pollHealth(url string, timeout time.Duration, want int) error {
-	deadline := time.Now().Add(timeout)
-	client := &http.Client{Timeout: 2 * time.Second}
-	for time.Now().Before(deadline) {
-		resp, err := client.Get(url)
-		if err == nil {
-			io.Copy(io.Discard, resp.Body)
-			resp.Body.Close()
-			if resp.StatusCode == want {
-				return nil
-			}
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	return fmt.Errorf("health check timeout: %s", url)
 }

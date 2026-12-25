@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/exec-architect0/wingtip/build/grammar"
 	"github.com/exec-architect0/wingtip/internal/config"
@@ -187,18 +188,23 @@ func cmdLlama(args []string) error {
 	repo := fs.String("repo", "ggml-org/SmolVLM2-226M-GGUF", "HuggingFace GGUF repo")
 	file := fs.String("file", "SmolVLM2-226M-Q4_K_M.gguf", "model file in the repo")
 	mmproj := fs.String("mmproj", "mmproj-SmolVLM2-226M-Q4_K_M.gguf", "mmproj file")
-	_ = fs.Parse(args)
+	pin := fs.String("server-build", "", "llama.cpp release to fetch (default: the stable release)")
+	refresh := fs.Bool("refresh-server", false, "download llama-server again even if it is cached")
+	// args[0] is the subcommand; the flags follow it
+	_ = fs.Parse(args[1:])
 	switch args[0] {
 	case "init":
 	default:
 		return fmt.Errorf("unknown llama subcommand %q", args[0])
 	}
-	bin, err := llamacpp.DownloadServer("")
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Minute)
+	defer cancel()
+	bin, build, err := llamacpp.DownloadServer(ctx, *pin, *refresh)
 	if err != nil {
 		return fmt.Errorf("llama-server download: %w", err)
 	}
-	fmt.Printf("llama-server: %s\n", bin)
-	files, err := llamacpp.ResolveModels(llamacpp.Spec{
+	fmt.Printf("llama-server: %s (build %s)\n", bin, build)
+	files, err := llamacpp.ResolveModels(ctx, llamacpp.Spec{
 		Repo:     *repo,
 		Filename: *file,
 		MMProj:   *mmproj,
@@ -248,7 +254,7 @@ func engineFor(c config.Config) (*llm.Client, *llamacpp.Server, error) {
 			Threads:   c.Inference.Managed.Threads,
 			GPULayers: c.Inference.Managed.GPULayers,
 		}
-		files, err := llamacpp.ResolveModels(spec)
+		files, err := llamacpp.ResolveModels(context.Background(), spec)
 		if err != nil {
 			return nil, nil, fmt.Errorf("managed models: %w", err)
 		}
