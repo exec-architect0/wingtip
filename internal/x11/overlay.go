@@ -40,15 +40,11 @@ func NewOverlay(conn *Conn) (*Overlay, error) {
 	if err != nil {
 		return nil, err
 	}
-	pid, err := xproto.NewPixmapId(conn.c)
-	if err != nil {
-		return nil, err
-	}
 	seg, err := shm.NewSegId(conn.c)
 	if err != nil {
 		return nil, err
 	}
-	o := &Overlay{conn: conn, win: wid, pix: pid, seg: seg, w: 1, h: 1}
+	o := &Overlay{conn: conn, win: wid, seg: seg, w: 1, h: 1}
 
 	// initial 1x1 SHM pixmap backing the window background
 	if err := o.allocPixmap(1, 1); err != nil {
@@ -56,7 +52,7 @@ func NewOverlay(conn *Conn) (*Overlay, error) {
 	}
 	// override-redirect window with the pixmap as background
 	cw := uint32(xproto.CwBackPixmap | xproto.CwOverrideRedirect | xproto.CwSaveUnder)
-	vals := []uint32{uint32(pid), 1, 1} // bit-ascending order
+	vals := []uint32{uint32(o.pix), 1, 1} // bit-ascending order
 	if err := xproto.CreateWindowChecked(conn.c, 24, wid, conn.root,
 		0, 0, 1, 1, 0, xproto.WindowClassInputOutput, 0, cw, vals).Check(); err != nil {
 		return nil, fmt.Errorf("x11: create overlay window: %w", err)
