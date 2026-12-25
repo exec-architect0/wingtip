@@ -75,12 +75,12 @@ In mode 3 (and any llama.cpp-compatible server), wingtip constrains decoding wit
 
 ## Architecture in one paragraph
 
-Two independent loops: the **outer loop** (always on) listens for voice, chat, and hotkeys, keeps personality/memory/timers, and handles interrupts; the **inner task loop** runs `capture → screen-diff gate → stream LLM → action → settle → repeat` only while a task is active. A **hardware takeover guard** (evdev, X11 fallback) pauses the inner loop the instant a human touches the physical mouse/keyboard. Screen-diff gating means unchanged frames are never re-sent — just a `[screen unchanged]` marker, keeping prompt caches hot on local *and* cloud inference. Near 80% of the context window, one explicit compaction pass (GOAL/DONE/STATE/OPEN) folds history while keeping the last 1–2 live frames. Full detail: `docs/architecture.md`.
+Two independent loops: the **outer loop** (always on) listens for voice, chat, and hotkeys, keeps personality/memory/timers, and handles interrupts; the **inner task loop** runs `capture → screen-diff gate → stream LLM → action → settle → repeat` only while a task is active. A **hardware takeover guard** (evdev, X11 fallback) pauses the inner loop the instant a human touches the physical mouse/keyboard. Screen-diff gating means unchanged frames are never re-sent — just a `[screen unchanged]` marker, keeping prompt caches hot on the local server. Near 80% of the context window, one explicit compaction pass (GOAL/DONE/STATE/OPEN) folds history while keeping the last 1–2 live frames. Full detail: `docs/architecture.md`.
 
 ## Safety model (borrowed from the best, minus the bloat)
 
 - **Observation-bound actions:** before any click, wingtip diffs the exact target box against the frame the model actually saw; if that spot changed mid-generation, the stale click is cancelled and the model re-looks.
-- **Gated shell:** `@X` auto-runs only a read-only allowlist; anything destructive, privileged, or unknown requires explicit confirmation in the chat/card UI — with timeout-deny. No MCP servers, no sudo.
+- **Gated shell:** `@X` runs a command on its own only when the whole line is read-only — binaries called by bare name that cannot change anything, in their read-only forms, with no redirection to a file, no `$`/backtick expansion and no argument naming a credential store such as `~/.ssh`. Everything else asks first in the chat window, and no answer within two minutes is a denial. No MCP servers, no sudo. Full rules: `docs/shell-gate.md`.
 - **Reconcile, never replay:** after any interrupt (barge-in, takeover, error), executed actions are logged to context and the plan is rebuilt against the freshly observed screen — nothing is blindly re-submitted.
 - **Never fights the user:** physical input instantly pauses the agent; every wait (`@W`, `@P`) wakes immediately on your voice or your hands.
 

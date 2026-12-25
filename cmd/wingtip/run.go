@@ -7,6 +7,9 @@ import (
 	"image"
 	"os"
 	"os/exec"
+	"strconv"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/exec-architect0/wingtip/internal/agent"
@@ -72,7 +75,7 @@ func runX11(ctx context.Context, c config.Config, client *llm.Client) error {
 		overlay = nil // tooltip unavailable: degrade gracefully
 	}
 
-	ag, router := buildAgent(ctx, c, client, capturer, actor, overlay)
+	ag, _, tui := buildAgent(ctx, c, client, capturer, actor, overlay)
 	if ag == nil {
 		return fmt.Errorf("agent wiring failed")
 	}
@@ -83,12 +86,13 @@ func runX11(ctx context.Context, c config.Config, client *llm.Client) error {
 			go relayTakeover(events, ag)
 		}
 	}
-	return serveLoop(ctx, ag, router)
+	return serveLoop(ctx, ag, tui)
 }
 
-// buildAgent assembles the engine deps and the speech router.
+// buildAgent assembles the engine deps, the speech router and the
+// terminal front end.
 func buildAgent(ctx context.Context, c config.Config, client *llm.Client,
-	capturer agent.Capturer, actor agent.Actor, overlay ui.Overlay) (*agent.Agent, *ui.Router) {
+	capturer agent.Capturer, actor agent.Actor, overlay ui.Overlay) (*agent.Agent, *ui.Router, *termUI) {
 
 	dirs := memory.DefaultDirs()
 	skills, notes, personality := memory.Load(dirs)
@@ -110,9 +114,10 @@ func buildAgent(ctx context.Context, c config.Config, client *llm.Client,
 	router.DX = c.UI.TooltipDX
 	router.DY = c.UI.TooltipDY
 
+	tui := &termUI{}
 	runner := shell.Runner{
-		Classifier: shell.Classifier{Home: os.Getenv("HOME")},
-		Confirm:    terminalConfirm,
+		Classifier: shell.NewClassifier(),
+		Confirm:    tui.Confirm,
 	}
 
 	ag := agent.New(agent.Deps{
@@ -120,7 +125,7 @@ func buildAgent(ctx context.Context, c config.Config, client *llm.Client,
 		Capture:       capturer,
 		Actor:         actor,
 		Speaker:       router,
-		Asker:         terminalAsker{},
+		Asker:         tui,
 		Shell:         shellSheller{&runner},
 		SysPrompt:     func() string { return sys },
 		Bus:           bus.New(),
@@ -141,7 +146,7 @@ func buildAgent(ctx context.Context, c config.Config, client *llm.Client,
 			fmt.Fprintf(os.Stderr, "voice disabled: %v\n", err)
 		}
 	}
-	return ag, router
+	return ag, router, tui
 }
 
 // x11CursorOf approximates the cursor position from the overlay (its
@@ -171,40 +176,16 @@ func registerOutcomeRecorder(ag *agent.Agent, dirs memory.Dirs) {
 	}()
 }
 
-// serveLoop runs the agent and the terminal chat (the TUI fallback; the
-// GTK flavor adds the floating pill + chat window).
-func serveLoop(ctx context.Context, ag *agent.Agent, router *ui.Router) error {
+// serveLoop runs the agent and the terminal chat (the fallback front
+// end; the native GUI adds the floating pill and the chat window).
+func serveLoop(ctx context.Context, ag *agent.Agent, tui *termUI) error {
 	events, cancel := ag.Bus().Subscribe()
 	defer cancel()
 	go printEvents(events)
 
 	fmt.Println("wingtip listening. Type a task, or: :stop :pause :resume :quit")
 	go func() { _ = ag.Run(ctx) }()
-
-	sc := bufio.NewScanner(os.Stdin)
-	sc.Buffer(make([]byte, 0, 8192), 1<<20)
-	for sc.Scan() {
-		line := sc.Text()
-		switch line {
-		case ":quit":
-			return nil
-		case ":stop":
-			ag.StopTask()
-			continue
-		case ":pause":
-			ag.Pause()
-			continue
-		case ":resume":
-			ag.Resume()
-			continue
-		}
-		if line == "" {
-			continue
-		}
-		ag.Submit(line)
-	}
-	<-ctx.Done()
-	return nil
+	return tui.serve(ctx, ag)
 }
 
 func printEvents(events <-chan bus.Event) {
@@ -230,68 +211,108 @@ func printEvents(events <-chan bus.Event) {
 	}
 }
 
-// --- helpers ------------------------------------------------------------
+// --- terminal front end ---------------------------------------------------
 
-type shellSheller struct{ r *shell.Runner }
-
-func (s shellSheller) Run(ctx context.Context, cmd string) (string, bool) {
-	out, ran, err := s.r.Run(ctx, cmd)
-	if err != nil {
-		return out + ": " + err.Error(), ran
-	}
-	return out, ran
+// termUI owns stdin. A typed line goes to the confirmation or the question
+// that is waiting for it, and to the task loop only when none is. With
+// one reader, an answer can neither be taken by a prompt that already
+// timed out nor be submitted as a task.
+type termUI struct {
+	mu      sync.Mutex
+	waiting chan string // receives the next typed line while a prompt waits
 }
 
-// terminalConfirm asks the human in the terminal (timeout deny).
-func terminalConfirm(ctx context.Context, command string, risk shell.Risk) bool {
-	fmt.Printf("\n wingtip wants to run: %s\n risk: %s\n run it? [y/N] ", command, risk)
-	ch := make(chan bool, 1)
-	go func() {
-		sc := bufio.NewScanner(os.Stdin)
-		if sc.Scan() {
-			ans := sc.Text()
-			ch <- ans == "y" || ans == "Y" || ans == "yes"
-		}
-	}()
+// answer delivers line to the waiting prompt, if there is one.
+func (t *termUI) answer(line string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	select {
-	case ok := <-ch:
-		return ok
-	case <-ctx.Done():
-		return false
-	case <-time.After(120 * time.Second):
-		fmt.Println("\n timed out: denied")
-		return false
+	case t.waiting <- line:
+		return true
+	default:
 	}
+	return false
 }
 
-type terminalAsker struct{}
-
-func (terminalAsker) Ask(ctx context.Context, q string, opts []string) (int, bool) {
-	fmt.Printf("\n %s\n", q)
-	for i, o := range opts {
-		fmt.Printf("  %d) %s\n", i+1, o)
-	}
-	fmt.Print(" choose: ")
+// prompt prints a question and waits for one line, the end of the task or
+// the timeout, whichever comes first.
+func (t *termUI) prompt(ctx context.Context, text string, timeout time.Duration) (string, bool) {
 	ch := make(chan string, 1)
-	go func() {
-		sc := bufio.NewScanner(os.Stdin)
-		if sc.Scan() {
-			ch <- sc.Text()
+	t.mu.Lock()
+	t.waiting = ch
+	t.mu.Unlock()
+	defer func() {
+		t.mu.Lock()
+		if t.waiting == ch {
+			t.waiting = nil
 		}
+		t.mu.Unlock()
 	}()
+	fmt.Print(text)
 	select {
-	case ans := <-ch:
-		for i, o := range opts {
-			if ans == o || ans == fmt.Sprint(i+1) {
-				return i, true
-			}
-		}
-		return -1, false
+	case line := <-ch:
+		return line, true
 	case <-ctx.Done():
-		return -1, false
-	case <-time.After(300 * time.Second):
+		return "", false
+	case <-time.After(timeout):
+		fmt.Println("\n timed out")
+		return "", false
+	}
+}
+
+// Confirm asks whether a command may run; no answer denies it.
+func (t *termUI) Confirm(ctx context.Context, command string, risk shell.Risk) bool {
+	line, ok := t.prompt(ctx, fmt.Sprintf("\n wingtip wants to run: %s\n risk: %s\n run it? [y/N] ", command, risk), 2*time.Minute)
+	return ok && (line == "y" || line == "Y" || line == "yes")
+}
+
+// Ask shows a multiple-choice question; the answer is an option or its
+// number.
+func (t *termUI) Ask(ctx context.Context, q string, opts []string) (int, bool) {
+	var b strings.Builder
+	fmt.Fprintf(&b, "\n %s\n", q)
+	for i, o := range opts {
+		fmt.Fprintf(&b, "  %d) %s\n", i+1, o)
+	}
+	b.WriteString(" choose: ")
+	line, ok := t.prompt(ctx, b.String(), 5*time.Minute)
+	if !ok {
 		return -1, false
 	}
+	for i, o := range opts {
+		if line == o || line == strconv.Itoa(i+1) {
+			return i, true
+		}
+	}
+	return -1, false
+}
+
+// serve reads stdin until :quit or the end of the input. Without input
+// the session goes on: the native GUI can still answer prompts.
+func (t *termUI) serve(ctx context.Context, ag *agent.Agent) error {
+	sc := bufio.NewScanner(os.Stdin)
+	sc.Buffer(make([]byte, 0, 8192), 1<<20)
+	for sc.Scan() {
+		line := sc.Text()
+		if t.answer(line) {
+			continue
+		}
+		switch line {
+		case ":quit":
+			return nil
+		case ":stop":
+			ag.StopTask()
+		case ":pause":
+			ag.Pause()
+		case ":resume":
+			ag.Resume()
+		case "":
+		default:
+			ag.Submit(line)
+		}
+	}
+	<-ctx.Done()
+	return nil
 }
 
 // newTTSEngine builds the configured TTS.

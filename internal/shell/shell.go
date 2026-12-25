@@ -1,7 +1,9 @@
 // Package shell implements the @X built-in shell tool: a safety gate that
-// auto-runs only read-only allowlisted commands, requires interactive
-// confirmation for everything destructive/privileged/unknown (timeout =
-// deny), and never runs elevated. NOCA-style "exact-call approvals".
+// auto-runs only read-only commands, requires interactive confirmation
+// for everything else (timeout = deny), and never runs elevated. The
+// line is parsed the way sh would parse it, so a command hidden behind a
+// quote, an expansion or a pipeline is judged by what it runs, not by
+// what the text happens to contain.
 package shell
 
 import (
@@ -13,7 +15,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
+
+	"github.com/exec-architect0/wingtip/internal/config"
 )
 
 // Verdict classifies a command line.
@@ -22,7 +27,7 @@ type Verdict int
 const (
 	// Auto = read-only, safe to run without asking.
 	Auto Verdict = iota
-	// Ask = destructive/privileged/unknown: interactive confirmation.
+	// Ask = everything else: interactive confirmation.
 	Ask
 )
 
@@ -32,6 +37,7 @@ type Risk struct {
 	Privileged  bool
 	Network     bool
 	Write       bool
+	Secrets     bool
 }
 
 func (r Risk) String() string {
@@ -48,14 +54,19 @@ func (r Risk) String() string {
 	if r.Write {
 		tags = append(tags, "writes files")
 	}
+	if r.Secrets {
+		tags = append(tags, "reads credentials")
+	}
 	if len(tags) == 0 {
 		tags = append(tags, "unknown")
 	}
 	return strings.Join(tags, ",")
 }
 
-// read-only allowlist: commands that cannot meaningfully mutate state.
-var allow = map[string]bool{
+// readOnlyBinaries cannot change anything whatever arguments they get,
+// except in the forms that policies (policy.go) spell out. They must be
+// called by bare name: a path such as /tmp/ls names whatever sits there.
+var readOnlyBinaries = map[string]bool{
 	"ls": true, "cat": true, "pwd": true, "df": true, "free": true,
 	"uname": true, "ps": true, "head": true, "tail": true, "grep": true,
 	"find": true, "which": true, "echo": true, "date": true, "id": true,
@@ -75,7 +86,8 @@ var privileged = map[string]bool{
 	"sudo": true, "su": true, "doas": true, "pkexec": true, "sudoedit": true,
 }
 
-// destructive / mutating commands: always confirm.
+// destructive / mutating commands: always confirm. systemctl is not
+// here: its read-only subcommands are listed in policy.go.
 var destructive = map[string]bool{
 	"rm": true, "rmdir": true, "mv": true, "cp": true, "dd": true, "shred": true,
 	"truncate": true, "chmod": true, "chown": true, "chgrp": true, "ln": true,
@@ -88,51 +100,99 @@ var destructive = map[string]bool{
 	"git": true, "curl": true, "wget": true, "ssh": true, "scp": true,
 	"rsync": true, "gpg": true, "ffmpeg": true, "convert": true, "install": true,
 	"chpasswd": true, "usermod": true, "useradd": true, "groupadd": true,
-	"crontab": true, "systemctl": true, "nmcli": true, "bluetoothctl": true,
+	"crontab": true, "nmcli": true, "bluetoothctl": true,
 	"xdg-mime": true, "xdg-settings": true, "update-alternatives": true,
 }
 
-// Classifier classifies a shell command line (with pipes, redirects,
-// chained commands). All sub-commands must be Auto for the line to be Auto.
-type Classifier struct {
-	// Home is the user's home (for allowlisting reads of wingtip's own
-	// config files). Defaults to os.UserHomeDir.
-	Home string
+// networkBinaries are the destructive ones that also reach the network.
+var networkBinaries = map[string]bool{
+	"curl": true, "wget": true, "ssh": true, "scp": true, "rsync": true,
 }
 
-// Classify returns Auto only if every segment of the command line is
-// read-only. A "cat <file>" where <file> lives under
-// ~/.config/wingtip/{skills,notes,memory} or ~/.local/share/wingtip/memory
-// is auto-allowed (the model pages in its own knowledge).
+// Classifier classifies a shell command line (with pipes, redirects,
+// chained commands). Every command of the line must be read-only for the
+// line to run without asking.
+type Classifier struct {
+	// Home is the user's home directory. Defaults to os.UserHomeDir.
+	Home string
+	// ConfigDir is wingtip's configuration directory. Its wingtip.toml
+	// holds the api_key and is never read without confirmation.
+	// Defaults to $XDG_CONFIG_HOME/wingtip or ~/.config/wingtip.
+	ConfigDir string
+}
+
+// NewClassifier returns a classifier for the current user: the home
+// directory and wingtip's configuration directory.
+func NewClassifier() Classifier {
+	return Classifier{
+		Home:      os.Getenv("HOME"),
+		ConfigDir: filepath.Dir(config.Path()),
+	}
+}
+
+// Classify returns Auto only if every command of the line is read-only
+// and none of its arguments names a credential store.
 func (c Classifier) Classify(line string) (Verdict, Risk, error) {
 	if strings.TrimSpace(line) == "" {
 		return Ask, Risk{}, fmt.Errorf("empty command")
 	}
+	sc, err := lex(line)
+	if err != nil {
+		return Ask, Risk{}, err
+	}
+	if len(sc.cmds) == 0 {
+		return Ask, Risk{}, fmt.Errorf("empty command")
+	}
 	var risk Risk
-	// shell metacharacters that write or pipe elsewhere
-	if strings.Contains(line, "|") || strings.Contains(line, ">") || strings.Contains(line, ";") ||
-		strings.Contains(line, "&&") || strings.Contains(line, "||") || strings.Contains(line, "`") ||
-		strings.Contains(line, "$(") {
-		// allow pure read pipelines like "ls | head", "cat f | wc -l":
-		// every segment must still be read-only; redirects (>) are writes.
-		if strings.Contains(line, ">") {
-			risk.Write = true
+	if sc.write {
+		risk.Write = true
+		return Ask, risk, nil
+	}
+	if sc.other || sc.redirect {
+		return Ask, risk, nil
+	}
+	for _, cmd := range sc.cmds {
+		v, r := c.classify(cmd)
+		risk.merge(r)
+		if v != Auto {
 			return Ask, risk, nil
 		}
-		segs := splitSegments(line)
-		for _, seg := range segs {
-			v, r, err := c.classifySimple(seg)
-			if err != nil || v != Auto {
-				risk.merge(r)
-				return Ask, risk, nil
-			}
-			risk.merge(r)
-		}
-		return Auto, risk, nil
 	}
-	v, r, err := c.classifySimple(line)
-	risk.merge(r)
-	return v, risk, err
+	return Auto, risk, nil
+}
+
+func (c Classifier) classify(cmd command) (Verdict, Risk) {
+	name := cmd.words[0]
+	// a bare name resolved through PATH: no directory, no expansion
+	if name.dollar || name.glob || name.brace || name.tilde ||
+		strings.ContainsRune(name.text, '/') {
+		return Ask, Risk{}
+	}
+	switch {
+	case privileged[name.text]:
+		return Ask, Risk{Privileged: true}
+	case destructive[name.text]:
+		return Ask, Risk{Destructive: true, Network: networkBinaries[name.text]}
+	}
+	if !readOnlyBinaries[name.text] {
+		return Ask, Risk{} // unknown binary: ask
+	}
+	args := cmd.words[1:]
+	if policy := policies[name.text]; policy != nil {
+		if d := policy(argText(args)); !d.ok {
+			return Ask, d.risk
+		}
+	}
+	for _, w := range args {
+		// a variable or command expansion is only known when it runs
+		if w.dollar || w.brace {
+			return Ask, Risk{}
+		}
+		if c.secret(w) {
+			return Ask, Risk{Secrets: true}
+		}
+	}
+	return Auto, Risk{}
 }
 
 func (r *Risk) merge(o Risk) {
@@ -148,57 +208,13 @@ func (r *Risk) merge(o Risk) {
 	if o.Write {
 		r.Write = true
 	}
+	if o.Secrets {
+		r.Secrets = true
+	}
 }
 
-func splitSegments(line string) []string {
-	var segs []string
-	for _, part := range strings.FieldsFunc(line, func(r rune) bool {
-		return r == '|' || r == ';' || r == '\n'
-	}) {
-		part = strings.TrimSpace(part)
-		for _, p2 := range []string{"&&", "||"} {
-			part = strings.ReplaceAll(part, p2, " ")
-		}
-		part = strings.TrimSpace(part)
-		if part != "" {
-			segs = append(segs, part)
-		}
-	}
-	return segs
-}
-
-func (c Classifier) classifySimple(seg string) (Verdict, Risk, error) {
-	fields := strings.Fields(seg)
-	if len(fields) == 0 {
-		return Ask, Risk{}, fmt.Errorf("empty segment")
-	}
-	bin := filepath.Base(fields[0])
-	var risk Risk
-	if privileged[bin] {
-		risk.Privileged = true
-		return Ask, risk, nil
-	}
-	if destructive[bin] {
-		risk.Destructive = true
-		risk.Network = strings.Contains("curl wget ssh scp rsync", bin)
-		return Ask, risk, nil
-	}
-	if !allow[bin] {
-		return Ask, Risk{}, nil // unknown binary: ask
-	}
-	// ip addr is read-only, but `ip` isn't in allow… it is. fine.
-	// systemctl: `systemctl status` is read-only but systemctl is in the
-	// destructive map (restart/stop). Keep ask.
-	_ = fields
-	// Note: every binary in `allow` is read-only anywhere — including
-	// cat/head/stat of wingtip's own skills/notes/memory files, which the
-	// model pages in without confirmation (see docs/skills-guide.md).
-	return Auto, risk, nil
-}
-
-// Confirmer asks the human whether to run a privileged/destructive command.
-// Returning false (or timeout) denies the run. Never called for Auto
-// verdicts.
+// Confirmer asks the human whether to run a command. Returning false (or
+// timeout) denies the run. Never called for Auto verdicts.
 type Confirmer func(ctx context.Context, command string, risk Risk) bool
 
 // Runner executes gated commands.
@@ -241,7 +257,23 @@ func (r Runner) exec(ctx context.Context, line string) (string, bool, error) {
 	cctx, cancel := context.WithTimeout(ctx, to)
 	defer cancel()
 	cmd := exec.CommandContext(cctx, "sh", "-c", line)
-	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + os.Getenv("HOME"), "TERM=dumb"}
+	// sh leads its own process group and the whole group is killed when
+	// the command runs out of time: the children of a pipeline would
+	// otherwise outlive sh and keep the output pipe open.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+	cmd.WaitDelay = 2 * time.Second
+	path := os.Getenv("PATH")
+	if path == "" {
+		path = "/usr/local/bin:/usr/bin:/bin"
+	}
+	// the child gets nothing else of wingtip's environment
+	cmd.Env = []string{"PATH=" + path, "HOME=" + os.Getenv("HOME"), "TERM=dumb", "LANG=C.UTF-8"}
 	var buf bytes.Buffer
 	rw := limited{w: &buf, n: max}
 	cmd.Stdout = &rw
@@ -249,15 +281,17 @@ func (r Runner) exec(ctx context.Context, line string) (string, bool, error) {
 	cmd.Stdin = nil
 	err := cmd.Run()
 	out := strings.TrimRight(buf.String(), "\n")
-	if cctx.Err() == context.DeadlineExceeded {
+	switch {
+	case cctx.Err() == context.DeadlineExceeded:
 		return out + "\n[wingtip] command timed out after " + to.String(), true, nil
-	}
-	if err != nil {
-		if _, ok := err.(*exec.ExitError); ok {
-			return out, true, nil // non-zero exit is a normal result for the model
+	case ctx.Err() != nil:
+		return out, true, ctx.Err() // the task was stopped while the command ran
+	case err != nil:
+		if _, ok := err.(*exec.ExitError); !ok && err != exec.ErrWaitDelay {
+			return out, true, err // sh itself could not run
 		}
-		return out, true, err
 	}
+	// a non-zero exit is a normal result for the model
 	return out, true, nil
 }
 

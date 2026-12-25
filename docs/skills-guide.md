@@ -15,7 +15,7 @@ title: Firefox cheap-flights search
 3. ...
 ```
 
-wingtip lists every skill as one line in the system prompt ("Skill: Firefox cheap-flights search"). When the model needs the full content it reads it through the shell gate — `@X "cat ~/.config/wingtip/skills/<file>.md"` is **auto-approved** (read-only within wingtip's own config directory), so no confirmation is needed, and the content lands in context as a tool result.
+wingtip lists every skill as one line in the system prompt ("Skill: Firefox cheap-flights search"). When the model needs the full content it reads it through the shell gate — `@X "cat ~/.config/wingtip/skills/<file>.md"` is **auto-approved** (it is a read, and the file is not a credential store; see docs/shell-gate.md), so no confirmation is needed, and the content lands in context as a tool result.
 
 ## Notes — `~/.config/wingtip/notes/*.md`
 

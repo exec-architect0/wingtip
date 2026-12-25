@@ -45,11 +45,11 @@ Frames are downsampled to a 160×100 grayscale thumbnail:
 
 ```
 cmd/wingtip          CLI entry (run, doctor, init, update, uninstall, voice)
-internal/protocol    @-verb parser + embedded GBNF + cloud fallback parser
+internal/protocol    strict @-verb parser + the embedded GBNF grammar
 internal/llm         OpenAI-compatible streaming client (vision parts, grammar, @T)
 internal/agent       outer/inner loops, anti-loop, @T/@D, @W/@P, compaction
 internal/diff        thumbnailing, masking, thresholds, change detection
-internal/shell       @X gate: allowlist/denylist/confirm + runner
+internal/shell       @X gate: shell lexer, read-only binaries, argument policies, credential paths, runner
 internal/capture     CaptureBackend: x11-shm, wayland screencopy/ext-image-copy, portal
 internal/input       InputBackend: xtest, uinput, portal RemoteDesktop
 internal/overlay     OverlayBackend: X11 override-redirect tooltip, Wayland layer-shell/xdg

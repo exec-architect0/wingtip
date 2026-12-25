@@ -66,9 +66,10 @@ func runWayland(ctx context.Context, c config.Config, client *llm.Client) error 
 	}
 	router := ui.NewRouter(ctx, tts, overlay, waylandCursor(wl, overlay))
 
+	tui := &termUI{}
 	runner := shell.Runner{
-		Classifier: shell.Classifier{Home: os.Getenv("HOME")},
-		Confirm:    terminalConfirm,
+		Classifier: shell.NewClassifier(),
+		Confirm:    tui.Confirm,
 	}
 
 	ag := agent.New(agent.Deps{
@@ -76,7 +77,7 @@ func runWayland(ctx context.Context, c config.Config, client *llm.Client) error 
 		Capture:       capturer,
 		Actor:         actor,
 		Speaker:       router,
-		Asker:         terminalAsker{},
+		Asker:         tui,
 		Shell:         shellSheller{&runner},
 		SysPrompt:     func() string { return sys },
 		Bus:           bus.New(),
@@ -91,7 +92,7 @@ func runWayland(ctx context.Context, c config.Config, client *llm.Client) error 
 			fmt.Fprintf(os.Stderr, "voice disabled: %v\n", err)
 		}
 	}
-	return serveLoop(ctx, ag, router)
+	return serveLoop(ctx, ag, tui)
 }
 
 // waylandInput prefers the portal RemoteDesktop session; uinput is the
