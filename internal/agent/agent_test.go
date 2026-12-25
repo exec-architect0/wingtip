@@ -17,11 +17,12 @@ import (
 // --- fakes --------------------------------------------------------------
 
 type fakeModel struct {
-	mu       sync.Mutex
-	scripts  []string // normal-turn responses, consumed in order
-	requests []llm.Request
-	blocking bool // first call blocks until ctx.Done (simulates long inference)
-	failing  bool // all calls error (non-ctx)
+	mu           sync.Mutex
+	scripts      []string // normal-turn responses, consumed in order
+	requests     []llm.Request
+	blocking     bool // first call blocks until ctx.Done (simulates long inference)
+	failing      bool // all calls error (non-ctx)
+	promptTokens int  // usage reported on every normal turn (0 = none)
 }
 
 func newFakeModel(scripts ...string) *fakeModel {
@@ -61,7 +62,9 @@ func (f *fakeModel) Complete(ctx context.Context, req llm.Request) (llm.Response
 	}
 	resp := f.scripts[0]
 	f.scripts = f.scripts[1:]
-	return llm.Response{Text: resp}, nil
+	out := llm.Response{Text: resp}
+	out.Usage.PromptTokens = f.promptTokens
+	return out, nil
 }
 
 func (f *fakeModel) requestAt(i int) llm.Request {
@@ -442,6 +445,158 @@ func TestCompactionFiresOnce(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("compacted summary missing from post-compaction request: %q", requestTexts(req))
+	}
+}
+
+// The server's token count is exact; the character estimate is only a
+// fallback. A long transcript on a server that reports usage must
+// compact even when the estimate says the window is nearly empty.
+func TestCompactionUsesServerPromptTokens(t *testing.T) {
+	h := newHarness(t, "@C 1 1\n", "@D\n")
+	h.agent.deps.ContextWindow = 8192
+	h.model.promptTokens = 7000 // 85% of the window
+	stop := runAgent(t, h)
+	defer stop()
+	h.agent.Submit("long task")
+	waitEvent(t, h.events, "task.done")
+
+	req := h.model.requestAt(1) // 0=turn1, 1=compaction request
+	if !req.Reasoning || !strings.Contains(requestTexts(req), "Compress the task history") {
+		t.Fatalf("compaction must follow the server's count: %q", requestTexts(req))
+	}
+}
+
+// The same transcript on a server that reports no usage stays under the
+// threshold: the estimate is far below the window.
+func TestNoCompactionWithoutUsage(t *testing.T) {
+	h := newHarness(t, "@C 1 1\n", "@D\n")
+	h.agent.deps.ContextWindow = 8192
+	stop := runAgent(t, h)
+	defer stop()
+	h.agent.Submit("short task")
+	waitEvent(t, h.events, "task.done")
+
+	for _, req := range h.model.snapshot() {
+		if req.Reasoning {
+			t.Fatal("a short transcript must not be compacted")
+		}
+	}
+}
+
+func TestPromptTokens(t *testing.T) {
+	tr := &taskState{transcript: []llm.Message{
+		llm.UserText(strings.Repeat("x", 4000)),
+		llm.Assistant("@D\n"),
+		llm.UserText("appended after the counted request"),
+	}}
+	estimate := llm.EstimateTokens(tr.transcript)
+	if got := promptTokens(tr, 0, 0); got != estimate {
+		t.Errorf("no usage: got %d, want the estimate %d", got, estimate)
+	}
+	since := len(tr.transcript) - 1
+	want := 1000 + llm.EstimateTokens(tr.transcript[since:])
+	if got := promptTokens(tr, since, 1000); got != want {
+		t.Errorf("reported: got %d, want %d", got, want)
+	}
+	if got := promptTokens(tr, 99, 1000); got != 1000 {
+		t.Errorf("out-of-range since: got %d, want 1000", got)
+	}
+}
+
+// Prose is not rescued by a lenient parser: nothing runs, the model is
+// told, and three broken turns in a row trigger a reasoning pass.
+func TestUnparseableTurnIsNotRescued(t *testing.T) {
+	h := newHarness(t,
+		"Sure, I'll click there for you.",
+		"```@C 500 500```",
+		"@C 500 500 trailing commentary",
+		"@D\n",
+	)
+	stop := runAgent(t, h)
+	defer stop()
+	h.agent.Submit("click it")
+	waitEvent(t, h.events, "task.done")
+
+	if calls := h.actor.strings(); len(calls) != 0 {
+		t.Fatalf("prose must not execute anything, got %v", calls)
+	}
+	for i := 0; i < 3; i++ {
+		if txt := requestTexts(h.model.requestAt(i + 1)); !strings.Contains(txt, "[protocol error: your response was not a valid action") {
+			t.Fatalf("request %d lacks the protocol error note: %q", i+1, txt)
+		}
+	}
+	if req := h.model.requestAt(3); !req.Reasoning {
+		t.Fatal("three broken turns must trigger a reasoning pass")
+	}
+}
+
+// waitForRequests blocks until the model has seen n requests.
+func waitForRequests(t *testing.T, h *harness, n int) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for len(h.model.snapshot()) < n {
+		if time.Now().After(deadline) {
+			t.Fatalf("model never received request %d", n)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// Stage 1 of barge-in: while the voice front-end holds the agent, the
+// finished turn is not dispatched; a false alarm releases it and the
+// turn simply proceeds.
+func TestHoldBlocksDispatchUntilReleased(t *testing.T) {
+	h := newHarness(t, "@C 1 1\n", "@D\n")
+	h.agent.Hold()
+	stop := runAgent(t, h)
+	defer stop()
+	h.agent.Submit("click")
+	waitForRequests(t, h, 1)
+	time.Sleep(300 * time.Millisecond)
+	if calls := h.actor.strings(); len(calls) != 0 {
+		t.Fatalf("nothing may be dispatched while held, got %v", calls)
+	}
+	h.agent.ReleaseHold()
+	waitEvent(t, h.events, "task.done")
+	if calls := h.actor.strings(); len(calls) != 1 || calls[0] != "@C 1 1" {
+		t.Fatalf("the held turn must run exactly once after release, got %v", calls)
+	}
+}
+
+// Stage 2 of barge-in during a hold: the confirmed speech cancels the
+// held turn instead of running it.
+func TestHoldThenInterruptCancelsHeldTurn(t *testing.T) {
+	h := newHarness(t, "@C 1 1\n", "@D\n")
+	h.agent.Hold()
+	stop := runAgent(t, h)
+	defer stop()
+	h.agent.Submit("click")
+	waitForRequests(t, h, 1)
+	time.Sleep(200 * time.Millisecond)
+	h.agent.Interrupt("no, do not click")
+	waitEvent(t, h.events, "task.done")
+	if calls := h.actor.strings(); len(calls) != 0 {
+		t.Fatalf("the held turn must not run after an interrupt, got %v", calls)
+	}
+	if txt := requestTexts(h.model.requestAt(1)); !strings.Contains(txt, "no, do not click") {
+		t.Fatalf("barge-in message missing: %q", txt)
+	}
+}
+
+// A spoken correction that lands after the task finished starts a new
+// task instead of being dropped.
+func TestInterruptWhileIdleSubmits(t *testing.T) {
+	h := newHarness(t, "@D\n")
+	stop := runAgent(t, h)
+	defer stop()
+	h.agent.Interrupt("now open the other app")
+	ev := waitEvent(t, h.events, "task.started", "task.done")
+	if ev.Kind() != "task.started" {
+		t.Fatalf("idle interrupt must start a task, got %v", ev)
+	}
+	waitEvent(t, h.events, "task.done")
+	if !strings.Contains(requestTexts(h.model.requestAt(0)), "TASK OBJECTIVE: now open the other app") {
+		t.Fatalf("objective missing: %q", requestTexts(h.model.requestAt(0)))
 	}
 }
 

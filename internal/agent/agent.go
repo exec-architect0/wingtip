@@ -127,6 +127,10 @@ type Agent struct {
 	resumeCh    chan struct{}
 	interruptCh chan string
 	stopCh      chan struct{}
+
+	// holdMu guards holdCh, the soft-pause gate of stage-1 barge-in.
+	holdMu sync.Mutex
+	holdCh chan struct{} // closed while no hold is active
 }
 
 type submit struct {
@@ -140,12 +144,14 @@ type taskState struct {
 	lastThumb  []byte
 	lastImage  *Frame // frame whose image was last SENT to the model
 	steps      int
+	turns      int // model turns completed
 	sameAct    int
 	sameActKey string
 	unchanged  int // unchanged-after-action streak
 	noAction   int // consecutive turns without an action
 	log        []string
-	compacted  bool
+	// compTurn is the turn of the last compaction (0 = none).
+	compTurn int
 	// lastTurnExecuted: the previous turn executed an input action (for
 	// the unchanged-after-action anti-loop streak).
 	lastTurnExecuted bool
@@ -165,14 +171,24 @@ func New(deps Deps) *Agent {
 	if deps.WatchPoll == 0 {
 		deps.WatchPoll = 400 * time.Millisecond
 	}
-	return &Agent{
+	a := &Agent{
 		deps:        deps,
 		submitCh:    make(chan submit, 8),
 		pauseCh:     make(chan struct{}, 8),
 		resumeCh:    make(chan struct{}, 8),
 		interruptCh: make(chan string, 8),
 		stopCh:      make(chan struct{}, 1),
+		holdCh:      make(chan struct{}),
 	}
+	close(a.holdCh)
+	return a
+}
+
+// Active reports whether a task is running.
+func (a *Agent) Active() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.task != nil
 }
 
 // Submit starts a new task, or steers the running one (interrupt + inject).
@@ -200,10 +216,55 @@ func (a *Agent) Resume() {
 }
 
 // Interrupt aborts the active turn and injects a user message (barge-in).
+// With no task running the message is a new task instead, so a spoken
+// correction that lands just after a task finished is never dropped.
 func (a *Agent) Interrupt(message string) {
+	if !a.Active() {
+		a.Submit(message)
+		return
+	}
 	select {
 	case a.interruptCh <- message:
 	default:
+	}
+}
+
+// Hold soft-pauses the agent: no further action is dispatched until
+// ReleaseHold. It is stage 1 of barge-in — fast and cheap, and it does
+// not cancel the running model stream, so a false alarm (a cough, a door)
+// costs nothing.
+func (a *Agent) Hold() {
+	a.holdMu.Lock()
+	defer a.holdMu.Unlock()
+	select {
+	case <-a.holdCh:
+		a.holdCh = make(chan struct{})
+	default:
+	}
+}
+
+// ReleaseHold lifts a Hold.
+func (a *Agent) ReleaseHold() {
+	a.holdMu.Lock()
+	defer a.holdMu.Unlock()
+	select {
+	case <-a.holdCh:
+	default:
+		close(a.holdCh)
+	}
+}
+
+// waitIfHeld blocks while a Hold is active. It returns false when ctx
+// ends first.
+func (a *Agent) waitIfHeld(ctx context.Context) bool {
+	a.holdMu.Lock()
+	ch := a.holdCh
+	a.holdMu.Unlock()
+	select {
+	case <-ch:
+		return true
+	case <-ctx.Done():
+		return false
 	}
 }
 
@@ -334,6 +395,10 @@ type result struct {
 	err     string
 }
 
+// compactEvery is the minimum number of turns between two compaction
+// passes: a summary that fails to shrink the transcript cannot loop.
+const compactEvery = 8
+
 // innerLoop is the task loop: capture → diff gate → stream → act → settle.
 func (a *Agent) innerLoop(taskCtx context.Context, t *taskState) result {
 	loopCtx, cancel := context.WithCancel(taskCtx)
@@ -422,23 +487,23 @@ func (a *Agent) innerLoop(taskCtx context.Context, t *taskState) result {
 			continue
 		}
 		retries = 0
+		t.turns++
+		before := len(t.transcript)
 		t.appendUser(llm.User(parts...))
 
-		// 4. parse (strict, then tolerant fallback)
+		// 4. parse — the server-side grammar makes anything else a broken
+		// turn; there is no lenient second parser
 		m, perr := protocol.Parse(resp.Text)
 		if perr != nil {
-			m, perr = protocol.ParseFallback(resp.Text)
-			if perr != nil {
-				a.deps.Logger.Printf("protocol: unparseable response: %v", perr)
-				t.appendAssistant(llm.Assistant(resp.Text))
-				t.appendUser(llm.UserText("[protocol error: your response was not a valid action; reply with exactly one @verb]"))
-				t.noAction++
-				if t.noAction >= 3 {
-					t.noAction = 0
-					a.autoThink(loopCtx, t, "your last 3 replies were not valid actions")
-				}
-				continue
+			a.deps.Logger.Printf("protocol: unparseable response: %v", perr)
+			t.appendAssistant(llm.Assistant(resp.Text))
+			t.appendUser(llm.UserText("[protocol error: your response was not a valid action; reply with exactly one @verb]"))
+			t.noAction++
+			if t.noAction >= 3 {
+				t.noAction = 0
+				a.autoThink(loopCtx, t, "your last 3 replies were not valid actions")
 			}
+			continue
 		}
 		t.appendAssistant(llm.Assistant(resp.Text))
 
@@ -487,13 +552,29 @@ func (a *Agent) innerLoop(taskCtx context.Context, t *taskState) result {
 			a.autoThink(loopCtx, t, "the last actions repeated or did not change the screen")
 		}
 
-		// 9. one explicit compaction pass near 80% of the window
-		if !t.compacted && a.deps.ContextWindow > 0 {
-			if est := llm.EstimateTokens(t.transcript); est >= a.deps.ContextWindow*80/100 {
+		// 9. compaction near 80% of the window, measured with the server's
+		// exact token count when it reports one
+		if a.deps.ContextWindow > 0 && (t.compTurn == 0 || t.turns-t.compTurn >= compactEvery) {
+			if est := promptTokens(t, before, resp.Usage.PromptTokens); est >= a.deps.ContextWindow*80/100 {
+				t.compTurn = t.turns
 				a.compact(loopCtx, t)
 			}
 		}
 	}
+}
+
+// promptTokens measures the transcript in tokens. The server's count for
+// the request it just answered is exact; the turns appended since it are
+// estimated on top. Without a reported count the whole transcript is
+// estimated.
+func promptTokens(t *taskState, since, reported int) int {
+	if reported <= 0 {
+		return llm.EstimateTokens(t.transcript)
+	}
+	if since > len(t.transcript) {
+		since = len(t.transcript)
+	}
+	return reported + llm.EstimateTokens(t.transcript[since:])
 }
 
 // retryOrFail backs off on transient errors (3 strikes). Returns true when
@@ -511,6 +592,11 @@ func (a *Agent) retryOrFail(retries *int, what, msg string, t *taskState) bool {
 
 // dispatch executes one action; returns true when the task is done.
 func (a *Agent) dispatch(ctx context.Context, t *taskState, act *protocol.Action, speech []string) bool {
+	// stage-1 barge-in gate: nothing reaches the desktop while the voice
+	// front-end is checking whether a human started talking
+	if !a.waitIfHeld(ctx) {
+		return false
+	}
 	t.lastTurnExecuted = false
 	step := t.steps
 	t.steps++
@@ -743,7 +829,7 @@ func buildReasoningPrompt(t *taskState, why string) []llm.Message {
 	return msgs
 }
 
-// compact performs the one explicit compaction pass: GOAL/DONE/STATE/OPEN.
+// compact performs an explicit compaction pass: GOAL/DONE/STATE/OPEN.
 func (a *Agent) compact(ctx context.Context, t *taskState) {
 	prompt := append([]llm.Message(nil), t.transcript...)
 	prompt = append(prompt, llm.Sys(
@@ -771,7 +857,6 @@ func (a *Agent) compact(ctx context.Context, t *taskState) {
 		}
 	}
 	t.transcript = kept
-	t.compacted = true
 	a.deps.Logger.Printf("compacted transcript to %d messages", len(kept))
 }
 

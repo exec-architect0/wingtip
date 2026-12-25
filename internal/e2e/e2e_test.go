@@ -13,6 +13,7 @@ import (
 
 	"github.com/jezek/xgb/xproto"
 
+	"github.com/exec-architect0/wingtip/build/grammar"
 	"github.com/exec-architect0/wingtip/internal/agent"
 	"github.com/exec-architect0/wingtip/internal/diff"
 	"github.com/exec-architect0/wingtip/internal/llm"
@@ -64,12 +65,21 @@ func TestFullStackX11(t *testing.T) {
 		llmtest.Script{Text: "@X \"echo e2e-shell-ok\"\n"},
 		llmtest.Script{Text: "\"all done here\" @D\n"},
 	)
+	mock.Strict = true // scripted turns must be valid under the grammar
 	client := &llm.Client{
 		BaseURL: mock.URL(),
 		Model:   "mock-vision",
-		Grammar: "root ::= x", // llama-family mode
+		Grammar: grammar.G(),
 	}
-	_ = client
+	// wingtip refuses a server that does not enforce the grammar before
+	// anything else happens
+	if err := client.VerifyGrammar(context.Background()); err != nil {
+		t.Fatalf("GBNF check against the mock: %v", err)
+	}
+	probes := len(mock.Requests())
+	if probes != 2 {
+		t.Fatalf("want 2 GBNF probe requests, got %d", probes)
+	}
 
 	capturer := x11.NewCapturer(conn)
 	defer capturer.Close()
@@ -168,8 +178,9 @@ completed:
 		t.Fatal("no speech routed")
 	}
 	// 3. the shell ran and its output went back into context
+	reqs := mock.Requests()
 	found := false
-	for _, req := range mock.Requests() {
+	for _, req := range reqs {
 		for _, m := range req.Messages {
 			if stringContains(m.Text, "e2e-shell-ok") {
 				found = true
@@ -179,13 +190,15 @@ completed:
 	if !found {
 		t.Fatal("shell output missing from model context")
 	}
-	// 4. grammar was injected (llama-family mode)
-	if mock.Requests()[0].Grammar == "" {
-		t.Fatal("GBNF grammar was not sent to the model server")
+	// 4. every turn carried the grammar
+	for _, req := range reqs[probes:] {
+		if req.Grammar != grammar.G() {
+			t.Fatalf("turn request without the wingtip grammar: %q", req.Grammar)
+		}
 	}
-	// 5. the first request carried a real screenshot
+	// 5. the first turn carried a real screenshot
 	imgCount := 0
-	for _, m := range mock.Requests()[0].Messages {
+	for _, m := range reqs[probes].Messages {
 		imgCount += m.Images
 	}
 	if imgCount == 0 {
