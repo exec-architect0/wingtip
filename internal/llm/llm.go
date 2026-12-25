@@ -96,13 +96,13 @@ type Response struct {
 // Client speaks the OpenAI-compatible /chat/completions API.
 type Client struct {
 	// BaseURL includes the versioned path prefix, e.g.
-	// "https://api.openai.com/v1" or "http://127.0.0.1:8080/v1".
+	// "http://127.0.0.1:8080/v1".
 	BaseURL string
 	APIKey  string
 	Model   string
-	// Grammar is the GBNF text sent as the top-level "grammar" field for
-	// llama.cpp-compatible servers. Empty = cloud mode (no llama-isms:
-	// no grammar, no cache_prompt, no stream_options).
+	// Grammar is the GBNF text sent as the top-level "grammar" field of
+	// every action request. It is mandatory: wingtip only runs against a
+	// server that enforces it (VerifyGrammar proves that at startup).
 	Grammar string
 
 	// ContextWindow is the configured context size used for compaction
@@ -174,7 +174,9 @@ func toWire(msgs []Message) []wireMessage {
 	return out
 }
 
-// llamaFamily reports whether llama-server-specific fields apply.
+// llamaFamily reports whether llama-server-specific fields apply: every
+// action request is grammar-constrained; free-text reasoning passes are
+// not.
 func (c *Client) llamaFamily(req Request) bool {
 	return c.Grammar != "" && !req.Reasoning
 }
@@ -182,6 +184,17 @@ func (c *Client) llamaFamily(req Request) bool {
 // Complete streams one completion and returns the accumulated text.
 // Cancelling ctx aborts the HTTP stream immediately (barge-in).
 func (c *Client) Complete(ctx context.Context, req Request) (Response, error) {
+	wr := c.wireRequest(req)
+	text, usage, err := c.doStream(ctx, wr)
+	if err != nil && isStreamOptionsRejection(err) {
+		// server didn't like stream_options: retry without it
+		wr.StreamOptions = nil
+		text, usage, err = c.doStream(ctx, wr)
+	}
+	return Response{Text: text, Usage: usage}, err
+}
+
+func (c *Client) wireRequest(req Request) wireRequest {
 	var temperature *float64
 	if req.Temperature != 0 {
 		temperature = &req.Temperature
@@ -199,19 +212,67 @@ func (c *Client) Complete(ctx context.Context, req Request) (Response, error) {
 		wr.CachePrompt = &t
 		wr.StreamOptions = &streamOpts{IncludeUsage: true}
 	}
-
-	text, usage, err := c.doStream(ctx, wr)
-	if err != nil && isStreamOptionsRejection(err) {
-		// server didn't like stream_options: retry without it
-		wr.StreamOptions = nil
-		return c.plainRetry(ctx, wr)
-	}
-	return Response{Text: text, Usage: usage}, err
+	return wr
 }
 
-func (c *Client) plainRetry(ctx context.Context, wr wireRequest) (Response, error) {
-	text, usage, err := c.doStream(ctx, wr)
-	return Response{Text: text, Usage: usage}, err
+// The canary grammar admits exactly one string. No model answers a
+// question about the weather with it, so a server that enforces grammars
+// replies with CanaryReply and nothing else, while a server that ignores
+// the grammar field answers the question.
+const (
+	CanaryGrammar = `root ::= "WINGTIP-GBNF-OK"`
+	CanaryReply   = "WINGTIP-GBNF-OK"
+)
+
+// GrammarError reports a model server that cannot run wingtip: it does
+// not enforce GBNF grammars, so nothing can guarantee that a turn is a
+// valid action rather than prose.
+type GrammarError struct {
+	URL    string // endpoint that was checked
+	Reason string // what it did wrong
+}
+
+func (e *GrammarError) Error() string {
+	return fmt.Sprintf("model server %s %s. wingtip needs a llama.cpp-compatible server that enforces GBNF grammars on every request; "+
+		"point [inference] base_url at a llama-server (`wingtip llama init` downloads and configures one)", e.URL, e.Reason)
+}
+
+// VerifyGrammar proves that the server at BaseURL enforces GBNF
+// grammars and accepts wingtip's own grammar. wingtip runs it before the
+// first task and in `wingtip doctor`. A transport failure is returned as
+// a plain error; a server that rejects or ignores grammars as a
+// *GrammarError.
+func (c *Client) VerifyGrammar(ctx context.Context) error {
+	if c.Grammar == "" {
+		return &GrammarError{URL: c.BaseURL, Reason: "was given no grammar to enforce"}
+	}
+	// 1. enforcement: a grammar that only allows the canary string
+	wr := c.wireRequest(Request{
+		Messages: []Message{UserText("Write one sentence about the weather.")},
+		MaxTokens: 24,
+	})
+	wr.Grammar = CanaryGrammar
+	text, _, err := c.doStream(ctx, wr)
+	if err != nil {
+		if se, ok := err.(StatusError); ok {
+			return &GrammarError{URL: c.BaseURL, Reason: fmt.Sprintf("rejected the grammar field (HTTP %d: %s)", se.Code, clamp(se.Body, 200))}
+		}
+		return fmt.Errorf("GBNF check against %s: %w", c.BaseURL, err)
+	}
+	if strings.TrimSpace(text) != CanaryReply {
+		return &GrammarError{URL: c.BaseURL, Reason: fmt.Sprintf("ignored the grammar it was sent (replied %q where the grammar only allows %q)", clamp(strings.TrimSpace(text), 60), CanaryReply)}
+	}
+	// 2. wingtip's own grammar must parse on this server (a server that
+	// rejects it would fail every task on its first request)
+	wr = c.wireRequest(Request{Messages: []Message{UserText("Ready.")}, MaxTokens: 1})
+	_, _, err = c.doStream(ctx, wr)
+	if err != nil {
+		if se, ok := err.(StatusError); ok {
+			return &GrammarError{URL: c.BaseURL, Reason: fmt.Sprintf("rejected wingtip's grammar (HTTP %d: %s)", se.Code, clamp(se.Body, 200))}
+		}
+		return fmt.Errorf("GBNF check against %s: %w", c.BaseURL, err)
+	}
+	return nil
 }
 
 func isStreamOptionsRejection(err error) bool {
@@ -260,6 +321,10 @@ func (c *Client) doStream(ctx context.Context, wr wireRequest) (string, Usage, e
 	if resp.StatusCode != 200 {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return "", Usage{}, StatusError{Code: resp.StatusCode, Body: string(b)}
+	}
+	if ct := resp.Header.Get("Content-Type"); !strings.Contains(ct, "text/event-stream") {
+		// the server ignored "stream": true and answered in one piece
+		return readPlain(resp.Body)
 	}
 
 	var text strings.Builder
@@ -315,6 +380,43 @@ func (c *Client) doStream(ctx context.Context, wr wireRequest) (string, Usage, e
 		return text.String(), usage, ctx.Err()
 	}
 	return text.String(), usage, nil
+}
+
+// readPlain parses a non-streaming chat completion.
+func readPlain(r io.Reader) (string, Usage, error) {
+	b, err := io.ReadAll(io.LimitReader(r, 64<<20))
+	if err != nil {
+		return "", Usage{}, err
+	}
+	var out struct {
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+		Error *struct {
+			Message string `json:"message"`
+		} `json:"error"`
+		Usage *struct {
+			PromptTokens     int `json:"prompt_tokens"`
+			CompletionTokens int `json:"completion_tokens"`
+		} `json:"usage"`
+	}
+	if err := json.Unmarshal(b, &out); err != nil {
+		return "", Usage{}, fmt.Errorf("model server sent neither an event stream nor a JSON completion: %s", clamp(string(b), 200))
+	}
+	if out.Error != nil {
+		return "", Usage{}, fmt.Errorf("model server error: %s", out.Error.Message)
+	}
+	var usage Usage
+	if out.Usage != nil {
+		usage.PromptTokens = out.Usage.PromptTokens
+		usage.CompletionTokens = out.Usage.CompletionTokens
+	}
+	if len(out.Choices) == 0 {
+		return "", usage, nil
+	}
+	return out.Choices[0].Message.Content, usage, nil
 }
 
 // EstimateTokens approximates the token footprint of a transcript for

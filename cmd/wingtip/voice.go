@@ -11,6 +11,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+
+	"github.com/exec-architect0/wingtip/internal/config"
 )
 
 // voiceInit downloads the local voice engines and models:
@@ -68,7 +70,7 @@ func voiceInit() error {
 	}
 
 	fmt.Println("\nEnable voice in the config:")
-	fmt.Printf("  %s:\n  [voice]\n  enabled = true\n", configPathFor())
+	fmt.Printf("  %s:\n  [voice]\n  enabled = true\n", config.Path())
 	return nil
 }
 

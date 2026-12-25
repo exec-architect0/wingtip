@@ -28,10 +28,17 @@ func runAgent(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	// 1. a desktop session comes first: nothing is downloaded or started
+	// on a headless machine
 	sess := platform.Detect(nil)
+	switch sess.Type {
+	case platform.SessionX11, platform.SessionWayland:
+	default:
+		return fmt.Errorf("wingtip needs a desktop session (DISPLAY or WAYLAND_DISPLAY); `wingtip doctor` explains")
+	}
 
-	// 1. inference engine
-	client, server, err := engineFor(c)
+	// 2. inference engine (GBNF enforcement is verified before any task)
+	client, server, err := engineFor(ctx, c)
 	if err != nil {
 		return err
 	}
@@ -39,14 +46,12 @@ func runAgent(ctx context.Context, args []string) error {
 		defer server.Stop()
 	}
 
-	// 2. backends by session
+	// 3. backends by session
 	switch sess.Type {
 	case platform.SessionX11:
 		return runX11(ctx, c, client)
-	case platform.SessionWayland:
-		return runWayland(ctx, c, client)
 	default:
-		return fmt.Errorf("wingtip needs a desktop session (DISPLAY or WAYLAND_DISPLAY); `wingtip doctor` explains")
+		return runWayland(ctx, c, client)
 	}
 }
 

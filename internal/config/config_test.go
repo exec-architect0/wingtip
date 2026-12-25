@@ -2,6 +2,7 @@ package config
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -35,13 +36,12 @@ func TestLoadDefaultsAndRoundTrip(t *testing.T) {
 
 func TestValidate(t *testing.T) {
 	c := Default()
-	c.Inference.Mode = ModeCloud
 	c.Inference.BaseURL = ""
 	if err := c.Validate(); err == nil {
-		t.Fatal("cloud without base_url must fail")
+		t.Fatal("local-server without base_url must fail")
 	}
-	c.Inference.BaseURL = "https://api.example.com/v1"
-	c.Inference.Model = "gpt-6.1"
+	c.Inference.BaseURL = "http://192.168.1.20:8080/v1"
+	c.Inference.APIKey = "self-hosted-token"
 	if err := c.Validate(); err != nil {
 		t.Fatal(err)
 	}
@@ -56,15 +56,28 @@ func TestValidate(t *testing.T) {
 	}
 }
 
-func TestGrammarEnabled(t *testing.T) {
-	c := Default()
-	c.Inference.Mode = ModeCloud
-	if c.GrammarEnabled() {
-		t.Fatal("cloud must not use grammar")
+// A config written by an older wingtip keeps working: "cloud" simply
+// names the user-provided endpoint mode, which is grammar-checked like
+// any other.
+func TestLegacyCloudModeMapsToLocalServer(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	if err := os.MkdirAll(filepath.Dir(Path()), 0o700); err != nil {
+		t.Fatal(err)
 	}
-	c.Inference.Mode = ModeManaged
-	if !c.GrammarEnabled() {
-		t.Fatal("managed llama must use grammar")
+	tomlFile := "mode = \"cloud\"\nbase_url = \"http://127.0.0.1:8080/v1\"\napi_key = \"k\"\n"
+	if err := os.WriteFile(Path(), []byte("[inference]\n"+tomlFile), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Inference.Mode != ModeLocalServer || c.Inference.APIKey != "k" {
+		t.Fatalf("legacy config: %+v", c.Inference)
+	}
+	c.Inference.Mode = Mode("cloud")
+	if err := c.Validate(); err == nil {
+		t.Fatal("the cloud mode must not be accepted as a distinct mode")
 	}
 }
 

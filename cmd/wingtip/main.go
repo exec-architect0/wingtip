@@ -1,7 +1,7 @@
 // Command wingtip runs the universal Linux computer-use agent: two
-// independent loops, native X11/Wayland backends, cloud or local models,
-// voice with in-app AEC, a click-through cursor tooltip, and a
-// SHA256-verified atomic self-updater.
+// independent loops, native X11/Wayland backends, a local model server
+// constrained by one GBNF grammar, voice with in-app AEC, a click-through
+// cursor tooltip, and a SHA256-verified atomic self-updater.
 package main
 
 import (
@@ -60,15 +60,21 @@ func main() {
 
 func cmdInit(args []string) error {
 	fs := flag.NewFlagSet("init", flag.ExitOnError)
-	mode := fs.String("mode", "", "inference mode: cloud | local-server | managed")
-	baseURL := fs.String("base-url", "", "model endpoint base URL")
-	apiKey := fs.String("api-key", "", "API key")
-	model := fs.String("model", "", "model name")
+	mode := fs.String("mode", "", "inference mode: local-server (your llama.cpp-compatible server) | managed (wingtip runs llama-server)")
+	baseURL := fs.String("base-url", "", "model endpoint base URL (local-server)")
+	apiKey := fs.String("api-key", "", "API key of an authenticated self-hosted server (local-server)")
+	model := fs.String("model", "", "model name (local-server)")
+	repo := fs.String("repo", "", "HuggingFace GGUF repo (managed)")
+	file := fs.String("file", "", "GGUF file in the repo (managed)")
+	mmproj := fs.String("mmproj", "", "vision projector file in the repo (managed)")
 	_ = fs.Parse(args)
 
 	c, err := config.Load()
 	if err != nil {
 		c = config.Default()
+	}
+	if *mode == "cloud" { // the pre-1.0 name for a user-provided endpoint
+		*mode = string(config.ModeLocalServer)
 	}
 	if *mode != "" {
 		c.Inference.Mode = config.Mode(*mode)
@@ -82,6 +88,15 @@ func cmdInit(args []string) error {
 	if *model != "" {
 		c.Inference.Model = *model
 	}
+	if *repo != "" {
+		c.Inference.Managed.Repo = *repo
+	}
+	if *file != "" {
+		c.Inference.Managed.Filename = *file
+	}
+	if *mmproj != "" {
+		c.Inference.Managed.MMProj = *mmproj
+	}
 	if err := c.Validate(); err != nil {
 		return fmt.Errorf("init: %w (edit %s by hand)", err, config.Path())
 	}
@@ -89,21 +104,29 @@ func cmdInit(args []string) error {
 		return err
 	}
 	fmt.Printf("wrote %s\nmode: %s\n", config.Path(), c.Inference.Mode)
-	fmt.Println("\nNext: `wingtip doctor` verifies your environment; `wingtip` starts the agent.")
+	if c.Inference.Mode == config.ModeManaged {
+		fmt.Println("\nNext: `wingtip llama init` downloads llama-server and the model;")
+	} else {
+		fmt.Println("\nNext: start your llama-server, then run `wingtip doctor`;")
+	}
+	fmt.Println("`wingtip` starts the agent.")
 	return nil
 }
 
 func cmdDoctor(args []string) error {
+	ctx, cancel := signalCtx()
+	defer cancel()
 	sess := platform.Detect(nil)
 	probe := platform.DefaultProbe()
 	// voice engines
-	if _, err := lookPath("piper"); err == nil {
+	if _, err := exec.LookPath("piper"); err == nil {
 		probe = appendProbe(probe, "tts_engine", "piper")
 	}
-	if _, err := lookPath("sherpa-onnx-offline"); err == nil {
+	if _, err := exec.LookPath("sherpa-onnx-offline"); err == nil {
 		probe = appendProbe(probe, "stt_engine", "sherpa-onnx parakeet")
 	}
 	checks := platform.Doctor(sess, probe)
+	checks = append(checks, grammarCheck(ctx))
 	fmt.Print(platform.RenderDoctor(checks))
 	fmt.Printf("\nwingtip %s  |  config: %s\n", version.Build, config.Path())
 	return nil
@@ -118,8 +141,36 @@ func appendProbe(base func(string) string, key, val string) func(string) string 
 	}
 }
 
-func lookPath(name string) (string, error) {
-	return execLookPath(name)
+// grammarCheck is the one requirement wingtip cannot work around: the
+// model server must enforce GBNF grammars. A user-provided server is
+// probed live; the managed llama-server is probed when wingtip starts it.
+func grammarCheck(ctx context.Context) platform.Check {
+	c, err := config.Load()
+	if err != nil {
+		return platform.Check{Name: "gbnf", Detail: "config unreadable: " + err.Error(), OK: false, Fix: "wingtip init"}
+	}
+	if c.Inference.Mode == config.ModeManaged {
+		if llamacpp.ServerBin() == "" {
+			return platform.Check{Name: "gbnf", Detail: "managed llama-server not downloaded yet", OK: false, Fix: "wingtip llama init"}
+		}
+		return platform.Check{Name: "gbnf", Detail: "managed llama-server " + llamacpp.ServerBuild() + " (verified when wingtip starts it)", OK: true}
+	}
+	client := &llm.Client{
+		BaseURL: c.Inference.BaseURL,
+		APIKey:  c.Inference.APIKey,
+		Model:   c.Inference.Model,
+		Grammar: grammar.G(),
+	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if err := client.VerifyGrammar(ctx); err != nil {
+		fix := "start the server, or run `wingtip llama init` to let wingtip manage one"
+		if _, ok := err.(*llm.GrammarError); ok {
+			fix = "point [inference] base_url at a llama.cpp-compatible server (`wingtip llama init` sets one up)"
+		}
+		return platform.Check{Name: "gbnf", Detail: err.Error(), OK: false, Fix: fix}
+	}
+	return platform.Check{Name: "gbnf", Detail: c.Inference.BaseURL + " enforces the wingtip grammar", OK: true}
 }
 
 func cmdUpdate(args []string) error {
@@ -213,7 +264,8 @@ func cmdLlama(args []string) error {
 		return err
 	}
 	fmt.Printf("model: %s\nmmproj: %s\n", files.Model, files.MMProj)
-	fmt.Printf("\nAdd to %s:\n[inference]\nmode = \"managed\"\n[inference.managed]\nrepo = %q\nfilename = %q\nmmproj = %q\ncontext = 16384\n",
+	fmt.Printf("\nSwitch to it with:\n  wingtip init --mode managed --repo %s --file %s --mmproj %s\n", *repo, *file, *mmproj)
+	fmt.Printf("or add to %s:\n[inference]\nmode = \"managed\"\n[inference.managed]\nrepo = %q\nfilename = %q\nmmproj = %q\ncontext = 16384\n",
 		config.Path(), *repo, *file, *mmproj)
 	return nil
 }
@@ -228,20 +280,20 @@ func cmdVoice(args []string) error {
 	return voiceInit()
 }
 
-// engineFor builds the LLM client per inference mode.
-func engineFor(c config.Config) (*llm.Client, *llamacpp.Server, error) {
+// engineFor builds the grammar-constrained model client for the
+// configured mode and proves that the server enforces the grammar before
+// any task can run. In managed mode it starts (and returns) the
+// llama-server; the caller must Stop it.
+func engineFor(ctx context.Context, c config.Config) (*llm.Client, *llamacpp.Server, error) {
 	client := &llm.Client{
 		BaseURL:       c.Inference.BaseURL,
 		APIKey:        c.Inference.APIKey,
 		Model:         c.Inference.Model,
+		Grammar:       grammar.G(),
 		ContextWindow: c.EffectiveContext(),
 	}
-	if c.GrammarEnabled() {
-		client.Grammar = grammar.G()
-	}
 	var server *llamacpp.Server
-	switch c.Inference.Mode {
-	case config.ModeManaged:
+	if c.Inference.Mode == config.ModeManaged {
 		spec := llamacpp.Spec{
 			Repo:      c.Inference.Managed.Repo,
 			Filename:  c.Inference.Managed.Filename,
@@ -254,7 +306,7 @@ func engineFor(c config.Config) (*llm.Client, *llamacpp.Server, error) {
 			Threads:   c.Inference.Managed.Threads,
 			GPULayers: c.Inference.Managed.GPULayers,
 		}
-		files, err := llamacpp.ResolveModels(context.Background(), spec)
+		files, err := llamacpp.ResolveModels(ctx, spec)
 		if err != nil {
 			return nil, nil, fmt.Errorf("managed models: %w", err)
 		}
@@ -265,33 +317,26 @@ func engineFor(c config.Config) (*llm.Client, *llamacpp.Server, error) {
 		server = srv
 		client.BaseURL = srv.BaseURL()
 		client.Model = "local"
-	default:
-		if client.BaseURL == "" {
-			return nil, nil, fmt.Errorf("no model endpoint configured; run `wingtip init --mode ...`")
+		client.APIKey = ""
+	} else if client.BaseURL == "" {
+		return nil, nil, fmt.Errorf("no model endpoint configured; run `wingtip init --mode local-server --base-url URL` or `wingtip llama init`")
+	}
+	if err := client.VerifyGrammar(ctx); err != nil {
+		if server != nil {
+			server.Stop()
 		}
+		return nil, nil, err
 	}
 	return client, server, nil
 }
 
 // cmdRun is the default subcommand entry point (implemented in run.go).
 func cmdRun(args []string) error {
-	return runAgent(signalCtx(), args)
+	ctx, cancel := signalCtx()
+	defer cancel()
+	return runAgent(ctx, args)
 }
 
-// configPathFor exposes the config path to sibling files.
-func configPathFor() string { return config.Path() }
-
-func signalCtx() context.Context {
-	ctx, cancel := context.WithCancel(context.Background())
-	go func() {
-		ch := make(chan os.Signal, 1)
-		signal.Notify(ch, syscall.SIGINT, syscall.SIGTERM)
-		<-ch
-		cancel()
-	}()
-	return ctx
-}
-
-func execLookPath(name string) (string, error) {
-	return exec.LookPath(name)
+func signalCtx() (context.Context, context.CancelFunc) {
+	return signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 }

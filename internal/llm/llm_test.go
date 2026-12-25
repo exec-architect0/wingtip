@@ -3,6 +3,10 @@ package llm
 import (
 	"context"
 	"encoding/base64"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -34,17 +38,123 @@ func TestStreamText(t *testing.T) {
 	}
 }
 
-func TestCloudModeNoLlamaFields(t *testing.T) {
-	mock := llmtest.New(llmtest.Script{Text: "prose answer"})
+// The mock must force the same canary string wingtip asks for.
+func TestMockCanaryMatches(t *testing.T) {
+	if llmtest.CanaryGrammar != CanaryGrammar {
+		t.Fatalf("mock canary %q differs from %q", llmtest.CanaryGrammar, CanaryGrammar)
+	}
+}
+
+// A llama.cpp-style server enforces the canary and accepts wingtip's own
+// grammar; neither probe consumes a scripted turn.
+func TestVerifyGrammarOK(t *testing.T) {
+	mock := llmtest.New(llmtest.Script{Text: "@D\n"})
 	defer mock.Close()
-	c := &Client{BaseURL: mock.URL(), Model: "gpt-6.1", Grammar: ""} // cloud: no grammar
-	_, err := c.Complete(context.Background(), Request{Messages: []Message{UserText("hi")}})
+	c := &Client{BaseURL: mock.URL(), Model: "m", Grammar: "root ::= x"}
+	if err := c.VerifyGrammar(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	reqs := mock.Requests()
+	if len(reqs) != 2 {
+		t.Fatalf("want 2 probe requests, got %d", len(reqs))
+	}
+	if reqs[0].Grammar != CanaryGrammar || reqs[1].Grammar != "root ::= x" {
+		t.Errorf("probe grammars: %q / %q", reqs[0].Grammar, reqs[1].Grammar)
+	}
+	resp, err := c.Complete(context.Background(), Request{Messages: []Message{UserText("go")}})
+	if err != nil || resp.Text != "@D\n" {
+		t.Fatalf("first real turn after the probes: %q, %v", resp.Text, err)
+	}
+}
+
+// A server that answers the question instead of the forced string is not
+// enforcing grammars: wingtip refuses it before any task runs.
+func TestVerifyGrammarIgnored(t *testing.T) {
+	mock := llmtest.New(llmtest.Script{Text: "The weather is lovely today."})
+	defer mock.Close()
+	mock.Grammarless = true
+	c := &Client{BaseURL: mock.URL(), Model: "m", Grammar: "root ::= x"}
+	err := c.VerifyGrammar(context.Background())
+	ge, ok := err.(*GrammarError)
+	if !ok {
+		t.Fatalf("want *GrammarError, got %#v", err)
+	}
+	if !strings.Contains(ge.Reason, "ignored the grammar") || !strings.Contains(err.Error(), mock.URL()) {
+		t.Fatalf("unhelpful error: %v", err)
+	}
+	if !strings.Contains(err.Error(), "GBNF") {
+		t.Fatalf("the error must name what the server needs: %v", err)
+	}
+}
+
+// A server that rejects the grammar field outright (not llama.cpp, or a
+// build without grammar support) is refused with its own message.
+func TestVerifyGrammarRejected(t *testing.T) {
+	mock := llmtest.New()
+	defer mock.Close()
+	mock.RejectGrammar = 400
+	c := &Client{BaseURL: mock.URL(), Model: "m", Grammar: "root ::= x"}
+	err := c.VerifyGrammar(context.Background())
+	ge, ok := err.(*GrammarError)
+	if !ok || !strings.Contains(ge.Reason, "rejected the grammar field") || !strings.Contains(ge.Reason, "no grammar support") {
+		t.Fatalf("want a rejection GrammarError carrying the server message, got %#v", err)
+	}
+}
+
+// The canary passes but wingtip's own grammar does not parse on this
+// server: refuse as well, instead of failing every task on turn one.
+func TestVerifyGrammarOwnGrammarRejected(t *testing.T) {
+	mock := llmtest.New()
+	defer mock.Close()
+	mock.BadGrammarStatus = 400
+	c := &Client{BaseURL: mock.URL(), Model: "m", Grammar: "root ::= x"}
+	err := c.VerifyGrammar(context.Background())
+	ge, ok := err.(*GrammarError)
+	if !ok || !strings.Contains(ge.Reason, "rejected wingtip's grammar") {
+		t.Fatalf("want an own-grammar GrammarError, got %#v", err)
+	}
+}
+
+// An unreachable server is a transport problem, not a grammar verdict.
+func TestVerifyGrammarUnreachable(t *testing.T) {
+	c := &Client{BaseURL: "http://127.0.0.1:1/v1", Grammar: "root ::= x"}
+	err := c.VerifyGrammar(context.Background())
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	if _, ok := err.(*GrammarError); ok {
+		t.Fatalf("an unreachable server must not be reported as grammarless: %v", err)
+	}
+	if !strings.Contains(err.Error(), "GBNF check") {
+		t.Fatalf("error should say what was being checked: %v", err)
+	}
+	c.Grammar = ""
+	if _, ok := c.VerifyGrammar(context.Background()).(*GrammarError); !ok {
+		t.Fatal("no grammar configured must be a GrammarError")
+	}
+}
+
+// A server that ignores "stream": true and answers in one JSON body is
+// still usable.
+func TestNonStreamingReply(t *testing.T) {
+	var got strings.Builder
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		got.Write(body)
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"choices":[{"message":{"content":"@D\n"}}],"usage":{"prompt_tokens":7,"completion_tokens":2}}`)
+	}))
+	defer srv.Close()
+	c := &Client{BaseURL: srv.URL + "/v1", Model: "m", Grammar: "root ::= x"}
+	resp, err := c.Complete(context.Background(), Request{Messages: []Message{UserText("hi")}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	rec := mock.Requests()[0]
-	if rec.Grammar != "" || rec.CachePrompt {
-		t.Error("cloud mode must not send llama-isms")
+	if resp.Text != "@D\n" || resp.Usage.PromptTokens != 7 || resp.Usage.CompletionTokens != 2 {
+		t.Fatalf("response: %+v", resp)
+	}
+	if !strings.Contains(got.String(), `"grammar":"root ::= x"`) {
+		t.Error("grammar must be sent regardless of streaming support")
 	}
 }
 

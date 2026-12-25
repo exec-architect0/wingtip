@@ -1,5 +1,6 @@
-// Package config handles wingtip's three inference modes and the TOML
-// configuration file, plus the first-run wizard data model.
+// Package config handles wingtip's two inference modes and the TOML
+// configuration file, plus the first-run wizard data model. Both modes
+// end at a llama.cpp-compatible server that enforces the GBNF grammar.
 package config
 
 import (
@@ -14,8 +15,7 @@ import (
 type Mode string
 
 const (
-	ModeCloud       Mode = "cloud"        // any OpenAI-compatible vision endpoint + key
-	ModeLocalServer Mode = "local-server" // user's existing llama.cpp/vLLM/…
+	ModeLocalServer Mode = "local-server" // the user's own llama.cpp-compatible server
 	ModeManaged     Mode = "managed"      // wingtip-managed llama-server
 )
 
@@ -36,10 +36,11 @@ type Config struct {
 type Inference struct {
 	Mode Mode `toml:"mode"`
 
-	// cloud / local-server fields
+	// local-server fields (ignored by managed mode)
 	BaseURL string `toml:"base_url"`
-	APIKey  string `toml:"api_key"`
-	Model   string `toml:"model"`
+	// APIKey is only for an authenticated self-hosted server.
+	APIKey string `toml:"api_key"`
+	Model  string `toml:"model"`
 
 	// local extras
 	ContextWindow int `toml:"context_window"` // tokens; 0 = 8192 default
@@ -149,6 +150,12 @@ func Load() (Config, error) {
 	if _, err := toml.DecodeFile(p, &c); err != nil {
 		return c, fmt.Errorf("config: %w", err)
 	}
+	// "cloud" was the old name for a user-provided endpoint. There is no
+	// ungrammared mode any more: every endpoint proves it enforces GBNF
+	// at startup, so the old setting simply means local-server.
+	if c.Inference.Mode == "cloud" {
+		c.Inference.Mode = ModeLocalServer
+	}
 	if err := c.Validate(); err != nil {
 		return c, err
 	}
@@ -172,10 +179,6 @@ func (c Config) Save() error {
 // Validate checks the mode fields.
 func (c *Config) Validate() error {
 	switch c.Inference.Mode {
-	case ModeCloud:
-		if c.Inference.BaseURL == "" || c.Inference.Model == "" {
-			return fmt.Errorf("cloud mode needs base_url and model")
-		}
 	case ModeLocalServer:
 		if c.Inference.BaseURL == "" {
 			return fmt.Errorf("local-server mode needs base_url (e.g. http://127.0.0.1:8080/v1)")
@@ -203,10 +206,4 @@ func (c *Config) EffectiveContext() int {
 		return c.Inference.Managed.Context
 	}
 	return 8192
-}
-
-// GrammarEnabled reports whether the server is llama.cpp-family (GBNF
-// grammar injection applies).
-func (c *Config) GrammarEnabled() bool {
-	return c.Inference.Mode == ModeLocalServer || c.Inference.Mode == ModeManaged
 }
