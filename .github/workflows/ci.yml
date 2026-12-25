@@ -10,8 +10,8 @@ jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
         with: { go-version: '1.27' }
       - name: gofmt
         run: |
@@ -25,8 +25,8 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
         with: { go-version: '1.27' }
       - name: unit tests (pure-Go build)
         run: CGO_ENABLED=0 go test ./...
@@ -34,17 +34,17 @@ jobs:
   race:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
         with: { go-version: '1.27' }
       - name: race-detector tests
-        run: CGO_ENABLED=0 go test -race ./...
+        run: go test -race ./...
 
   e2e-x11:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
         with: { go-version: '1.27' }
       - name: install X11 + D-Bus tooling
         run: sudo apt-get update && sudo apt-get install -y xvfb dbus-x11
@@ -54,10 +54,25 @@ jobs:
   e2e-portal:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
         with: { go-version: '1.27' }
       - name: install D-Bus session tooling
         run: sudo apt-get update && sudo apt-get install -y dbus
       - name: mock-portal D-Bus tests
         run: dbus-run-session -- go test -count=1 -timeout 60s -v ./internal/portal/
+
+  real-llama:
+    name: integration: real llama-server
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with: { go-version: '1.27' }
+      # the product's own downloader fetches the current llama.cpp release;
+      # a tiny random-weight GGUF is generated on the fly, and the GBNF
+      # probes plus grammar-constrained turns run against the real binary
+      - name: downloader, launcher and grammar against the real llama.cpp release
+        run: go test -count=1 -timeout 45m -v -run TestRealLlamaServer ./internal/llamacpp/
+        env:
+          WINGTIP_TEST_LLAMA_DOWNLOAD: "1"
