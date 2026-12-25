@@ -38,6 +38,9 @@ type Asset struct {
 type Client struct {
 	BaseURL string // default https://api.github.com
 	HTTP    *http.Client
+	// Token optionally authenticates API calls (GITHUB_TOKEN /
+	// WINGTIP_GITHUB_TOKEN), e.g. behind rate limits.
+	Token string
 }
 
 func (c *Client) base() string {
@@ -56,7 +59,12 @@ func (c *Client) httpc() *http.Client {
 
 // Latest fetches the latest release.
 func (c *Client) Latest() (*Release, error) {
-	resp, err := c.httpc().Get(c.base() + "/repos/exec-architect0/wingtip/releases/latest")
+	req, err := http.NewRequest("GET", c.base()+"/repos/exec-architect0/wingtip/releases/latest", nil)
+	if err != nil {
+		return nil, err
+	}
+	c.authorize(req)
+	resp, err := c.httpc().Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -139,7 +147,12 @@ func (c *Client) Check(current string) (*Plan, error) {
 }
 
 func (c *Client) fetchText(url string) (string, error) {
-	resp, err := c.httpc().Get(url)
+	req, err := http.NewRequest("GET", url, nil)
+	if err != nil {
+		return "", err
+	}
+	c.authorize(req)
+	resp, err := c.httpc().Do(req)
 	if err != nil {
 		return "", err
 	}
@@ -227,7 +240,12 @@ func (c *Client) Apply(plan *Plan, currentExe string) error {
 }
 
 func (c *Client) downloadFile(url, dst string) error {
-	resp, err := c.httpc().Get(url)
+	req, err := http.NewRequest("GET", url, nil)
+	if err != nil {
+		return err
+	}
+	c.authorize(req)
+	resp, err := c.httpc().Do(req)
 	if err != nil {
 		return err
 	}
@@ -352,4 +370,22 @@ func copyFile(src, dst string) error {
 		return err
 	}
 	return os.Chmod(dst, si.Mode())
+}
+
+
+// authorize attaches the optional token and a user agent.
+func (c *Client) authorize(req *http.Request) {
+	if req.Header.Get("User-Agent") == "" {
+		req.Header.Set("User-Agent", "wingtip")
+	}
+	tok := c.Token
+	if tok == "" {
+		tok = os.Getenv("WINGTIP_GITHUB_TOKEN")
+	}
+	if tok == "" {
+		tok = os.Getenv("GITHUB_TOKEN")
+	}
+	if tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
 }
