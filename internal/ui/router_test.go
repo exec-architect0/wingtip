@@ -13,7 +13,6 @@ type fakeTTS struct {
 	mu       sync.Mutex
 	said     []string
 	blockFor time.Duration
-	failFast chan struct{} // closed → Speak returns immediately (canceled)
 	canceled int
 	onFinish func()
 }

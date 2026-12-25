@@ -183,13 +183,8 @@ func (c *Conn) RequestFD(obj uint32, opcode uint16, args ...any) error {
 	}
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	for {
-		_, _, err = c.sock.WriteMsgUnix(msg, oob, nil)
-		if err == nil {
-			return nil
-		}
-		return err
-	}
+	_, _, err = c.sock.WriteMsgUnix(msg, oob, nil)
+	return err
 }
 
 func marshal(obj uint32, opcode uint16, args []any) (msg []byte, fds []int, err error) {

@@ -38,12 +38,11 @@ const (
 type Actor struct {
 	conn *dbus.Conn
 
-	mu           sync.Mutex
-	session      dbus.ObjectPath
-	restoreToken string
-	streamW      int // logical stream size (set from capture geometry/scale)
-	streamH      int
-	handleN      int
+	mu      sync.Mutex
+	session dbus.ObjectPath
+	streamW int // logical stream size (set from capture geometry/scale)
+	streamH int
+	handleN int
 }
 
 // tokenPath persists the restore token between runs.

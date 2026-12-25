@@ -12,7 +12,6 @@ import (
 // portal interfaces on the SESSION bus for tests. Started only when a
 // session bus is available (dbus-run-session in CI).
 type mockPortal struct {
-	t  *testing.T
 	mu sync.Mutex
 
 	sessions  map[dbus.ObjectPath]chan *dbus.Signal
@@ -138,12 +137,6 @@ func (m *mockPortal) recordNotify(method string, session dbus.ObjectPath, args .
 	m.lastNotify = method
 	m.lastNotifyArgs = args
 	m.mu.Unlock()
-}
-
-func (m *mockPortal) last() (string, []any) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.lastNotify, m.lastNotifyArgs
 }
 
 func itoa(n int) string {

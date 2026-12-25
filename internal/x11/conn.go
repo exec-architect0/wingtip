@@ -88,21 +88,6 @@ func (x *Conn) Size() (int, int) { return int(x.w), int(x.h) }
 // Flush syncs pending requests.
 func (x *Conn) Flush() { x.c.Sync() }
 
-// ensureGC creates the drawing GC once.
-func (x *Conn) ensureGC() error {
-	if x.gc != 0 {
-		return nil
-	}
-	gc, err := xproto.NewGcontextId(x.c)
-	if err != nil {
-		return err
-	}
-	if err := xproto.CreateGCChecked(x.c, gc, xproto.Drawable(x.root), 0, nil).Check(); err != nil {
-		return fmt.Errorf("x11: create GC: %w", err)
-	}
-	x.gc = gc
-	return nil
-}
 
 // X exposes the underlying connection (tests, advanced wiring).
 func (x *Conn) X() *xgb.Conn { return x.c }

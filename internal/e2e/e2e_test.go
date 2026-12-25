@@ -7,8 +7,6 @@ package e2e
 
 import (
 	"context"
-	"image"
-	"image/color"
 	"os"
 	"testing"
 	"time"
@@ -49,16 +47,6 @@ func (s *recSpeaker) Say(line string)             { s.said = append(s.said, line
 func (s *recSpeaker) SayUrgent(line string)       { s.urg = append(s.urg, line) }
 func (s *recSpeaker) InterruptAndSay(line string) { s.intr = append(s.intr, line) }
 func (s *recSpeaker) StopSpeaking()              { s.stop++ }
-
-func solidFrame(w, h int, c color.Color) *image.RGBA {
-	img := image.NewRGBA(image.Rect(0, 0, w, h))
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
-			img.Set(x, y, c)
-		}
-	}
-	return img
-}
 
 // TestFullStackX11 drives the whole system against a scripted model.
 func TestFullStackX11(t *testing.T) {

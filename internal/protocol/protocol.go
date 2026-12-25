@@ -190,13 +190,6 @@ func Parse(raw string) (Message, error) {
         return Message{Speech: speech, Action: act, Raw: raw}, nil
 }
 
-func runeAt(s string) byte {
-        if len(s) == 0 {
-                return 0
-        }
-        return s[0]
-}
-
 func clamp(s string, n int) string {
         if len(s) <= n {
                 return s

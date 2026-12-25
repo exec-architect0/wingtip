@@ -12,7 +12,6 @@ import (
 
 var verbLine = regexp.MustCompile(`(?m)^\s*(@(?:C|2|R|M|G|S|I|K|X|W|P|Q|T|D)\b.*)$`)
 var sayRe = regexp.MustCompile(`"([^"\n@]{1,300})"`)
-var argRe = regexp.MustCompile(`"([^"\n]+)"`)
 var spaces = regexp.MustCompile(`\s+`)
 
 // ParseFallback parses a tolerant response: prose, fences, stray

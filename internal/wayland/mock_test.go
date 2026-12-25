@@ -25,7 +25,6 @@ type mockCompositor struct {
 	binds    map[uint32]string // client object id -> interface
 	log      []string          // "iface:opcode" of every request
 	poolFDs  []int             // fds received via create_pool
-	pixels   []byte            // what the server renders into the pool
 	closed   bool
 }
 
