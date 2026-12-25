@@ -1,0 +1,212 @@
+// Package config handles wingtip's three inference modes and the TOML
+// configuration file, plus the first-run wizard data model.
+package config
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+
+	"github.com/BurntSushi/toml"
+)
+
+// Mode selects the inference backend.
+type Mode string
+
+const (
+	ModeCloud        Mode = "cloud"         // any OpenAI-compatible vision endpoint + key
+	ModeLocalServer  Mode = "local-server"  // user's existing llama.cpp/vLLM/…
+	ModeManaged      Mode = "managed"       // wingtip-managed llama-server
+)
+
+// Config is the on-disk configuration.
+type Config struct {
+	Title string `toml:"-"`
+
+	Inference Inference `toml:"inference"`
+
+	Voice Voice `toml:"voice"`
+
+	UI UI `toml:"ui"`
+
+	Agent AgentCfg `toml:"agent"`
+}
+
+// Inference selects and configures the model backend.
+type Inference struct {
+	Mode Mode `toml:"mode"`
+
+	// cloud / local-server fields
+	BaseURL string `toml:"base_url"`
+	APIKey  string `toml:"api_key"`
+	Model   string `toml:"model"`
+
+	// local extras
+	ContextWindow int `toml:"context_window"` // tokens; 0 = 8192 default
+
+	// managed llama.cpp launcher fields
+	Managed Managed `toml:"managed"`
+}
+
+// Managed configures the wingtip-managed llama-server.
+type Managed struct {
+	// Model spec: either an HF GGUF repo ("ggml-org/SmolVLM-500M-GGUF")
+	// plus filename, or direct URLs.
+	Repo     string `toml:"repo"`      // huggingface repo
+	Filename string `toml:"filename"`  // gguf file in repo
+	MMProj   string `toml:"mmproj"`    // mmproj filename in repo (optional)
+	Lora     string `toml:"lora"`      // optional LoRA filename
+	// OR direct URLs
+	ModelURL string `toml:"model_url"`
+	MMProjURL string `toml:"mmproj_url"`
+
+	Quant   string `toml:"quant"`   // e.g. "q4_k_m" when repo has several
+	Port    int    `toml:"port"`    // 0 = auto
+	Context int    `toml:"context"` // context size (default 16384)
+	Threads int    `toml:"threads"`
+	GPULayers int  `toml:"gpu_layers"`
+}
+
+// Voice configures STT/TTS engines.
+type Voice struct {
+	Enabled bool `toml:"enabled"`
+	// STT: "sherpa" (default local) or a custom command template.
+	STT string `toml:"stt"`
+	// TTS: "piper" (default local) or a custom command template.
+	TTS string `toml:"tts"`
+	// Voice names for piper.
+	TTSVoice string `toml:"tts_voice"`
+}
+
+// UI configures the frontends.
+type UI struct {
+	// Overlay position offset from the cursor.
+	TooltipDX int `toml:"tooltip_dx"`
+	TooltipDY int `toml:"tooltip_dy"`
+	// Terminal chat fallback ("tui") or GTK chat ("gtk") when built.
+	Chat string `toml:"chat"`
+}
+
+// AgentCfg tunes engine behavior.
+type AgentCfg struct {
+	// Manual override of the HiDPI scale factor.
+	Scale float64 `toml:"scale"`
+	// Disable the hardware takeover guard (debug only).
+	NoTakeover bool `toml:"no_takeover"`
+}
+
+// Path returns the config file location.
+func Path() string {
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		dir = os.Getenv("HOME")
+	}
+	return filepath.Join(dir, "wingtip", "wingtip.toml")
+}
+
+// DataDir is where models & state live.
+func DataDir() string {
+	base, err := os.UserCacheDir()
+	if err != nil {
+		base = os.Getenv("HOME")
+	}
+	return filepath.Join(base, "wingtip")
+}
+
+// StateDir is where persistent memory lives.
+func StateDir() string {
+	dir, err := os.UserHomeDir()
+	if err != nil {
+		dir = os.Getenv("HOME")
+	}
+	return filepath.Join(dir, ".local", "share", "wingtip")
+}
+
+// Default builds the initial configuration.
+func Default() Config {
+	return Config{
+		Inference: Inference{
+			Mode:          ModeLocalServer,
+			BaseURL:       "http://127.0.0.1:8080/v1",
+			Model:         "local-model",
+			ContextWindow: 16384,
+			Managed: Managed{
+				Context: 16384,
+			},
+		},
+		Voice: Voice{Enabled: false, STT: "sherpa", TTS: "piper"},
+		UI:    UI{TooltipDX: 16, TooltipDY: 16, Chat: "tui"},
+	}
+}
+
+// Load reads the config file (or returns defaults when absent).
+func Load() (Config, error) {
+	c := Default()
+	p := Path()
+	if _, err := os.Stat(p); os.IsNotExist(err) {
+		return c, nil
+	}
+	if _, err := toml.DecodeFile(p, &c); err != nil {
+		return c, fmt.Errorf("config: %w", err)
+	}
+	if err := c.Validate(); err != nil {
+		return c, err
+	}
+	return c, nil
+}
+
+// Save writes the config with 0600 permissions.
+func (c Config) Save() error {
+	p := Path()
+	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(p, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return toml.NewEncoder(f).Encode(c)
+}
+
+// Validate checks the mode fields.
+func (c *Config) Validate() error {
+	switch c.Inference.Mode {
+	case ModeCloud:
+		if c.Inference.BaseURL == "" || c.Inference.Model == "" {
+			return fmt.Errorf("cloud mode needs base_url and model")
+		}
+	case ModeLocalServer:
+		if c.Inference.BaseURL == "" {
+			return fmt.Errorf("local-server mode needs base_url (e.g. http://127.0.0.1:8080/v1)")
+		}
+	case ModeManaged:
+		m := c.Inference.Managed
+		if m.Repo == "" && m.ModelURL == "" {
+			return fmt.Errorf("managed mode needs repo or model_url")
+		}
+		if m.Repo != "" && m.Filename == "" {
+			return fmt.Errorf("managed mode needs a filename in the repo")
+		}
+	default:
+		return fmt.Errorf("unknown inference mode %q", c.Inference.Mode)
+	}
+	return nil
+}
+
+// EffectiveContext returns the context window with defaults applied.
+func (c *Config) EffectiveContext() int {
+	if c.Inference.ContextWindow > 0 {
+		return c.Inference.ContextWindow
+	}
+	if c.Inference.Mode == ModeManaged && c.Inference.Managed.Context > 0 {
+		return c.Inference.Managed.Context
+	}
+	return 8192
+}
+
+// GrammarEnabled reports whether the server is llama.cpp-family (GBNF
+// grammar injection applies).
+func (c *Config) GrammarEnabled() bool {
+	return c.Inference.Mode == ModeLocalServer || c.Inference.Mode == ModeManaged
+}
