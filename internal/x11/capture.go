@@ -15,22 +15,25 @@ import (
 )
 
 // Capturer implements agent.Capturer with MIT-SHM full-screen reads
-// (falling back to socket GetImage when SHM is unavailable).
+// (falling back to socket GetImage when SHM is unavailable or broken).
 type Capturer struct {
 	conn *Conn
 
-	mu     sync.Mutex
-	shmID  int
-	shmBuf []byte
-	shmLen int
-	shmseg shm.Seg
+	mu       sync.Mutex
+	shmID    int
+	shmBuf   []byte
+	shmLen   int
+	shmseg   shm.Seg
 	shmAttached bool
+	shmBroken bool
 }
 
 // NewCapturer wires capture to the connection.
 func NewCapturer(conn *Conn) *Capturer { return &Capturer{conn: conn} }
 
-// Capture reads the full root window.
+// Capture reads the full root window. MIT-SHM is used when the extension
+// is present AND attachable; environments that restrict SysV IPC (some
+// CI containers) permanently fall back to socket GetImage.
 func (cap *Capturer) Capture(ctx context.Context) (*agent.Frame, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -40,8 +43,15 @@ func (cap *Capturer) Capture(ctx context.Context) (*agent.Frame, error) {
 
 	var data []byte
 	var err error
-	if cap.conn.hasSHM {
+	if cap.conn.hasSHM && !cap.shmBroken {
 		data, err = cap.captureSHM()
+		if err != nil {
+			// broken-SHM environments (server cannot attach the segment):
+			// degrade permanently to the portable socket path
+			cap.shmBroken = true
+			cap.detachLocked()
+			data, err = cap.capturePlain()
+		}
 	} else {
 		data, err = cap.capturePlain()
 	}
