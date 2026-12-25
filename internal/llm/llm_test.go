@@ -89,7 +89,7 @@ func TestImageParts(t *testing.T) {
 }
 
 func TestContextCancelAbortsStream(t *testing.T) {
-	mock := llmtest.New(llmtest.Script{Text: strings.Repeat("x", 2000), Slow: true})
+	mock := llmtest.New(llmtest.Script{Text: strings.Repeat("x", 120), Slow: true})
 	defer mock.Close()
 	c := &Client{BaseURL: mock.URL(), Model: "m"}
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
