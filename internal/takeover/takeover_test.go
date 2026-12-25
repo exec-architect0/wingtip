@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -57,7 +58,7 @@ func TestParseStreamPartial(t *testing.T) {
 func TestMonitorSeesHumanInput(t *testing.T) {
 	dir := t.TempDir()
 	fifo := filepath.Join(dir, "event42")
-	if err := os.Mkfifo(fifo, 0600); err != nil {
+	if err := syscall.Mkfifo(fifo, 0600); err != nil {
 		t.Skipf("mkfifo: %v", err)
 	}
 	m := &Monitor{devices: []string{fifo}, events: make(chan struct{}, 8)}
