@@ -253,11 +253,9 @@ func (c *Conn) ReadEvent() error {
 	}
 	obj := c.Lookup(objID)
 	if obj == nil {
-		dbg("event obj=%d op=%d size=%d UNKNOWN (len=%d)", objID, opcode, size, len(c.objects))
-		return nil
+		return nil // unknown object: ignore (e.g. wl_shm formats)
 	}
 	if obj.handler != nil {
-		dbg("event obj=%d iface=%s op=%d", objID, obj.Interface, opcode)
 		obj.handler(opcode, &Reader{buf: body}, nil)
 	}
 	return nil

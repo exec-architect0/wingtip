@@ -88,7 +88,6 @@ func (m *mockCompositor) serveConn(c *net.UnixConn) {
 			}
 			msg := pending[:size]
 			pending = pending[size:]
-			dbg("mock req obj=%d op=%d size=%d fds=%d", obj, opcode, size, len(fds))
 			usedFDs := m.handle(c, obj, opcode, msg[8:], fds)
 			if usedFDs > len(fds) {
 				usedFDs = len(fds)
@@ -112,13 +111,9 @@ func (m *mockCompositor) serveConn(c *net.UnixConn) {
 			}
 			return
 		}
-		dbg("mock read n=%d oobn=%d", n, oobn)
 		pending = append(pending, buf[:n]...)
 		if oobn > 0 {
-			dbg("mock oob bytes=% x", oob[:oobn])
-			got := parseSCMRights(oob[:oobn])
-			dbg("mock fds parsed=%v", got)
-			fds = append(fds, got...)
+			fds = append(fds, parseSCMRights(oob[:oobn])...)
 		}
 	}
 }
@@ -220,11 +215,9 @@ func (m *mockCompositor) handle(c *net.UnixConn, obj uint32, opcode uint16, body
 			return 0
 		}
 	case "zwlr_screencopy_manager_v1":
-		dbg("mock handle screencopy-manager op=%d", opcode)
 		m.record(iface, opcode)
 		if opcode == screencopyCaptureOutput {
 			frameID := r.Uint32()
-			dbg("mock capture_output frameID=%d", frameID)
 			m.mu.Lock()
 			m.binds[frameID] = "zwlr_screencopy_frame_v1"
 			m.mu.Unlock()
@@ -344,7 +337,6 @@ func (m *mockCompositor) sendGlobals(c net.Conn, regID uint32) {
 }
 
 func (m *mockCompositor) sendEvent(c net.Conn, obj uint32, opcode uint16, args []uint32) {
-	dbg("mock sendEvent obj=%d op=%d args=%d", obj, opcode, len(args))
 	var body bytes.Buffer
 	for _, a := range args {
 		binary.Write(&body, binary.LittleEndian, a)
