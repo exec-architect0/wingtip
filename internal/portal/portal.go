@@ -1,0 +1,570 @@
+// Package portal implements xdg-desktop-portal RemoteDesktop input: the
+// wingtip Wayland input backend that works on GNOME and KDE Plasma
+// (with ScreenCast-combined sessions and persistent restore tokens, so
+// consent is granted once, not re-asked).
+package portal
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/godbus/dbus/v5"
+
+	"github.com/exec-architect0/wingtip/internal/agent"
+)
+
+const (
+	portalBusName = "org.freedesktop.portal.Desktop"
+	portalPath    = "/org/freedesktop/portal/desktop"
+	ifaceRemote   = "org.freedesktop.portal.RemoteDesktop"
+	ifaceCast     = "org.freedesktop.portal.ScreenCast"
+	ifaceRequest  = "org.freedesktop.portal.Request"
+)
+
+// Device bits (RemoteDesktop portal).
+const (
+	DeviceKeyboard = 1
+	DevicePointer  = 2
+	DeviceTouch    = 4
+)
+
+// Actor is the portal input backend implementing agent.Actor in
+// normalized coordinates mapped onto the captured stream's logical size.
+type Actor struct {
+	conn *dbus.Conn
+
+	mu           sync.Mutex
+	session      dbus.ObjectPath
+	restoreToken string
+	streamW      int // logical stream size (set from capture geometry/scale)
+	streamH      int
+	handleN      int
+}
+
+// tokenPath persists the restore token between runs.
+func tokenPath() string {
+	dir, _ := os.UserConfigDir()
+	return filepath.Join(dir, "wingtip", "portal.json")
+}
+
+// savedToken loads a stored restore token.
+func savedToken() string {
+	b, err := os.ReadFile(tokenPath())
+	if err != nil {
+		return ""
+	}
+	var m map[string]string
+	if json.Unmarshal(b, &m) == nil {
+		return m["restore_token"]
+	}
+	return ""
+}
+
+func saveToken(tok string) {
+	p := tokenPath()
+	_ = os.MkdirAll(filepath.Dir(p), 0o700)
+	b, _ := json.Marshal(map[string]string{"restore_token": tok})
+	_ = os.WriteFile(p, b, 0o600)
+}
+
+// Connect opens the session bus and checks the portal is reachable.
+func Connect() (*Actor, error) {
+	conn, err := dbus.SessionBus()
+	if err != nil {
+		return nil, fmt.Errorf("portal: session bus: %w", err)
+	}
+	obj := conn.Object(portalBusName, portalPath)
+	if err := obj.Call("org.freedesktop.DBus.Peer.Ping", 0).Err; err != nil {
+		return nil, fmt.Errorf("portal: %s unreachable: %w", portalBusName, err)
+	}
+	return &Actor{conn: conn, streamW: 1920, streamH: 1080}, nil
+}
+
+// SetStreamSize records the stream's logical size used to map normalized
+// coordinates (0..1000) onto portal absolute pointer coordinates.
+func (a *Actor) SetStreamSize(w, h int) {
+	a.mu.Lock()
+	a.streamW, a.streamH = w, h
+	a.mu.Unlock()
+}
+
+// StartSession runs the consent flow (RemoteDesktop combined with
+// ScreenCast sources where supported) and returns the device mask.
+func (a *Actor) StartSession() (uint32, error) {
+	restore := savedToken()
+
+	// 1. CreateSession
+	results, err := a.request(ifaceRemote+".CreateSession", map[string]dbus.Variant{})
+	if err != nil {
+		return 0, err
+	}
+	session, ok := results["session_handle"].Value().(dbus.ObjectPath)
+	if !ok {
+		return 0, fmt.Errorf("portal: CreateSession returned no session_handle")
+	}
+
+	// 2. SelectDevices (keyboard + pointer)
+	if _, err := a.requestOn(session, ifaceRemote+".SelectDevices", map[string]dbus.Variant{
+		"types": dbus.MakeVariant(uint32(DeviceKeyboard | DevicePointer)),
+	}); err != nil {
+		return 0, err
+	}
+
+	// 3. ScreenCast.SelectSources on the same session (combined flow;
+	// persist_mode=2 so consent is granted once, not re-asked)
+	opts := map[string]dbus.Variant{
+		"types":        dbus.MakeVariant(uint32(1)), // monitor
+		"multiple":     dbus.MakeVariant(false),
+		"persist_mode": dbus.MakeVariant(uint32(2)),
+	}
+	if restore != "" {
+		opts["restore_token"] = dbus.MakeVariant(restore)
+	}
+	if _, err := a.requestOn(session, ifaceCast+".SelectSources", opts); err != nil {
+		// RemoteDesktop-only flows (input without capture) stay usable
+		_ = err
+	}
+
+	// 4. Start — returns devices (+ streams for combined sessions)
+	startRes, err := a.requestAt(session, ifaceRemote+".Start", map[string]dbus.Variant{}, session, "")
+	if err != nil {
+		return 0, err
+	}
+
+	a.mu.Lock()
+	a.session = session
+	a.mu.Unlock()
+	if tok, ok := startRes["restore_token"].Value().(string); ok && tok != "" {
+		saveToken(tok)
+	}
+	devices, _ := startRes["devices"].Value().(uint32)
+	return devices, nil
+}
+
+// Session returns the session handle ("" before StartSession).
+func (a *Actor) Session() dbus.ObjectPath {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.session
+}
+
+// Close releases the session.
+func (a *Actor) Close() {
+	a.mu.Lock()
+	session := a.session
+	a.session = ""
+	a.mu.Unlock()
+	if session != "" {
+		_ = a.conn.Object(portalBusName, session).Call(ifaceRemote+".Close", 0).Err
+	}
+}
+
+func (a *Actor) nextToken() string {
+	a.mu.Lock()
+	a.handleN++
+	n := a.handleN
+	a.mu.Unlock()
+	return fmt.Sprintf("wingtip_%d", n)
+}
+
+// request issues a portal method and awaits its Response. The signal
+// subscription happens BEFORE the call, on the predicted request path
+// (sender + handle_token), so responses that fire immediately are never
+// missed. Falls back to accepting the actual returned handle too.
+func (a *Actor) request(method string, options map[string]dbus.Variant) (map[string]dbus.Variant, error) {
+	return a.requestAt(portalPath, method, options)
+}
+
+// requestOn issues a session-scoped portal method (session_handle is the
+// first wire argument, per the portal interface spec) and awaits the
+// response.
+func (a *Actor) requestOn(session dbus.ObjectPath, method string, options map[string]dbus.Variant) (map[string]dbus.Variant, error) {
+	return a.requestAt(session, method, options, session)
+}
+
+// requestAt runs one portal round trip.
+func (a *Actor) requestAt(dest dbus.ObjectPath, method string, options map[string]dbus.Variant, leadArgs ...any) (map[string]dbus.Variant, error) {
+	token := a.nextToken()
+	options["handle_token"] = dbus.MakeVariant(token)
+	predicted := a.predictedRequestPath(token)
+
+	ch := make(chan *dbus.Signal, 8)
+	if err := a.conn.AddMatchSignal(
+		dbus.WithMatchInterface(ifaceRequest),
+		dbus.WithMatchSender(portalBusName),
+	); err != nil {
+		return nil, err
+	}
+	a.conn.Signal(ch)
+	defer a.conn.RemoveSignal(ch)
+
+	callArgs := append([]any{}, leadArgs...)
+	callArgs = append(callArgs, options)
+	var handle dbus.ObjectPath
+	if err := a.conn.Object(portalBusName, dest).Call(method, 0, callArgs...).Store(&handle); err != nil {
+		return nil, fmt.Errorf("portal: %s: %w", method, err)
+	}
+
+	deadline := time.After(120 * time.Second)
+	for {
+		select {
+		case sig, ok := <-ch:
+			if !ok {
+				continue
+			}
+			if sig.Name != ifaceRequest+".Response" {
+				continue
+			}
+			if sig.Path != predicted && sig.Path != handle {
+				continue
+			}
+			if len(sig.Body) < 2 {
+				return nil, fmt.Errorf("portal: malformed response")
+			}
+			code, ok := sig.Body[0].(uint32)
+			if !ok {
+				return nil, fmt.Errorf("portal: malformed response code")
+			}
+			if code != 0 {
+				return nil, fmt.Errorf("portal: request declined (%d)", code)
+			}
+			results, ok := sig.Body[1].(map[string]dbus.Variant)
+			if !ok {
+				return nil, fmt.Errorf("portal: malformed results")
+			}
+			return results, nil
+		case <-deadline:
+			return nil, fmt.Errorf("portal: response timeout")
+		}
+	}
+}
+
+// predictedRequestPath computes /org/freedesktop/portal/desktop/request/<sender>_<token>
+// where <sender> is the unique bus name with ':' removed and '.' → '_'.
+func (a *Actor) predictedRequestPath(token string) dbus.ObjectPath {
+	sender := ""
+	if names := a.conn.Names(); len(names) > 0 {
+		sender = names[0]
+	}
+	sender = strings.TrimPrefix(sender, ":")
+	sender = strings.ReplaceAll(sender, ".", "_")
+	if sender == "" {
+		sender = "wingtip"
+	}
+	return dbus.ObjectPath("/org/freedesktop/portal/desktop/request/" + sender + "_" + token)
+}
+
+// notify issues a Notify* method on the session.
+func (a *Actor) notify(method string, args ...any) error {
+	a.mu.Lock()
+	session := a.session
+	a.mu.Unlock()
+	if session == "" {
+		return fmt.Errorf("portal: no session")
+	}
+	full := append([]any{session, map[string]dbus.Variant{}}, args...)
+	return a.conn.Object(portalBusName, session).Call(ifaceRemote+"."+method, 0, full...).Err
+}
+
+// normToLogical maps normalized 0..1000 onto the stream's logical space.
+func (a *Actor) normToLogical(n int, max int) float64 {
+	if max <= 0 {
+		return 0
+	}
+	return float64(n) / 1000.0 * float64(max)
+}
+
+// Click moves and clicks at normalized (x, y).
+func (a *Actor) Click(x, y int) error {
+	a.mu.Lock()
+	w, h := a.streamW, a.streamH
+	a.mu.Unlock()
+	if err := a.notify("NotifyPointerMotionAbsolute", uint32(0), a.normToLogical(x, w), a.normToLogical(y, h)); err != nil {
+		return err
+	}
+	time.Sleep(15 * time.Millisecond)
+	if err := a.notify("NotifyPointerButton", int32(0x110) /*BTN_LEFT*/, uint32(1)); err != nil {
+		return err
+	}
+	time.Sleep(15 * time.Millisecond)
+	return a.notify("NotifyPointerButton", int32(0x110), uint32(0))
+}
+
+// DoubleClick double-clicks at normalized (x, y).
+func (a *Actor) DoubleClick(x, y int) error {
+	if err := a.Click(x, y); err != nil {
+		return err
+	}
+	time.Sleep(40 * time.Millisecond)
+	return a.Click(x, y)
+}
+
+// RightClick right-clicks at normalized (x, y).
+func (a *Actor) RightClick(x, y int) error {
+	a.mu.Lock()
+	w, h := a.streamW, a.streamH
+	a.mu.Unlock()
+	if err := a.notify("NotifyPointerMotionAbsolute", uint32(0), a.normToLogical(x, w), a.normToLogical(y, h)); err != nil {
+		return err
+	}
+	time.Sleep(15 * time.Millisecond)
+	if err := a.notify("NotifyPointerButton", int32(0x111) /*BTN_RIGHT*/, uint32(1)); err != nil {
+		return err
+	}
+	time.Sleep(15 * time.Millisecond)
+	return a.notify("NotifyPointerButton", int32(0x111), uint32(0))
+}
+
+// Move hovers the pointer.
+func (a *Actor) Move(x, y int) error {
+	a.mu.Lock()
+	w, h := a.streamW, a.streamH
+	a.mu.Unlock()
+	return a.notify("NotifyPointerMotionAbsolute", uint32(0), a.normToLogical(x, w), a.normToLogical(y, h))
+}
+
+// Drag presses, moves and releases.
+func (a *Actor) Drag(x1, y1, x2, y2 int) error {
+	a.mu.Lock()
+	w, h := a.streamW, a.streamH
+	a.mu.Unlock()
+	if err := a.notify("NotifyPointerMotionAbsolute", uint32(0), a.normToLogical(x1, w), a.normToLogical(y1, h)); err != nil {
+		return err
+	}
+	if err := a.notify("NotifyPointerButton", int32(0x110), uint32(1)); err != nil {
+		return err
+	}
+	steps := 8
+	for i := 1; i <= steps; i++ {
+		x := x1 + (x2-x1)*i/steps
+		y := y1 + (y2-y1)*i/steps
+		if err := a.notify("NotifyPointerMotionAbsolute", uint32(0), a.normToLogical(x, w), a.normToLogical(y, h)); err != nil {
+			return err
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return a.notify("NotifyPointerButton", int32(0x110), uint32(0))
+}
+
+// Scroll scrolls: positive dy scrolls down (axis 0).
+func (a *Actor) Scroll(dx, dy int) error {
+	steps := clampSteps(dy)
+	if steps == 0 && dy != 0 {
+		steps = 1
+	}
+	for i := 0; i < steps; i++ {
+		if err := a.notify("NotifyPointerAxis", float64(0), float64(dy)/100.0*12.0/float64(steps)); err != nil {
+			return err
+		}
+		if err := a.notify("NotifyPointerAxisDiscrete", uint32(0), int32(sign(dy))); err != nil {
+			return err
+		}
+	}
+	if dx != 0 {
+		_ = dx // horizontal scroll uses axis 1 (kept minimal in v0.1)
+	}
+	return nil
+}
+
+// Type types text through evdev keycodes.
+func (a *Actor) Type(text string) error {
+	for _, r := range text {
+		code, ok := evdevCode(r)
+		if !ok {
+			return fmt.Errorf("portal: no keycode for %q", r)
+		}
+		if err := a.notify("NotifyKeyboardKeycode", int32(code), uint32(1)); err != nil {
+			return err
+		}
+		if err := a.notify("NotifyKeyboardKeycode", int32(code), uint32(0)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Key injects a combo by name.
+func (a *Actor) Key(combo string) error {
+	codes, err := comboToCodes(combo)
+	if err != nil {
+		return err
+	}
+	for _, c := range codes {
+		if err := a.notify("NotifyKeyboardKeycode", int32(c), uint32(1)); err != nil {
+			return err
+		}
+	}
+	for i := len(codes) - 1; i >= 0; i-- {
+		if err := a.notify("NotifyKeyboardKeycode", int32(codes[i]), uint32(0)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func clampSteps(d int) int {
+	n := d / 100
+	if n < 0 {
+		n = -n
+	}
+	if n > 20 {
+		n = 20
+	}
+	return n
+}
+
+func sign(d int) int {
+	if d < 0 {
+		return -1
+	}
+	return 1
+}
+
+// evdevCode maps ASCII runes to Linux key codes.
+func evdevCode(r rune) (uint32, bool) {
+	if r >= 'a' && r <= 'z' {
+		return uint32(30 + int(r-'a')), true
+	}
+	if r >= 'A' && r <= 'Z' {
+		return uint32(30 + int(r-'A')), true
+	}
+	if r >= '1' && r <= '9' {
+		return uint32(2 + int(r-'1')), true
+	}
+	if r == '0' {
+		return 11, true
+	}
+	if r == ' ' {
+		return 57, true
+	}
+	if r == '\n' {
+		return 28, true
+	}
+	if r == '\t' {
+		return 15, true
+	}
+	switch r {
+	case '!':
+		return 2, true
+	case '@':
+		return 3, true
+	case '#':
+		return 4, true
+	case '$':
+		return 5, true
+	case '%':
+		return 6, true
+	case '-':
+		return 12, true
+	case '=':
+		return 13, true
+	case ';':
+		return 39, true
+	case '\'':
+		return 40, true
+	case ',':
+		return 51, true
+	case '.':
+		return 52, true
+	case '/':
+		return 53, true
+	case '\\':
+		return 43, true
+	}
+	return 0, false
+}
+
+// comboToCodes expands "ctrl+alt+t" into keycodes.
+func comboToCodes(combo string) ([]uint32, error) {
+	parts := strings.Split(combo, "+")
+	var codes []uint32
+	for _, p := range parts {
+		p = strings.TrimSpace(strings.ToLower(p))
+		if p == "" {
+			continue
+		}
+		var code uint32
+		switch p {
+		case "ctrl", "control":
+			code = 29
+		case "shift":
+			code = 42
+		case "alt":
+			code = 56
+		case "super", "win", "meta":
+			code = 125
+		default:
+			if len(p) == 1 {
+				c, ok := evdevCode(rune(p[0]))
+				if !ok {
+					return nil, fmt.Errorf("portal: unknown key %q", p)
+				}
+				code = c
+			} else {
+				c, ok := namedKeyCode(p)
+				if !ok {
+					return nil, fmt.Errorf("portal: unknown key %q", p)
+				}
+				code = c
+			}
+		}
+		codes = append(codes, code)
+	}
+	if len(codes) == 0 {
+		return nil, fmt.Errorf("portal: empty combo")
+	}
+	return codes, nil
+}
+
+func namedKeyCode(name string) (uint32, bool) {
+	switch name {
+	case "enter", "return":
+		return 28, true
+	case "esc", "escape":
+		return 1, true
+	case "tab":
+		return 15, true
+	case "space":
+		return 57, true
+	case "backspace":
+		return 14, true
+	case "delete", "del":
+		return 111, true
+	case "home":
+		return 102, true
+	case "end":
+		return 107, true
+	case "pageup":
+		return 104, true
+	case "pagedown":
+		return 109, true
+	case "up":
+		return 103, true
+	case "down":
+		return 108, true
+	case "left":
+		return 105, true
+	case "right":
+		return 106, true
+	}
+	if strings.HasPrefix(name, "f") && len(name) >= 2 {
+		f := 0
+		for _, c := range name[1:] {
+			if c < '0' || c > '9' {
+				return 0, false
+			}
+			f = f*10 + int(c-'0')
+		}
+		if f >= 1 && f <= 12 {
+			return uint32(58 + f), true
+		}
+	}
+	return 0, false
+}
+
+var _ agent.Actor = (*Actor)(nil)
