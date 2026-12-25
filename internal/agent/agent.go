@@ -24,7 +24,6 @@ import (
 	"log"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	xdraw "golang.org/x/image/draw"
@@ -215,14 +214,11 @@ func (a *Agent) Resume() {
 	}
 }
 
-// Interrupt aborts the active turn and injects a user message (barge-in).
-// With no task running the message is a new task instead, so a spoken
-// correction that lands just after a task finished is never dropped.
+// Interrupt injects a user message into the running task and cancels its
+// active turn (barge-in). With no task running the message becomes a new
+// task instead, so a spoken correction that lands just after a task
+// finished is never dropped.
 func (a *Agent) Interrupt(message string) {
-	if !a.Active() {
-		a.Submit(message)
-		return
-	}
 	select {
 	case a.interruptCh <- message:
 	default:
@@ -277,23 +273,17 @@ func (a *Agent) StopTask() {
 }
 
 // Run is the outer loop: it listens forever (never exits when a task
-// finishes) and blocks until ctx is done.
+// finishes) and blocks until ctx is done. While no task is running, a
+// message that arrives through Interrupt starts a task just like Submit.
 func (a *Agent) Run(ctx context.Context) error {
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case s := <-a.submitCh:
-			a.mu.Lock()
-			steering := a.task != nil
-			a.mu.Unlock()
-			if steering {
-				// steering mid-task: goes through the interrupt path so the
-				// active turn aborts and the message is injected
-				a.Interrupt(s.objective)
-				continue
-			}
 			a.startTask(ctx, s.objective)
+		case m := <-a.interruptCh:
+			a.startTask(ctx, m)
 		}
 	}
 }
@@ -312,18 +302,32 @@ func (a *Agent) startTask(ctx context.Context, objective string) {
 	a.runTask(ctx, t)
 }
 
-// drainSignals clears stale pause/interrupt signals between tasks.
+// drainSignals drops the pause, resume and stop requests that were made
+// while no task was running. Messages are never drained: one that no
+// task consumed starts or steers the next one.
 func (a *Agent) drainSignals() {
 	for {
 		select {
 		case <-a.pauseCh:
-			continue
-		case <-a.interruptCh:
-			continue
 		case <-a.resumeCh:
-			continue
+		case <-a.stopCh:
 		default:
 			return
+		}
+	}
+}
+
+// takeMessages returns every user message that is waiting, in order.
+func (a *Agent) takeMessages() []string {
+	var msgs []string
+	for {
+		select {
+		case m := <-a.interruptCh:
+			msgs = append(msgs, m)
+		case s := <-a.submitCh:
+			msgs = append(msgs, s.objective)
+		default:
+			return msgs
 		}
 	}
 }
@@ -344,6 +348,11 @@ func (a *Agent) runTask(ctx context.Context, t *taskState) {
 		case rStopped:
 			a.deps.Speaker.StopSpeaking()
 			a.endTask()
+			// words that arrived as the task was being stopped were not
+			// meant for it: they start the next task
+			for _, m := range res.pending {
+				a.Submit(m)
+			}
 			return
 		case rFailed:
 			a.deps.Bus.Publish(bus.TaskFailed{Reason: res.err})
@@ -353,21 +362,26 @@ func (a *Agent) runTask(ctx context.Context, t *taskState) {
 		case rPaused:
 			a.deps.Bus.Publish(bus.Paused{})
 			a.deps.Speaker.SayUrgent("[paused — you have control]")
-			select {
-			case <-a.resumeCh:
-				a.deps.Bus.Publish(bus.Resumed{})
-			case msg := <-a.interruptCh:
-				t.appendUser(llm.UserText(msg))
-				a.deps.Bus.Publish(bus.Resumed{})
-			case s := <-a.submitCh:
-				t.appendUser(llm.UserText(s.objective))
-				a.deps.Bus.Publish(bus.Resumed{})
-			case <-a.stopCh:
-				a.endTask()
-				return
-			case <-ctx.Done():
-				return
+			if len(res.pending) == 0 {
+				select {
+				case <-a.resumeCh:
+				case m := <-a.interruptCh:
+					res.pending = append(res.pending, m)
+				case s := <-a.submitCh:
+					res.pending = append(res.pending, s.objective)
+				case <-a.stopCh:
+					a.endTask()
+					return
+				case <-ctx.Done():
+					return
+				}
 			}
+			// a message resumes the task and belongs to it, and so does
+			// everything else said meanwhile
+			for _, m := range append(res.pending, a.takeMessages()...) {
+				t.appendUser(llm.UserText(m))
+			}
+			a.deps.Bus.Publish(bus.Resumed{})
 			a.drainSignals()
 		case rInterrupted:
 			for _, m := range res.pending {
@@ -399,55 +413,98 @@ type result struct {
 // passes: a summary that fails to shrink the transcript cannot loop.
 const compactEvery = 8
 
+// watcher turns the outer-loop signals into the cancellation of the
+// running turn. The first signal decides how the turn ends. A message
+// that arrives before the turn has ended is kept with that decision, and
+// one that arrives after it is handed back, so that it starts or steers
+// the next task instead of being lost.
+type watcher struct {
+	a        *Agent
+	cancel   context.CancelFunc
+	done     chan struct{}
+	mu       sync.Mutex
+	res      *result
+	finished bool
+}
+
+func (w *watcher) run(taskCtx context.Context) {
+	for {
+		select {
+		case <-w.a.pauseCh:
+			w.end(rPaused)
+		case m := <-w.a.interruptCh:
+			w.end(rInterrupted, m)
+		case s := <-w.a.submitCh:
+			w.end(rInterrupted, s.objective)
+		case <-w.a.stopCh:
+			w.end(rStopped)
+		case <-taskCtx.Done():
+			w.end(rStopped)
+		case <-w.done:
+			return
+		}
+	}
+}
+
+func (w *watcher) end(kind resultKind, msgs ...string) {
+	w.mu.Lock()
+	if w.finished {
+		w.mu.Unlock()
+		for _, m := range msgs {
+			w.a.Submit(m)
+		}
+		return
+	}
+	if w.res == nil {
+		w.res = &result{kind: kind}
+	}
+	w.res.pending = append(w.res.pending, msgs...)
+	w.mu.Unlock()
+	w.cancel()
+}
+
+// finish records how the turn ended and stops the watcher. A turn that
+// was cut short ends the way the watcher saw it. A turn that ended its
+// own way keeps that result, and the messages collected for the other
+// ending are handed back.
+func (w *watcher) finish(out *result) {
+	var leftover []string
+	w.mu.Lock()
+	w.finished = true
+	if w.res != nil {
+		if out.kind == rStopped {
+			*out = *w.res
+		} else {
+			leftover = w.res.pending
+		}
+	}
+	w.mu.Unlock()
+	close(w.done)
+	for _, m := range leftover {
+		w.a.Submit(m)
+	}
+}
+
 // innerLoop is the task loop: capture → diff gate → stream → act → settle.
-func (a *Agent) innerLoop(taskCtx context.Context, t *taskState) result {
+func (a *Agent) innerLoop(taskCtx context.Context, t *taskState) (out result) {
 	loopCtx, cancel := context.WithCancel(taskCtx)
 	defer cancel()
 
-	var reason atomic.Pointer[result]
-	exit := func(r result) result {
-		old := reason.Load()
-		if old != nil {
-			return *old
-		}
-		return r
-	}
-
-	// signal watcher: converts outer-loop events into instant cancellation.
-	sigDone := make(chan struct{})
-	go func() {
-		select {
-		case <-a.pauseCh:
-			reason.Store(&result{kind: rPaused})
-			cancel()
-		case m := <-a.interruptCh:
-			reason.Store(&result{kind: rInterrupted, pending: []string{m}})
-			cancel()
-		case s := <-a.submitCh: // steering submission mid-task
-			reason.Store(&result{kind: rInterrupted, pending: []string{s.objective}})
-			cancel()
-		case <-a.stopCh:
-			reason.Store(&result{kind: rStopped})
-			cancel()
-		case <-taskCtx.Done():
-			reason.Store(&result{kind: rStopped})
-			cancel()
-		case <-sigDone:
-		}
-	}()
-	defer close(sigDone)
+	w := &watcher{a: a, cancel: cancel, done: make(chan struct{})}
+	go w.run(taskCtx)
+	defer w.finish(&out)
 
 	retries := 0
 	for {
 		if loopCtx.Err() != nil {
-			return exit(result{kind: rStopped})
+			return result{kind: rStopped}
 		}
 
 		// 1. capture
 		frame, err := a.deps.Capture.Capture(loopCtx)
 		if err != nil {
 			if loopCtx.Err() != nil {
-				return exit(result{kind: rStopped})
+				return result{kind: rStopped}
 			}
 			if a.retryOrFail(&retries, "capture", err.Error(), t) {
 				return result{kind: rFailed, err: "capture failed 3 times: " + err.Error()}
@@ -479,7 +536,7 @@ func (a *Agent) innerLoop(taskCtx context.Context, t *taskState) result {
 		resp, err := a.deps.ModelIface.Complete(loopCtx, llm.Request{Messages: msgs})
 		if err != nil {
 			if loopCtx.Err() != nil {
-				return exit(result{kind: rStopped})
+				return result{kind: rStopped}
 			}
 			if a.retryOrFail(&retries, "model", err.Error(), t) {
 				return result{kind: rFailed, err: "model failed 3 times: " + err.Error()}
@@ -523,7 +580,7 @@ func (a *Agent) innerLoop(taskCtx context.Context, t *taskState) result {
 				a.autoThink(loopCtx, t, "you have only spoken for 3 turns; act or finish")
 			}
 			if loopCtx.Err() != nil {
-				return exit(result{kind: rStopped})
+				return result{kind: rStopped}
 			}
 			continue
 		}
@@ -532,7 +589,7 @@ func (a *Agent) innerLoop(taskCtx context.Context, t *taskState) result {
 			return result{kind: rDone}
 		}
 		if loopCtx.Err() != nil {
-			return exit(result{kind: rStopped})
+			return result{kind: rStopped}
 		}
 
 		// 7. settle before the next capture (actions need time to land)

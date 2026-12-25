@@ -574,6 +574,9 @@ func TestHoldThenInterruptCancelsHeldTurn(t *testing.T) {
 	waitForRequests(t, h, 1)
 	time.Sleep(200 * time.Millisecond)
 	h.agent.Interrupt("no, do not click")
+	// the hold lasts as long as the user speaks; the turn that replaces
+	// the cancelled one waits for its end like any other
+	h.agent.ReleaseHold()
 	waitEvent(t, h.events, "task.done")
 	if calls := h.actor.strings(); len(calls) != 0 {
 		t.Fatalf("the held turn must not run after an interrupt, got %v", calls)
@@ -581,6 +584,88 @@ func TestHoldThenInterruptCancelsHeldTurn(t *testing.T) {
 	if txt := requestTexts(h.model.requestAt(1)); !strings.Contains(txt, "no, do not click") {
 		t.Fatalf("barge-in message missing: %q", txt)
 	}
+}
+
+// Two corrections that land while the cancelled turn is still ending
+// both reach the model: the signal watcher used to keep only the last
+// one.
+func TestInterruptsBeforeRestartAreKept(t *testing.T) {
+	h := newHarness(t, "@D\n")
+	h.model.blocking = true
+	stop := runAgent(t, h)
+	defer stop()
+	h.agent.Submit("do the thing")
+	time.Sleep(300 * time.Millisecond) // the blocked request is running
+	h.agent.Interrupt("first correction")
+	h.agent.Interrupt("second correction")
+	waitRequestWith(t, h, "first correction", "second correction")
+}
+
+// A stop that arrives while nothing runs is stale by the time the next
+// task starts; it used to end that task at once.
+func TestStopWhileIdleSparesTheNextTask(t *testing.T) {
+	h := newHarness(t, "@D\n")
+	stop := runAgent(t, h)
+	defer stop()
+	h.agent.StopTask()
+	h.agent.Submit("a task")
+	waitEvent(t, h.events, "task.done")
+}
+
+// Words that arrive while a task is being stopped are not dropped with
+// it: they start the next task.
+func TestMessageDuringStopStartsNextTask(t *testing.T) {
+	h := newHarness(t, "@D\n")
+	h.model.blocking = true
+	stop := runAgent(t, h)
+	defer stop()
+	h.agent.Submit("first task")
+	time.Sleep(300 * time.Millisecond)
+	h.agent.StopTask()
+	h.agent.Interrupt("and then this")
+	waitRequestWith(t, h, "TASK OBJECTIVE: and then this")
+	waitEvent(t, h.events, "task.done")
+}
+
+// A message that arrives while the task is paused resumes it and
+// belongs to it.
+func TestMessageWhilePausedResumes(t *testing.T) {
+	h := newHarness(t, "@D\n")
+	h.model.blocking = true
+	stop := runAgent(t, h)
+	defer stop()
+	h.agent.Submit("a task")
+	time.Sleep(300 * time.Millisecond)
+	h.agent.Pause()
+	waitEvent(t, h.events, "task.paused")
+	h.agent.Interrupt("also check the settings")
+	waitEvent(t, h.events, "task.resumed")
+	waitRequestWith(t, h, "also check the settings")
+	waitEvent(t, h.events, "task.done")
+}
+
+// waitRequestWith returns the text of the first model request that
+// contains every subs.
+func waitRequestWith(t *testing.T, h *harness, subs ...string) string {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		for _, req := range h.model.snapshot() {
+			txt := requestTexts(req)
+			all := true
+			for _, sub := range subs {
+				if !strings.Contains(txt, sub) {
+					all = false
+				}
+			}
+			if all {
+				return txt
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("no request contained %v", subs)
+	return ""
 }
 
 // A spoken correction that lands after the task finished starts a new
