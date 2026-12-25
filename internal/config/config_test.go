@@ -2,7 +2,6 @@ package config
 
 import (
 	"os"
-	"path/filepath"
 	"testing"
 )
 
@@ -72,8 +71,12 @@ func TestGrammarEnabled(t *testing.T) {
 func TestEffectiveContext(t *testing.T) {
 	c := Default()
 	c.Inference.ContextWindow = 0
+	if c.EffectiveContext() != 8192 {
+		t.Fatalf("local-server default ctx %d, want 8192", c.EffectiveContext())
+	}
+	c.Inference.Mode = ModeManaged
 	if c.EffectiveContext() != 16384 {
-		t.Fatalf("default ctx %d", c.EffectiveContext())
+		t.Fatalf("managed default ctx %d, want 16384", c.EffectiveContext())
 	}
 	c.Inference.ContextWindow = 4096
 	if c.EffectiveContext() != 4096 {
