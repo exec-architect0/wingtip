@@ -30,7 +30,11 @@ func TestDetectWayland(t *testing.T) {
 }
 
 func TestDetectHeadless(t *testing.T) {
-	s := Detect(map[string]string{})
+	// explicit empty env: do not leak the ambient DISPLAY
+	s := Detect(map[string]string{
+		"DISPLAY": "", "WAYLAND_DISPLAY": "", "XDG_SESSION_TYPE": "", "XDG_CURRENT_DESKTOP": "",
+		"GDK_SCALE": "", "WINGTIP_SCALE": "", "XFT_DPI": "",
+	})
 	if s.Type != SessionHeadless {
 		t.Fatalf("%+v", s)
 	}

@@ -73,13 +73,13 @@ func (b *Bus) Subscribe() (<-chan Event, func()) {
 }
 
 // Publish fans an event out to subscribers (non-blocking; slow
-// subscribers must not stall the agent).
+// subscribers must not stall the agent). Sending and unsubscribing are
+// both critical sections under the same mutex, so a cancelled subscriber
+// is never sent to after close.
 func (b *Bus) Publish(e Event) {
 	b.mu.Lock()
-	subs := make([]chan Event, len(b.subs))
-	copy(subs, b.subs)
-	b.mu.Unlock()
-	for _, ch := range subs {
+	defer b.mu.Unlock()
+	for _, ch := range b.subs {
 		select {
 		case ch <- e:
 		default: // drop for slow consumer

@@ -868,3 +868,6 @@ func (t *taskState) append(m llm.Message) {
 		}
 	}
 }
+
+// Bus exposes the event bus for UI wiring and tests.
+func (a *Agent) Bus() *bus.Bus { return a.deps.Bus }

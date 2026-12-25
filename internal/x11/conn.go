@@ -103,3 +103,18 @@ func (x *Conn) ensureGC() error {
 	x.gc = gc
 	return nil
 }
+
+// X exposes the underlying connection (tests, advanced wiring).
+func (x *Conn) X() *xgb.Conn { return x.c }
+
+// Root returns the root window id.
+func (x *Conn) Root() xproto.Window { return x.root }
+
+// Depth returns the root depth.
+func (x *Conn) Depth() byte { return x.depth }
+
+// ScreenW returns the screen width in pixels.
+func (x *Conn) ScreenW() int { return int(x.w) }
+
+// ScreenH returns the screen height in pixels.
+func (x *Conn) ScreenH() int { return int(x.h) }
