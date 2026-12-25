@@ -1,0 +1,232 @@
+// Package ui implements wingtip's speech/tooltip routing: every model
+// speech line appears in the click-through cursor tooltip immediately,
+// whether TTS is busy or free; when TTS is free the line is spoken aloud
+// and held for the exact audio duration; when busy, new lines show
+// silently with ~700ms latest-wins anti-flicker coalescing (urgent lines
+// bypass coalescing); user barge-in and @D interrupt TTS immediately.
+package ui
+
+import (
+	"context"
+	"image"
+	"sync"
+	"time"
+
+	"github.com/exec-architect0/wingtip/internal/render"
+)
+
+// TTS speaks one line; the call must block for the full audio duration
+// (so the tooltip lifetime is audio-synced) and return early on ctx
+// cancellation (interrupts).
+type TTS interface {
+	Speak(ctx context.Context, text string) error
+}
+
+// Overlay is the tooltip backend (X11 override-redirect / Wayland layer-shell).
+type Overlay interface {
+	Show(text string, x, y int) error
+	Hide() error
+	Bounds() image.Rectangle
+}
+
+// CursorSource returns the current pointer position and screen size in
+// frame pixel coordinates (X11: QueryPointer; Wayland: last injected
+// position).
+type CursorSource func() (x, y, screenW, screenH int)
+
+// Router routes speech → tooltip + TTS with the availability rules above.
+type Router struct {
+	TTS     TTS // nil disables speech (tooltip-only mode)
+	Overlay Overlay
+	Cursor  CursorSource
+	DX, DY  int // tooltip offset from cursor (default +16,+16)
+
+	Coalesce time.Duration // silent-update coalescing (default 700ms)
+
+	mu   sync.Mutex
+	ctx  context.Context
+	speakCancel func()
+
+	busy    bool           // TTS active
+	line    string        // currently displayed line
+	pending string        // coalesced pending line
+	guard   *time.Timer   // coalescing guard
+	t       *ttsDone      // completion signal for the active utterance
+	hidden  bool
+}
+
+type ttsDone chan struct{}
+
+// NewRouter wires the router.
+func NewRouter(ctx context.Context, tts TTS, overlay Overlay, cursor CursorSource) *Router {
+	r := &Router{
+		TTS:      tts,
+		Overlay:  overlay,
+		Cursor:   cursor,
+		DX:       16,
+		DY:       16,
+		Coalesce: 700 * time.Millisecond,
+		ctx:      ctx,
+		hidden:   true,
+	}
+	return r
+}
+
+// Say routes one routine model speech line.
+func (r *Router) Say(line string) { r.route(line, false) }
+
+// SayUrgent routes an urgent line (bypasses coalescing: @T, @Q, @D,
+// errors) — shown immediately.
+func (r *Router) SayUrgent(line string) { r.route(line, true) }
+
+// InterruptAndSay stops any active TTS, then speaks this line and holds
+// the tooltip for its audio duration (@D completion, barge-in replies).
+func (r *Router) InterruptAndSay(line string) {
+	r.stopSpeakingLocked()
+	r.route(line, false)
+}
+
+// StopSpeaking cancels TTS and hides the tooltip.
+func (r *Router) StopSpeaking() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.stopSpeakingLocked()
+}
+
+func (r *Router) stopSpeakingLocked() {
+	if r.speakCancel != nil {
+		r.speakCancel()
+		r.speakCancel = nil
+	}
+	if r.t != nil {
+		select {
+		case <-*r.t:
+		default:
+		}
+		r.t = nil
+	}
+	r.busy = false
+	r.pending = ""
+	if r.guard != nil {
+		r.guard.Stop()
+		r.guard = nil
+	}
+	if !r.hidden {
+		_ = r.Overlay.Hide()
+		r.hidden = true
+	}
+}
+
+func (r *Router) route(line string, urgent bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if urgent || r.Coalesce == 0 {
+		r.showLocked(line)
+		return
+	}
+
+	if r.busy {
+		// TTS is speaking: show the new line silently (do not cut the
+		// active sentence), coalescing rapid updates.
+		if r.guard != nil {
+			// within the guard window: latest-wins, rendered on expiry
+			r.pending = line
+			return
+		}
+		r.showLocked(line)
+		r.pending = ""
+		r.armGuardLocked()
+		return
+	}
+
+	// TTS free: speak aloud and hold the tooltip for the audio duration.
+	r.showLocked(line)
+	r.speakLocked(line)
+}
+
+// showLocked renders the tooltip near the cursor with edge-flipping.
+func (r *Router) showLocked(line string) {
+	r.line = line
+	if r.Cursor == nil || r.Overlay == nil {
+		return
+	}
+	cx, cy, sw, sh := r.Cursor()
+	// approximate the panel size for edge flipping
+	_, pw, ph := render.DrawTooltip(line, render.DefaultStyle())
+	x, y := render.EdgeFlip(cx, cy, pw, ph, sw, sh, r.DX, r.DY)
+	if err := r.Overlay.Show(line, x, y); err == nil {
+		r.hidden = false
+	}
+}
+
+// speakLocked starts an utterance; the tooltip hides when the audio ends.
+func (r *Router) speakLocked(line string) {
+	if r.TTS == nil || r.ctx == nil {
+		return
+	}
+	r.busy = true
+	ctx, cancel := context.WithCancel(r.ctx)
+	r.speakCancel = cancel
+	done := ttsDone(make(chan struct{}))
+	r.t = &done
+	lineCopy := line
+	go func() {
+		defer close(done)
+		_ = r.TTS.Speak(ctx, lineCopy)
+		r.afterSpeech()
+	}()
+}
+
+// afterSpeech runs when audio ends: hide the tooltip; if a coalesced
+// pending line exists, show/speak it.
+func (r *Router) afterSpeech() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.hidden {
+		_ = r.Overlay.Hide()
+		r.hidden = true
+	}
+	r.busy = false
+	r.speakCancel = nil
+	r.t = nil
+	if r.pending != "" {
+		line := r.pending
+		r.pending = ""
+		// the pending line was already displayed silently; speak it now
+		// and hold for its audio duration
+		r.speakLocked(line)
+	}
+}
+
+// armGuardLocked starts the coalescing window: pending updates during the
+// window render once, at its end.
+func (r *Router) armGuardLocked() {
+	r.guard = time.AfterFunc(r.Coalesce, func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		r.guard = nil
+		if r.pending != "" && r.pending != r.line {
+			line := r.pending
+			r.pending = ""
+			r.showLocked(line)
+			r.armGuardLocked()
+		} else {
+			r.pending = ""
+		}
+	})
+}
+
+// Displayed returns the currently displayed line (tests, doctor).
+func (r *Router) Displayed() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.line
+}
+
+// Busy reports whether TTS is active.
+func (r *Router) Busy() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.busy
+}
