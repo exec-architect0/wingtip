@@ -1,0 +1,171 @@
+package update
+
+import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+// buildReleaseTar creates a wingtip tar.gz and returns its bytes.
+func buildReleaseTar(t *testing.T, binary string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	hdr := &tar.Header{Name: "wingtip", Mode: 0o755, Size: int64(len(binary))}
+	if err := tw.WriteHeader(hdr); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write([]byte(binary)); err != nil {
+		t.Fatal(err)
+	}
+	tw.Close()
+	gz.Close()
+	return buf.Bytes()
+}
+
+func mockReleaseServer(t *testing.T, binary string) *httptest.Server {
+	t.Helper()
+	tarBytes := buildReleaseTar(t, binary)
+	sum := sha256.Sum256(tarBytes)
+	sumsFile := fmt.Sprintf("%s  wingtip-linux-amd64.tar.gz\n", hex.EncodeToString(sum[:]))
+	mux := http.NewServeMux()
+	mux.HandleFunc("/repos/exec-architect0/wingtip/releases/latest", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"tag_name":"v0.2.0","assets":[
+			{"name":"SHA256SUMS","browser_download_url":"%s/sums"},
+			{"name":"wingtip-linux-amd64.tar.gz","browser_download_url":"%s/tar"}
+		]}`, "http://"+r.Host, "http://"+r.Host)
+	})
+	mux.HandleFunc("/sums", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, sumsFile)
+	})
+	mux.HandleFunc("/tar", func(w http.ResponseWriter, r *http.Request) {
+		w.Write(tarBytes)
+	})
+	return httptest.NewServer(mux)
+}
+
+func TestCheckFindsUpdate(t *testing.T) {
+	srv := mockReleaseServer(t, "#!/bin/false\nv0.2.0\n")
+	defer srv.Close()
+	c := &Client{BaseURL: srv.URL}
+	plan, err := c.Check("0.1.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan == nil {
+		t.Fatal("plan expected for 0.1.0 → v0.2.0")
+	}
+	if plan.Next != "v0.2.0" || plan.Checksum == "" {
+		t.Fatalf("%+v", plan)
+	}
+}
+
+func TestCheckCurrentIsLatest(t *testing.T) {
+	srv := mockReleaseServer(t, "x")
+	defer srv.Close()
+	c := &Client{BaseURL: srv.URL}
+	plan, err := c.Check("0.2.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan != nil {
+		t.Fatalf("no plan expected, got %+v", plan)
+	}
+}
+
+func TestApplySwapsAtomically(t *testing.T) {
+	srv := mockReleaseServer(t, "#!/bin/sh\necho v0.2.0\n")
+	defer srv.Close()
+	c := &Client{BaseURL: srv.URL}
+
+	// fake current binary
+	dir := t.TempDir()
+	exe := filepath.Join(dir, "wingtip")
+	if err := os.WriteFile(exe, []byte("#!/bin/sh\necho 0.1.0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	plan, err := c.Check("0.1.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Apply(plan, exe); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(b) != "#!/bin/sh\necho v0.2.0\n" {
+		t.Fatalf("binary not swapped: %q", b)
+	}
+	// the old binary is preserved for rollback
+	if _, err := os.Stat(exe + ".old"); err != nil {
+		t.Fatal("old binary not preserved")
+	}
+}
+
+func TestApplyRejectsBadChecksum(t *testing.T) {
+	var tarBytes = buildReleaseTar(t, "tampered-binary")
+	sum := sha256.Sum256(tarBytes)
+	wrong := sha256.Sum256([]byte("not-the-real-tar"))
+	mux := http.NewServeMux()
+	mux.HandleFunc("/repos/exec-architect0/wingtip/releases/latest", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"tag_name":"v9.9.9","assets":[
+			{"name":"SHA256SUMS","browser_download_url":"http://%s/sums"},
+			{"name":"wingtip-linux-amd64.tar.gz","browser_download_url":"http://%s/tar"}
+		]}`, r.Host, r.Host)
+	})
+	mux.HandleFunc("/sums", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, "%s  wingtip-linux-amd64.tar.gz\n", hex.EncodeToString(wrong[:]))
+	})
+	mux.HandleFunc("/tar", func(w http.ResponseWriter, r *http.Request) {
+		w.Write(tarBytes)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	_ = sum
+	c := &Client{BaseURL: srv.URL}
+	dir := t.TempDir()
+	exe := filepath.Join(dir, "wingtip")
+	os.WriteFile(exe, []byte("old"), 0o755)
+	plan, err := c.Check("0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = c.Apply(plan, exe)
+	if err == nil {
+		t.Fatal("checksum mismatch must fail the update")
+	}
+	if !os.IsNotExist(errNotExist()) {
+		_ = errNotExist()
+	}
+}
+
+func errNotExist() error { return os.ErrNotExist }
+
+func TestCompareVersions(t *testing.T) {
+	cases := []struct {
+		a, b string
+		want int
+	}{
+		{"0.1.0", "0.0.9", 1},
+		{"v0.1.0", "0.0.9", 1},
+		{"0.1.0", "0.1.0", 0},
+		{"0.1.0", "0.2.0", -1},
+		{"1.0.0", "0.9.9", 1},
+	}
+	for _, c := range cases {
+		if got := compareVersions(c.a, c.b); got != c.want {
+			t.Errorf("compareVersions(%q,%q)=%d want %d", c.a, c.b, got, c.want)
+		}
+	}
+}
