@@ -1,0 +1,401 @@
+// Package takeover implements the hardware-takeover guard: real human
+// mouse/keyboard activity on /dev/input/event* (evdev) instantly pauses
+// the inner task loop so wingtip never fights the user for the cursor.
+// The pure parser works on any reader (real device, FIFO, recorded file),
+// which keeps it fully unit-testable.
+package takeover
+
+import (
+	"context"
+	"encoding/binary"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"golang.org/x/sys/unix"
+	"unsafe"
+)
+
+// Event is one decoded kernel input_event.
+type Event struct {
+	Time  time.Time
+	Type  uint16 // EV_KEY etc.
+	Code  uint16 // key/button code
+	Value int32 // 1 = down, 0 = up, 2 = repeat
+}
+
+// HumanInput reports whether the event is actual user activity (key or
+// button press, not releases or repeats of nothing).
+func (e Event) HumanInput() bool {
+	return e.Type == 1 /*EV_KEY*/ && (e.Value == 1 || e.Value == 2)
+}
+
+// ParseStream decodes a raw evdev event stream (16 or 24 bytes per event
+// depending on architecture/sizeof(timeval)=16 on 64-bit) from a reader.
+// Linux 64-bit layout: sec int64, usec int64, type u16, code u16, value i32.
+func ParseStream(data []byte) []Event {
+	var out []Event
+	for i := 0; i+24 <= len(data); i += 24 {
+		sec := int64(binary.LittleEndian.Uint64(data[i : i+8]))
+		usec := int64(binary.LittleEndian.Uint64(data[i+8 : i+16]))
+		typ := binary.LittleEndian.Uint16(data[i+16 : i+18])
+		code := binary.LittleEndian.Uint16(data[i+18 : i+20])
+		val := int32(binary.LittleEndian.Uint32(data[i+20 : i+24]))
+		out = append(out, Event{
+			Time:  time.Unix(sec, usec*1000),
+			Type:  typ,
+			Code:  code,
+			Value: val,
+		})
+	}
+	return out
+}
+
+// EncodeEvent serializes an event (test helper / uinput setup mirror).
+func EncodeEvent(e Event) []byte {
+	buf := make([]byte, 24)
+	binary.LittleEndian.PutUint64(buf[0:8], uint64(e.Time.Unix()))
+	binary.LittleEndian.PutUint64(buf[8:16], uint64(e.Time.Nanosecond()/1000))
+	binary.LittleEndian.PutUint16(buf[16:18], e.Type)
+	binary.LittleEndian.PutUint16(buf[18:20], e.Code)
+	binary.LittleEndian.PutUint32(buf[20:24], uint32(e.Value))
+	return buf
+}
+
+// Monitor watches all /dev/input/event* devices for human input.
+type Monitor struct {
+	// devices to watch (resolved from pattern).
+	devices []string
+	events  chan struct{}
+	mu      sync.Mutex
+	closed  bool
+}
+
+// New resolves readable /dev/input/event* devices; empty devices means
+// the monitor is unavailable (X11 uses its pointer-poll fallback).
+func New(pattern string) *Monitor {
+	if pattern == "" {
+		pattern = "/dev/input/event*"
+	}
+	devs, _ := filepath.Glob(pattern)
+	var readable []string
+	for _, d := range devs {
+		f, err := os.Open(d)
+		if err != nil {
+			continue
+		}
+		f.Close()
+		readable = append(readable, d)
+	}
+	if len(readable) == 0 {
+		return nil
+	}
+	return &Monitor{devices: readable, events: make(chan struct{}, 32)}
+}
+
+// Events yields a value on real human input.
+func (m *Monitor) Events() <-chan struct{} { return m.events }
+
+// Run reads all devices until ctx is done (or all devices vanish).
+func (m *Monitor) Run(ctx context.Context) {
+	var wg sync.WaitGroup
+	for _, d := range m.devices {
+		wg.Add(1)
+		go func(dev string) {
+			defer wg.Done()
+			m.watchDevice(ctx, dev)
+		}(d)
+	}
+	go func() {
+		wg.Wait()
+		m.mu.Lock()
+		closed := m.closed
+		m.mu.Unlock()
+		if !closed {
+			close(m.events)
+		}
+	}()
+	<-ctx.Done()
+}
+
+func (m *Monitor) watchDevice(ctx context.Context, dev string) {
+	f, err := os.Open(dev)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	go func() {
+		<-ctx.Done()
+		f.Close()
+	}()
+	buf := make([]byte, 24*16)
+	for {
+		n, err := f.Read(buf)
+		if n > 0 {
+			for _, e := range ParseStream(buf[:n]) {
+				if e.HumanInput() {
+					select {
+					case m.events <- struct{}{}:
+					default:
+					}
+				}
+			}
+		}
+		if err != nil {
+			return
+		}
+		if ctx.Err() != nil {
+			return
+		}
+	}
+}
+
+// Close stops the monitor.
+func (m *Monitor) Close() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.closed = true
+}
+
+// Uinput is the /dev/uinput fallback input injector (Wayland without a
+// portal). It creates a virtual pointer+keyboard device and injects
+// normalized events through it.
+type Uinput struct {
+	fd int
+	mu sync.Mutex
+}
+
+// linux/input-event-codes.h + uinput.h constants.
+const (
+	evSyn     = 0x00
+	evKey     = 0x01
+	evRel     = 0x02
+	evAbs     = 0x03
+	keyEsc     = 1
+	keyEnter   = 28
+	keyTab     = 15
+	keySpace   = 57
+	keyLeftCtrl = 29
+	keyLeftShift = 42
+	keyLeftAlt = 56
+	keyLeftMeta = 125
+	btnLeft    = 0x110
+	btnRight   = 0x111
+	btnMiddle  = 0x112
+	btnTouch   = 0x14a
+	relX       = 0x00
+	relY       = 0x01
+	relWheel   = 0x08
+	absX       = 0x00
+	absY       = 0x01
+
+	// uinput ioctls (from linux/uinput.h)
+	uiSetEvbit   = 0x40045564
+	uiSetKeybit  = 0x40045565
+	uiSetRelbit  = 0x40045566
+	uiSetAbsbit  = 0x40045567
+	uiAbsSetup   = 0x401c5504
+	uiDevCreate  = 0x5501
+	uiDevDestroy = 0x5502
+)
+
+func ioctl3(fd int, req uintptr, arg uintptr) error {
+	_, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(fd), req, arg)
+	if errno != 0 {
+		return errno
+	}
+	return nil
+}
+
+// OpenUinput creates the virtual device.
+func OpenUinput() (*Uinput, error) {
+	fd, err := unix.Open("/dev/uinput", unix.O_RDWR|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, fmt.Errorf("uinput: open: %w", err)
+	}
+	u := &Uinput{fd: fd}
+	// capabilities
+	if err := ioctl3(fd, uiSetEvbit, uintptr(evSyn)); err != nil { return nil, err }
+	if err := ioctl3(fd, uiSetEvbit, uintptr(evKey)); err != nil { return nil, err }
+	if err := ioctl3(fd, uiSetEvbit, uintptr(evRel)); err != nil { return nil, err }
+	if err := ioctl3(fd, uiSetEvbit, uintptr(evAbs)); err != nil { return nil, err }
+	for _, code := range []int{keyEsc, keyEnter, keyTab, keySpace, keyLeftCtrl, keyLeftShift, keyLeftAlt, keyLeftMeta,
+		btnLeft, btnRight, btnMiddle} {
+		if err := ioctl3(fd, uiSetKeybit, uintptr(code)); err != nil { return nil, err }
+	}
+	for _, code := range []int{relX, relY, relWheel} {
+		if err := ioctl3(fd, uiSetRelbit, uintptr(code)); err != nil { return nil, err }
+	}
+	for _, code := range []int{absX, absY} {
+		if err := ioctl3(fd, uiSetAbsbit, uintptr(code)); err != nil { return nil, err }
+		// uinput_abs_setup: code u16 + absinfo (value,min,max,fuzz,flat,res 6×i32)
+		setup := make([]byte, 2+24)
+		binary.LittleEndian.PutUint16(setup[0:2], uint16(code))
+		binary.LittleEndian.PutUint32(setup[6:10], 0)  // min
+		binary.LittleEndian.PutUint32(setup[10:14], 1000) // max
+		if err := ioctl3(fd, uiAbsSetup, uintptr(unsafe.Pointer(&setup[0]))); err != nil {
+			return nil, fmt.Errorf("uinput: abs setup: %w", err)
+		}
+	}
+	// uinput_setup: id (bustype,vendor,product,version u16×4) + name[80] + ff_effects_max u32
+	setup := make([]byte, 8+80+4)
+	name := "wingtip virtual pointer"
+	copy(setup[8:], name)
+	if _, err := unix.Write(fd, setup); err != nil {
+		return nil, fmt.Errorf("uinput: write setup: %w", err)
+	}
+	if err := ioctl3(fd, uiDevCreate, 0); err != nil {
+		return nil, fmt.Errorf("uinput: UI_DEV_CREATE: %w", err)
+	}
+	return u, nil
+}
+
+// Close removes the virtual device.
+func (u *Uinput) Close() error {
+	if u.fd >= 0 {
+		_ = ioctl3(u.fd, uiDevDestroy, 0)
+		return unix.Close(u.fd)
+	}
+	return nil
+}
+
+// emit writes one input event and syncs.
+func (u *Uinput) emit(typ, code uint16, value int32) error {
+	ev := make([]byte, 24)
+	binary.LittleEndian.PutUint16(ev[16:18], typ)
+	binary.LittleEndian.PutUint16(ev[18:20], code)
+	binary.LittleEndian.PutUint32(ev[20:24], uint32(value))
+	if _, err := unix.Write(u.fd, ev); err != nil {
+		return err
+	}
+	return nil
+}
+
+// MoveAbs moves the virtual pointer to normalized (x, y).
+func (u *Uinput) MoveAbs(x, y int) error {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if err := u.emit(evAbs, absX, int32(clamp1000(x))); err != nil {
+		return err
+	}
+	if err := u.emit(evAbs, absY, int32(clamp1000(y))); err != nil {
+		return err
+	}
+	return u.emit(evSyn, 0, 0)
+}
+
+// Click presses and releases the left button at (x, y).
+func (u *Uinput) Click(x, y int) error {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	_ = u.emit(evAbs, absX, int32(clamp1000(x)))
+	_ = u.emit(evAbs, absY, int32(clamp1000(y)))
+	_ = u.emit(evSyn, 0, 0)
+	_ = u.emit(evKey, btnLeft, 1)
+	_ = u.emit(evSyn, 0, 0)
+	_ = u.emit(evKey, btnLeft, 0)
+	return u.emit(evSyn, 0, 0)
+}
+
+// Scroll injects wheel deltas: positive dy scrolls down.
+func (u *Uinput) Scroll(dx, dy int) error {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if dy != 0 {
+		_ = u.emit(evRel, relWheel, int32(clampStep(dy)))
+		_ = u.emit(evSyn, 0, 0)
+	}
+	if dx != 0 {
+		_ = u.emit(evRel, 0x06 /* REL_HWHEEL */, int32(clampStep(dx)))
+		_ = u.emit(evSyn, 0, 0)
+	}
+	return nil
+}
+
+// Type types text through the virtual keyboard (ASCII via key codes).
+func (u *Uinput) Type(text string) error {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	for _, r := range text {
+		code, shift, ok := runeToKeyCode(r)
+		if !ok {
+			return fmt.Errorf("uinput: no key for %q", r)
+		}
+		if shift {
+			_ = u.emit(evKey, keyLeftShift, 1)
+		}
+		_ = u.emit(evKey, code, 1)
+		_ = u.emit(evSyn, 0, 0)
+		_ = u.emit(evKey, code, 0)
+		_ = u.emit(evSyn, 0, 0)
+		if shift {
+			_ = u.emit(evKey, keyLeftShift, 0)
+			_ = u.emit(evSyn, 0, 0)
+		}
+	}
+	return nil
+}
+
+func clampStep(d int) int {
+	if d > 20 {
+		return 20
+	}
+	if d < -20 {
+		return -20
+	}
+	return d
+}
+
+func clamp1000(v int) int {
+	if v < 0 {
+		return 0
+	}
+	if v > 1000 {
+		return 1000
+	}
+	return v
+}
+
+// runeToKeyCode maps ASCII to evdev key codes (plus the shift level).
+func runeToKeyCode(r rune) (uint16, bool, bool) {
+	if r >= 'a' && r <= 'z' {
+		return uint16(30 + int(r-'a')), false, true // KEY_A..KEY_Z
+	}
+	if r >= 'A' && r <= 'Z' {
+		return uint16(30 + int(r-'A')), true, true
+	}
+	if r >= '1' && r <= '9' {
+		return uint16(2 + int(r-'1')), false, true // KEY_1..KEY_9
+	}
+	if r == '0' {
+		return 11, false, true // KEY_0
+	}
+	if r == ' ' {
+		return keySpace, false, true
+	}
+	if r == 10 {
+		return keyEnter, false, true
+	}
+	if r == 9 {
+		return keyTab, false, true
+	}
+	specials := map[rune]struct {
+		code uint16
+		shift bool
+	}{
+		'!': {2, true}, '@': {3, true}, '#': {4, true}, '$': {5, true},
+		'%': {6, true}, '^': {7, true}, '&': {8, true}, '*': {9, true},
+		'(': {10, true}, ')': {11, true}, '-': {12, false}, '_': {12, true},
+		'=': {13, false}, '+': {13, true}, '[': {26, false}, ']': {27, false},
+		';': {39, false}, ':': {39, true}, 0x27: {40, false}, '"': {40, true},
+		'`': {41, false}, '~': {41, true}, ',': {51, false}, '<': {51, true},
+		'.': {52, false}, '>': {52, true}, '/': {53, false}, '?': {53, true},
+		0x5c: {43, false}, '|': {43, true},
+	}
+	if sp, ok := specials[r]; ok {
+		return sp.code, sp.shift, true
+	}
+	return 0, false, false
+}
