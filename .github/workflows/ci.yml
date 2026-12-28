@@ -131,25 +131,23 @@ jobs:
       # harness is the only thing that can start a portal.
       - name: disable bus activation for the portal
         run: sudo rm -f /usr/share/dbus-1/services/org.freedesktop.portal.Desktop.service
-      # The runner's apt auto-selects the amd64v3 (AVX-optimized) build,
-      # whose portal core segfaults intermittently under the scenario
-      # hammering — unreproducible with the PLAIN amd64 build of the
-      # very same version (7/7 scenarios clean, verified locally). Pin
-      # the plain build: same real portal, deterministic.
-      - name: pin the plain amd64 portal build
+      # Ubuntu's portal build (v3 AND plain amd64 alike) segfaults at
+      # Start on Azure runner hardware — unreproducible anywhere local
+      # (30+ clean full-matrix runs of the identical debs). Pin the
+      # Debian STABLE portal instead: equally a real modern core, and
+      # the build this matrix has been hammered against all day.
+      - name: pin the Debian stable portal build
         run: |
-          # direct file fetches with fallbacks — directory listings are
-          # unreliable from runner networks
-          POOL=https://archive.ubuntu.com/ubuntu/pool/main/x/xdg-desktop-portal
+          POOL=https://deb.debian.org/debian/pool/main/x/xdg-desktop-portal
           ok=""
-          for f in xdg-desktop-portal_1.21.1+ds-1ubuntu6_amd64.deb xdg-desktop-portal_1.21.1+ds-1ubuntu3.2_amd64.deb; do
+          for f in xdg-desktop-portal_1.20.3+ds-1_amd64.deb xdg-desktop-portal_1.20.2-1_amd64.deb; do
             if curl -sfL -o /tmp/xdp.deb "$POOL/$f"; then echo "pinned $f"; ok=1; break; fi
           done
           if [ -z "$ok" ]; then
-            apt-get download xdg-desktop-portal:amd64
-            mv xdg-desktop-portal_*_amd64.deb /tmp/xdp.deb
+            echo "could not pin a Debian portal build"; exit 1
           fi
           mkdir -p /tmp/xdp-plain && dpkg -x /tmp/xdp.deb /tmp/xdp-plain
+          ldd /tmp/xdp-plain/usr/libexec/xdg-desktop-portal | grep 'not found' && exit 1 || true
       - name: full portal flow against the real portal core
         run: dbus-run-session -- env PORTAL_BIN=/tmp/xdp-plain/usr/libexec/xdg-desktop-portal scripts/run-real-portal-test.sh
 
