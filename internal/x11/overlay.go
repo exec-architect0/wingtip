@@ -147,19 +147,29 @@ func (o *Overlay) Show(text string, x, y int) error {
 			return err
 		}
 	}
-	// copy RGBA → SHM segment as BGRx. Transparent pixels (outside the
-	// rounded corners) become deterministic zeros — copying them as
-	// 0xff-alpha black once made the corners solid black squares, and
-	// leaving stale bytes painted fragments of the previous tooltip.
+	// copy RGBA into the SHM segment in the SERVER's byte order:
+	// LSBFirst servers read BGRx, MSBFirst servers read XRGB — writing
+	// LSB bytes onto an MSB server once scrambled every channel.
+	msb := o.conn.imageByteOrderMSB()
 	for i := 0; i+4 <= len(img.Pix) && i+4 <= o.bufLen; i += 4 {
 		if img.Pix[i+3] == 0 {
+			// transparent pixels (outside the rounded corners) become
+			// deterministic zeros — 0xff-alpha black here once made the
+			// corners solid squares
 			o.buf[i+0], o.buf[i+1], o.buf[i+2], o.buf[i+3] = 0, 0, 0, 0
 			continue
 		}
-		o.buf[i+0] = img.Pix[i+2]
-		o.buf[i+1] = img.Pix[i+1]
-		o.buf[i+2] = img.Pix[i+0]
-		o.buf[i+3] = 0xff
+		if msb { // [X R G B]
+			o.buf[i+0] = 0xff
+			o.buf[i+1] = img.Pix[i+0]
+			o.buf[i+2] = img.Pix[i+1]
+			o.buf[i+3] = img.Pix[i+2]
+		} else { // [B G R X]
+			o.buf[i+0] = img.Pix[i+2]
+			o.buf[i+1] = img.Pix[i+1]
+			o.buf[i+2] = img.Pix[i+0]
+			o.buf[i+3] = 0xff
+		}
 	}
 	o.w, o.h = w, h
 	o.x, o.y = x, y

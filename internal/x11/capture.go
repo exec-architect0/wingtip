@@ -60,21 +60,37 @@ func (cap *Capturer) Capture(ctx context.Context) (*agent.Frame, error) {
 	}
 	w, h := cap.conn.Size()
 	img := image.NewRGBA(image.Rect(0, 0, w, h))
-	// ZPixmap rows are padded to a 32-bit boundary (PixmapBytePad), so
-	// a width that is not a multiple of 4 would skew every row after
-	// the first when decoded flat. 32bpp is BGRx, a true 24-bit server
-	// packs BGR triples; MSB-first servers need the pairs swapped.
-	stride := (int(w)*cap.conn.BitsPerPixel()/8 + 3) &^ 3
-	msb := cap.conn.imageByteOrderMSB()
-	switch cap.conn.BitsPerPixel() {
+	if err := decodeZPixmap(data, img, cap.conn.BitsPerPixel(), cap.conn.imageByteOrderMSB()); err != nil {
+		return nil, err
+	}
+	return &agent.Frame{Image: img, W: w, H: h, When: time.Now()}, nil
+}
+
+// decodeZPixmap converts raw ZPixmap bytes into an RGBA image. Rows are
+// padded to a 32-bit boundary (PixmapBytePad), so a width that is not a
+// multiple of 4 would skew every row after the first when decoded flat.
+//
+// Byte layouts per the X11 protocol's ZPixmap definition:
+//
+//	32bpp LSBFirst: [B G R X]   32bpp MSBFirst: [X R G B]
+//	24bpp LSBFirst: [B G R]     24bpp MSBFirst: [R G B]
+//
+// The 32bpp MSBFirst mapping was once written as [B G R X] with the
+// pairs swapped — every red pixel on a big-endian server came out blue.
+func decodeZPixmap(data []byte, img *image.RGBA, bpp int, msb bool) error {
+	w, h := img.Bounds().Dx(), img.Bounds().Dy()
+	stride := (w*bpp/8 + 3) &^ 3
+	switch bpp {
 	case 32:
 		for row := 0; row < h; row++ {
 			i := row * stride
 			p := row * img.Stride
 			for col := 0; col < w && i+4 <= len(data) && p+4 <= len(img.Pix); col, i, p = col+1, i+4, p+4 {
-				r, g, b := data[i+2], data[i+1], data[i+0]
-				if msb { // xBGR on MSBFirst servers
-					r, g, b = data[i+3], data[i+2], data[i+1]
+				var r, g, b byte
+				if msb {
+					r, g, b = data[i+1], data[i+2], data[i+3]
+				} else {
+					r, g, b = data[i+2], data[i+1], data[i+0]
 				}
 				img.Pix[p+0] = r
 				img.Pix[p+1] = g
@@ -87,9 +103,11 @@ func (cap *Capturer) Capture(ctx context.Context) (*agent.Frame, error) {
 			i := row * stride
 			p := row * img.Stride
 			for col := 0; col < w && i+3 <= len(data) && p+4 <= len(img.Pix); col, i, p = col+1, i+3, p+4 {
-				r, g, b := data[i+2], data[i+1], data[i+0]
-				if msb { // BGR byte order flips on MSBFirst servers
+				var r, g, b byte
+				if msb {
 					r, g, b = data[i+0], data[i+1], data[i+2]
+				} else {
+					r, g, b = data[i+2], data[i+1], data[i+0]
 				}
 				img.Pix[p+0] = r
 				img.Pix[p+1] = g
@@ -98,9 +116,9 @@ func (cap *Capturer) Capture(ctx context.Context) (*agent.Frame, error) {
 			}
 		}
 	default:
-		return nil, fmt.Errorf("x11: unsupported root pixmap format: depth %d at %d bits/pixel", cap.conn.Depth(), cap.conn.BitsPerPixel())
+		return fmt.Errorf("x11: unsupported root pixmap format: %d bits/pixel", bpp)
 	}
-	return &agent.Frame{Image: img, W: w, H: h, When: time.Now()}, nil
+	return nil
 }
 
 // Close detaches the SHM segment.

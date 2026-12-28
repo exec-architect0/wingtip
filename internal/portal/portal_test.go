@@ -64,8 +64,11 @@ func (m *mockPortal) CreateSession(options map[string]dbus.Variant) (dbus.Object
 		if emitConn != nil {
 			_ = emitConn.Export(&mockSession{m: m}, session, "org.freedesktop.portal.Session")
 		}
+		// the REAL core sends session_handle as a string variant
+		// (g_variant_new_string), not an object path — the mock must
+		// mirror the real wire, not the client's assumption
 		m.emitResponse(handle, 0, map[string]dbus.Variant{
-			"session_handle": dbus.MakeVariant(session),
+			"session_handle": dbus.MakeVariant(string(session)),
 		})
 	}()
 	return handle, nil
@@ -202,13 +205,22 @@ func itoa(n int) string {
 	return s
 }
 
-// TestMain gates the suite on a session bus.
+// TestMain gates the suite on a session bus. When the real-portal test
+// runs (WINGTIP_TEST_REAL_PORTAL=1) the in-process mock MUST NOT be
+// exported: it owns org.freedesktop.portal.Desktop itself and would
+// silently answer every call, defeating the point of testing against
+// the real xdg-desktop-portal (exactly the mock-mirrors-the-blind-spot
+// failure mode this suite is otherwise built to avoid).
 func TestMain(m *testing.M) {
 	conn, err := dbus.SessionBus()
 	if err != nil {
 		os.Exit(0) // no session bus in this environment: skip
 	}
 	defer conn.Close()
+
+	if os.Getenv("WINGTIP_TEST_REAL_PORTAL") != "" {
+		os.Exit(m.Run())
+	}
 
 	mock := &mockPortal{}
 	if err := mock.export(conn); err != nil {

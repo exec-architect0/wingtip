@@ -183,21 +183,28 @@ func TestFullStackX11(t *testing.T) {
 			t.Fatalf("overlay re-show: %v", err)
 		}
 		conn.Flush()
-		time.Sleep(120 * time.Millisecond)
 
-		frame, err := capturer.Capture(context.Background())
-		if err != nil {
-			t.Fatalf("capture after overlay: %v", err)
-		}
+		// a slow shared runner can schedule the post-restack repaint
+		// a beat late: poll for the tooltip instead of assuming one
+		// sleep was enough
 		tipRect = overlay.Bounds()
-		if !hasWhiteText(frame.Image, tipRect) {
+		visible := false
+		for attempt := 0; attempt < 6 && !visible; attempt++ {
+			time.Sleep(200 * time.Millisecond)
+			frame, err := capturer.Capture(context.Background())
+			if err != nil {
+				t.Fatalf("capture after overlay: %v", err)
+			}
+			visible = hasWhiteText(frame.Image, tipRect)
+		}
+		if !visible {
 			t.Error("tooltip is NOT visible above a window created after it — Show must restack (StackModeAbove)")
 		}
 		// the cover window's job is done: destroy it so the agent's
 		// click (and key events) reach the click-recording window
 		_ = xproto.DestroyWindowChecked(conn.X(), coverWin).Check()
 		conn.Flush()
-		time.Sleep(120 * time.Millisecond)
+		time.Sleep(200 * time.Millisecond)
 	}
 
 	speaker := &recSpeaker{}

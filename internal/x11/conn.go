@@ -8,6 +8,11 @@ package x11
 
 import (
 	"fmt"
+	"net"
+	"os"
+	"strconv"
+	"strings"
+	"time"
 
 	"github.com/jezek/xgb"
 	"github.com/jezek/xgb/shape"
@@ -30,10 +35,36 @@ type Conn struct {
 	hasShape bool
 }
 
-// Connect opens the display ("" = $DISPLAY).
+// Connect opens the display ("" = $DISPLAY) under a hard timeout.
+//
+// xgb dials and handshakes with NO deadline, so a cold or wedged X
+// server — one that accepts the socket but never answers — hung
+// wingtip at startup forever (and hung whole CI test runs; the same
+// environment fault first showed up as a "broken pipe" flake, then as
+// a silent multi-minute stall). The dial and the setup read are both
+// bounded here.
 func Connect(display string) (*Conn, error) {
-	c, err := xgb.NewConnDisplay(display)
+	envDisplay := os.Getenv("DISPLAY")
+	if display == "" {
+		display = envDisplay
+	}
+	nc, err := dialDisplay(display, 5*time.Second)
 	if err != nil {
+		return nil, fmt.Errorf("x11: connect: %w", err)
+	}
+	// bound the setup handshake: accepted-but-silent servers must fail
+	// fast, not wedge
+	_ = nc.SetReadDeadline(time.Now().Add(5 * time.Second))
+	defer func() { _ = nc.SetReadDeadline(time.Time{}) }()
+	if display != envDisplay && display != "" {
+		// NewConnNet reads $DISPLAY for the auth cookie and default
+		// screen; keep xgb's semantics for explicit display strings
+		_ = os.Setenv("DISPLAY", display)
+		defer func() { _ = os.Setenv("DISPLAY", envDisplay) }()
+	}
+	c, err := xgb.NewConnNet(nc)
+	if err != nil {
+		nc.Close()
 		return nil, fmt.Errorf("x11: connect: %w", err)
 	}
 	setup := xproto.Setup(c)
@@ -73,6 +104,51 @@ func Connect(display string) (*Conn, error) {
 		conn.hasShape = true
 	}
 	return conn, nil
+}
+
+// dialDisplay opens the X socket for a DISPLAY string with a timeout,
+// replicating xgb's dial() semantics exactly (leading-slash socket
+// paths, "unix" host, tcp host:6000+N, /tmp/.X11-unix/X<N> fallback).
+func dialDisplay(display string, timeout time.Duration) (net.Conn, error) {
+	if display == "" {
+		display = os.Getenv("DISPLAY")
+	}
+	display0 := display
+	colonIdx := strings.LastIndex(display, ":")
+	if colonIdx < 0 {
+		return nil, fmt.Errorf("bad display string %q", display0)
+	}
+	var protocol, socket, host string
+	if display[0] == '/' {
+		socket = display[:colonIdx]
+	} else if slashIdx := strings.LastIndex(display, "/"); slashIdx >= 0 {
+		protocol = display[:slashIdx]
+		host = display[slashIdx+1 : colonIdx]
+	} else {
+		host = display[:colonIdx]
+	}
+	rest := display[colonIdx+1:]
+	numPart := rest
+	if dotIdx := strings.LastIndex(rest, "."); dotIdx >= 0 {
+		numPart = rest[:dotIdx]
+	}
+	num, err := strconv.Atoi(numPart)
+	if err != nil || num < 0 {
+		return nil, fmt.Errorf("bad display string %q", display0)
+	}
+	dial := func(network, addr string) (net.Conn, error) {
+		return net.DialTimeout(network, addr, timeout)
+	}
+	if socket != "" {
+		return dial("unix", socket+":"+numPart)
+	}
+	if host != "" && host != "unix" {
+		if protocol == "" {
+			protocol = "tcp"
+		}
+		return dial(protocol, host+":"+strconv.Itoa(6000+num))
+	}
+	return dial("unix", "/tmp/.X11-unix/X"+numPart)
 }
 
 // Close releases the X connection.

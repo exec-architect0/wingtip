@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/godbus/dbus/v5"
@@ -65,7 +66,6 @@ type Actor struct {
 	streams []Stream
 	streamW int // logical stream size (set from capture geometry/scale)
 	streamH int
-	handleN int
 }
 
 // tokenPath persists the restore token between runs.
@@ -87,11 +87,57 @@ func savedToken() string {
 	return ""
 }
 
+// isUUIDToken mirrors the REAL portal's restore-token validator
+// (g_uuid_string_is_valid): tokens must be UUIDs. Persisting anything
+// else means re-sending it fails every later session with a hard
+// "Restore token is not a valid UUID string" on the first call.
+// declineHint maps the portal's spec'd response codes to what the user
+// actually did, so the error reads like a diagnosis instead of a number.
+func declineHint(code uint32) string {
+	switch code {
+	case 1:
+		return ": the consent dialog was denied or dismissed"
+	case 2:
+		return ": the interaction ended unexpectedly (the dialog crashed?)"
+	default:
+		return ""
+	}
+}
+
+func isUUIDToken(tok string) bool {
+	if len(tok) != 36 {
+		return false
+	}
+	for i, c := range tok {
+		switch i {
+		case 8, 13, 18, 23:
+			if c != '-' {
+				return false
+			}
+		default:
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func saveToken(tok string) {
+	if !isUUIDToken(tok) {
+		return // a malformed token is worse than none
+	}
 	p := tokenPath()
 	_ = os.MkdirAll(filepath.Dir(p), 0o700)
 	b, _ := json.Marshal(map[string]string{"restore_token": tok})
 	_ = os.WriteFile(p, b, 0o600)
+}
+
+// clearToken drops a stored restore token: used when a portal rejects
+// the token it once issued (re-issued tokens are rotated per session),
+// so one stale value can never wedge every future session.
+func clearToken() {
+	_ = os.Remove(tokenPath())
 }
 
 // Connect opens the session bus and checks the portal is reachable.
@@ -118,15 +164,42 @@ func (a *Actor) SetStreamSize(w, h int) {
 // StartSession runs the consent flow (RemoteDesktop combined with
 // ScreenCast sources where supported) and returns the device mask.
 func (a *Actor) StartSession() (uint32, error) {
-	restore := savedToken()
+	devices, err := a.startSession(savedToken())
+	if err == nil {
+		return devices, nil
+	}
+	// a restore token the portal no longer honors (rotated, expired,
+	// or from a different desktop) must not wedge every future run:
+	// discard it and start fresh, asking for consent once more
+	if tok := savedToken(); tok != "" && isUUIDToken(tok) && strings.Contains(err.Error(), "token") {
+		clearToken()
+		return a.startSession("")
+	}
+	return devices, err
+}
 
-	// 1. CreateSession
-	results, err := a.request(ifaceRemote+".CreateSession", map[string]dbus.Variant{})
+func (a *Actor) startSession(restore string) (uint32, error) {
+
+	// 1. CreateSession. session_handle_token is MANDATORY on real
+	// xdg-desktop-portal (xdp-session.c: "Missing token") — a client
+	// that omits it dies on the very first call, before any consent
+	// dialog is ever shown.
+	results, err := a.request(ifaceRemote+".CreateSession", map[string]dbus.Variant{
+		"session_handle_token": dbus.MakeVariant("wingtip_session_" + a.nextToken()),
+	})
 	if err != nil {
 		return 0, err
 	}
-	session, ok := results["session_handle"].Value().(dbus.ObjectPath)
-	if !ok {
+	// the real core sends session_handle as a plain STRING
+	// (g_variant_new_string in remote-desktop.c), not an object-path
+	// variant — accept both shapes
+	var session dbus.ObjectPath
+	switch v := results["session_handle"].Value().(type) {
+	case dbus.ObjectPath:
+		session = v
+	case string:
+		session = dbus.ObjectPath(v)
+	default:
 		return 0, fmt.Errorf("portal: CreateSession returned no session_handle")
 	}
 
@@ -172,6 +245,14 @@ func (a *Actor) StartSession() (uint32, error) {
 	a.mu.Lock()
 	a.session = session
 	a.streams = parseStreams(startRes["streams"])
+	// the coordinate space for Notify* absolute positions is the
+	// session's real stream geometry — seed it from the Start results
+	// so the actor is correct even when no caller overrides it (a
+	// hardcoded 1920x1080 default once made the core reject every
+	// click with "Invalid position" on smaller streams)
+	if len(a.streams) > 0 && a.streams[0].W > 0 && a.streams[0].H > 0 {
+		a.streamW, a.streamH = a.streams[0].W, a.streams[0].H
+	}
 	a.mu.Unlock()
 	if tok, ok := startRes["restore_token"].Value().(string); ok && tok != "" {
 		saveToken(tok)
@@ -258,6 +339,33 @@ func (a *Actor) OpenPipeWireRemote() (*os.File, error) {
 	return os.NewFile(uintptr(fd), "pipewire-remote"), nil
 }
 
+// ProbeSession performs a full side-effect-free round trip against the
+// real portal: CreateSession (no consent dialog is involved) followed
+// by org.freedesktop.portal.Session.Close. It proves the bus, the
+// portal object, the request/response signal machinery and session
+// teardown all work — everything except the interactive consent — and
+// powers `wingtip doctor`'s input line with an honest verdict.
+func (a *Actor) ProbeSession() error {
+	res, err := a.request(ifaceRemote+".CreateSession", map[string]dbus.Variant{
+		"session_handle_token": dbus.MakeVariant("wingtip_session_" + a.nextToken()),
+	})
+	if err != nil {
+		return err
+	}
+	// the real core sends session_handle as a plain string — accept
+	// both shapes, exactly like StartSession
+	var session dbus.ObjectPath
+	switch v := res["session_handle"].Value().(type) {
+	case dbus.ObjectPath:
+		session = v
+	case string:
+		session = dbus.ObjectPath(v)
+	default:
+		return fmt.Errorf("portal: CreateSession returned no session_handle")
+	}
+	return a.conn.Object(portalBusName, session).Call("org.freedesktop.portal.Session.Close", 0).Err
+}
+
 // Session returns the session handle ("" before StartSession).
 func (a *Actor) Session() dbus.ObjectPath {
 	a.mu.Lock()
@@ -278,12 +386,14 @@ func (a *Actor) Close() {
 	}
 }
 
+// tokenCounter is process-global: request paths are claimed per sender
+// on the bus, so two Actors in one process reusing the same token
+// would collide and the core would rename the second request path to
+// something unpredictable.
+var tokenCounter atomic.Uint64
+
 func (a *Actor) nextToken() string {
-	a.mu.Lock()
-	a.handleN++
-	n := a.handleN
-	a.mu.Unlock()
-	return fmt.Sprintf("wingtip_%d", n)
+	return fmt.Sprintf("wingtip_%d_%d", os.Getpid(), tokenCounter.Add(1))
 }
 
 // request issues a portal method and awaits its Response. The signal
@@ -356,7 +466,7 @@ func (a *Actor) requestAt(dest dbus.ObjectPath, method string, options map[strin
 				return nil, fmt.Errorf("portal: malformed response code")
 			}
 			if code != 0 {
-				return nil, fmt.Errorf("portal: request declined (%d)", code)
+				return nil, fmt.Errorf("portal: request declined (%d)%s", code, declineHint(code))
 			}
 			results, ok := sig.Body[1].(map[string]dbus.Variant)
 			if !ok {
@@ -369,8 +479,17 @@ func (a *Actor) requestAt(dest dbus.ObjectPath, method string, options map[strin
 	}
 }
 
-// predictedRequestPath computes /org/freedesktop/portal/desktop/request/<sender>_<token>
-// where <sender> is the unique bus name with ':' removed and '.' → '_'.
+// predictedRequestPath computes the request object path the way the
+// REAL xdg-desktop-portal does (xdp-request.c): the sender's unique
+// name with ':' skipped and '.' → '_', then a SLASH, then the token:
+//
+//	/org/freedesktop/portal/desktop/request/1_42/<token>
+//
+// The separator matters: an underscore here once meant the prediction
+// never matched, and wingtip only received responses that were slower
+// than its own method reply — instant responses (a restore-token fast
+// path, SelectDevices on KDE) got dropped and hung for the full
+// timeout.
 func (a *Actor) predictedRequestPath(token string) dbus.ObjectPath {
 	sender := ""
 	if names := a.conn.Names(); len(names) > 0 {
@@ -381,7 +500,7 @@ func (a *Actor) predictedRequestPath(token string) dbus.ObjectPath {
 	if sender == "" {
 		sender = "wingtip"
 	}
-	return dbus.ObjectPath("/org/freedesktop/portal/desktop/request/" + sender + "_" + token)
+	return dbus.ObjectPath("/org/freedesktop/portal/desktop/request/" + sender + "/" + token)
 }
 
 // notify issues a Notify* method: called on the PORTAL path with the
