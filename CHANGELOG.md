@@ -9,6 +9,12 @@ The failure-modes release. v0.2.4 worked against a stub backend that answered in
 - **A refused consent dialog is never retried** (a retry would only pop another dialog): denials are typed (`DeclinedError`), carry human reasons ("the consent dialog was denied or dismissed", "the interaction ended unexpectedly"), and `IsUserDenial`/`IsRetryableFailure` classify every failure for the caller.
 - Slow consent dialogs (the Response signal arriving seconds AFTER the method reply) are waited out on the predicted request path — pinned by the slow scenario (3s dialog).
 
+### Fixed — error handling, repo-wide
+- **XTEST injection failures are no longer silent.** Every synthetic click/key/button discarded its XTEST error; a click that never landed looked like a broken agent deciding it had clicked. The actor records the first failure and every input method (Click, DoubleClick, RightClick, Move, Drag, Scroll, Type, Key) returns it.
+- **Model errors name the endpoint**: `model server http://…: <cause>` — a wrong base_url, a dead server, or a proxy is now distinguishable at a glance, and `StatusError` remains reachable through `errors.As` for programmatic handling.
+- **A managed llama-server that dies mid-run is explained**: the run's failure now ends with "(the managed llama-server exited: … — its stderr was printed at startup)" instead of a pile of anonymous connection errors.
+- Overlay degradation logs a line instead of silently vanishing (both X11 and Wayland wiring).
+
 ### Added — the missing test matrix
 - **Seven real-portal scenarios in CI**, all against the REAL xdg-desktop-portal core: `full` (combined session, devices+streams, live injection, token persistence, second session, probe), `slow` (3-second dialog), `deny` (user refusal, never retried), `crash` (backend dies mid-Start → recovery to input-only), `failsel` (source selection refused → input-only degradation), `nosc` (no ScreenCast interface at all), `corekill` (the core process killed mid-flow → fast classified failure). The stub backend gained per-scenario modes; the harness babysits crash-restarts and kills by PID deterministically.
 - **`wingtip doctor --consent`**: runs the production portal flow — the real consent dialog included — and reports exactly what happened (granted with devices/streams, denied, full-flow-failed-but-input-only-works, or failed), because the side-effect-free probe that ships in default doctor passed on machines where the full flow died at Start.
