@@ -129,8 +129,16 @@ jobs:
       # harness's own instance — the retry after a core crash dead
       # -ended on exactly this. No service file, no activation: the
       # harness is the only thing that can start a portal.
-      - name: disable bus activation for the portal
-        run: sudo rm -f /usr/share/dbus-1/services/org.freedesktop.portal.Desktop.service
+      - name: disable bus activation for the portal and its permission store
+        run: |
+          sudo rm -f /usr/share/dbus-1/services/org.freedesktop.portal.Desktop.service
+          # REPRODUCED: the upstream core segfaults in its permission
+          # -store interaction whenever the store is reachable in this
+          # bus environment (core dump captured locally; 30+ clean full
+          # -matrix runs with the store absent, one handled crash per
+          # matrix with it present). The harness pins the store-absent
+          # configuration — the same one all local verification used.
+          sudo rm -f /usr/share/dbus-1/services/org.freedesktop.impl.portal.PermissionStore.service
       # Ubuntu's portal build (v3 AND plain amd64 alike) segfaults at
       # Start on Azure runner hardware — unreproducible anywhere local
       # (30+ clean full-matrix runs of the identical debs). Pin the
