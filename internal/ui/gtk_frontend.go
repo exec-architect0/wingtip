@@ -131,8 +131,10 @@ func (g *GTKFrontend) Serve(ctx context.Context, ag agentAPI) error {
 
 	g.build()
 	gTimeoutAdd(50, g.cbPoll, 0)
-	call(gtkFn.gtkWindowPresent, g.win)
-	call(gtkFn.gtkWindowPresent, g.pillWin)
+	call(gtkFn.gtkWindowPresent, g.win) // the chat takes focus
+	// the pill is only mapped, never presented: it must not raise
+	// itself over the user's work or steal the keyboard
+	call(gtkFn.gtkWidgetSetVisible, g.pillWin, 1)
 	call(fnGMainLoopRun, g.loop)
 	return nil
 }
@@ -140,7 +142,8 @@ func (g *GTKFrontend) Serve(ctx context.Context, ag agentAPI) error {
 // build lays out the chat window and the pill. Only called from the
 // GTK thread inside Serve.
 func (g *GTKFrontend) build() {
-	g.win = call(gtkFn.gtkWindowNew, gtkWindowToplevel)
+	// gtk_window_new takes no arguments in GTK4
+	g.win = call(gtkFn.gtkWindowNew)
 	withCStr("wingtip", func(s uintptr) { call(gtkFn.gtkWindowSetTitle, g.win, s) })
 	call(gtkFn.gtkWindowSetDefaultSize, g.win, 640, 520)
 
@@ -153,7 +156,10 @@ func (g *GTKFrontend) build() {
 	// status row + controls
 	controls := call(gtkFn.gtkBoxNew, 0, 8) // horizontal
 	g.status = call(gtkFn.gtkLabelNew, 0)
-	call(gtkFn.gtkLabelSetXalign, g.status, 0)
+	// left-justify: halign is the widget-level, integer-argument twin
+	// of gtk_label_set_xalign — the label setter takes a C float, which
+	// cannot be passed through the integer-only purego calling helper
+	call(gtkFn.gtkWidgetSetHalign, g.status, gtkAlignStart)
 	call(gtkFn.gtkWidgetSetHexpand, g.status, 1)
 	call(gtkFn.gtkBoxAppend, controls, g.status)
 	g.addControl(controls, "Pause", g.cbPause)
@@ -190,14 +196,23 @@ func (g *GTKFrontend) build() {
 	call(gtkFn.gtkWindowSetChild, g.win, g.box)
 	signalConnect(g.win, "destroy", g.cbDestroy, 0)
 
-	// the pill: a tiny undecorated status window
-	g.pillWin = call(gtkFn.gtkWindowNew, gtkWindowToplevel)
+	// the pill: a tiny undecorated status window, kept in the chat's
+	// layer and out of the keyboard's way. On Wayland (xdg-shell has
+	// no keep-above) making it transient to the chat window is what
+	// keeps compositors like KDE Plasma 6 from burying an unrelated
+	// top-level under everything; GTK ≥ 4.14 additionally lets it map
+	// without being focusable, so it never takes the keyboard.
+	g.pillWin = call(gtkFn.gtkWindowNew)
 	withCStr("wingtip pill", func(s uintptr) { call(gtkFn.gtkWindowSetTitle, g.pillWin, s) })
 	call(gtkFn.gtkWindowSetDefaultSize, g.pillWin, 220, 44)
 	call(gtkFn.gtkWindowSetDecorated, g.pillWin, 0)
 	call(gtkFn.gtkWindowSetResizable, g.pillWin, 0)
+	call(gtkFn.gtkWindowSetTransientFor, g.pillWin, g.win)
+	if gtkFn.gtkWindowSetFocusable != 0 {
+		call(gtkFn.gtkWindowSetFocusable, g.pillWin, 0)
+	}
 	g.pillLabel = call(gtkFn.gtkLabelNew, 0)
-	call(gtkFn.gtkLabelSetXalign, g.pillLabel, 0)
+	call(gtkFn.gtkWidgetSetHalign, g.pillLabel, gtkAlignStart)
 	call(gtkFn.gtkWidgetSetMarginStart, g.pillLabel, 10)
 	call(gtkFn.gtkWidgetSetMarginEnd, g.pillLabel, 10)
 	call(gtkFn.gtkWidgetSetMarginTop, g.pillLabel, 10)
@@ -329,7 +344,7 @@ func (g *GTKFrontend) appendLine(line string) {
 // per choice, or the command + Run/Cancel for a confirmation.
 func (g *GTKFrontend) buildCards(p *prompt) {
 	heading := call(gtkFn.gtkLabelNew, 0)
-	call(gtkFn.gtkLabelSetXalign, heading, 0)
+	call(gtkFn.gtkWidgetSetHalign, heading, gtkAlignStart)
 	text := p.question
 	if p.confirm {
 		text = fmt.Sprintf("Run command? %s  (risk: %s)", p.command, p.risk)

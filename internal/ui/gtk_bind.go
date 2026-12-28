@@ -20,7 +20,7 @@ import (
 // activity through queues drained by a g_timeout_add poller.
 
 const (
-	gtkWindowToplevel = 0 // GtkWindowType
+	gtkAlignStart     = 1 // GtkAlign: left-justify inside the allocation
 	gtkOrientVertical = 1
 	gtkWrapWord       = 2 // GtkWrapMode
 )
@@ -36,9 +36,10 @@ type funcTable struct {
 	gtkInitCheck, gtkWindowNew, gtkWindowSetTitle,
 	gtkWindowSetDefaultSize, gtkWindowSetChild, gtkWindowPresent,
 	gtkWindowSetDecorated, gtkWindowSetResizable, gtkWindowDestroy,
+	gtkWindowSetTransientFor, gtkWindowSetFocusable, gtkWidgetSetVisible,
 	gtkBoxNew, gtkBoxAppend, gtkBoxRemove, gtkButtonNewWithLabel, gtkLabelNew,
-	gtkLabelSetText, gtkLabelSetXalign, gtkEntryNew, gtkEntrySetPlaceholder,
-	gtkTextViewNew, gtkTextViewGetBuffer, gtkTextViewSetEditable,
+	gtkLabelSetText, gtkEntryNew, gtkEntrySetPlaceholder,
+	gtkWidgetSetHalign, gtkTextViewNew, gtkTextViewGetBuffer, gtkTextViewSetEditable,
 	gtkTextViewSetWrapMode, gtkTextViewSetCursorVisible,
 	gtkTextViewScrollMarkOnscreen, gtkTextBufferGetEndIter,
 	gtkTextBufferInsert, gtkTextBufferGetInsert, gtkScrolledWindowNew,
@@ -124,14 +125,16 @@ func doLoadGTK() error {
 		"gtk_window_present":                 &gtkFn.gtkWindowPresent,
 		"gtk_window_set_decorated":           &gtkFn.gtkWindowSetDecorated,
 		"gtk_window_set_resizable":           &gtkFn.gtkWindowSetResizable,
+		"gtk_window_set_transient_for":       &gtkFn.gtkWindowSetTransientFor,
 		"gtk_window_destroy":                 &gtkFn.gtkWindowDestroy,
+		"gtk_widget_set_visible":             &gtkFn.gtkWidgetSetVisible,
 		"gtk_box_remove":                     &gtkFn.gtkBoxRemove,
 		"gtk_box_new":                        &gtkFn.gtkBoxNew,
 		"gtk_box_append":                     &gtkFn.gtkBoxAppend,
 		"gtk_button_new_with_label":          &gtkFn.gtkButtonNewWithLabel,
 		"gtk_label_new":                      &gtkFn.gtkLabelNew,
 		"gtk_label_set_text":                 &gtkFn.gtkLabelSetText,
-		"gtk_label_set_xalign":               &gtkFn.gtkLabelSetXalign,
+		"gtk_widget_set_halign":              &gtkFn.gtkWidgetSetHalign,
 		"gtk_entry_new":                      &gtkFn.gtkEntryNew,
 		"gtk_entry_set_placeholder_text":     &gtkFn.gtkEntrySetPlaceholder,
 		"gtk_text_view_new":                  &gtkFn.gtkTextViewNew,
@@ -162,6 +165,13 @@ func doLoadGTK() error {
 			return fmt.Errorf("gtk symbol %s: %w", name, err)
 		}
 		*slot = f
+	}
+	// gtk_window_set_focusable landed in GTK 4.14. Older stacks keep
+	// the default; the pill then only maps (never presents) and stays
+	// transient to the chat window, which already keeps it from
+	// stealing focus on the compositors that matter.
+	if f, err := purego.Dlsym(gtk, "gtk_window_set_focusable"); err == nil {
+		gtkFn.gtkWindowSetFocusable = f
 	}
 	return nil
 }

@@ -151,7 +151,7 @@ func buildAgent(ctx context.Context, c config.Config, client *llm.Client,
 
 	// voice: mic → AEC → VAD/STT → barge-in
 	if c.Voice.Enabled {
-		if err := startVoice(ctx, c, ag, tts); err != nil {
+		if err := startVoice(ctx, c, ag, tts, router); err != nil {
 			fmt.Fprintf(os.Stderr, "voice disabled: %v\n", err)
 		}
 	}
@@ -346,7 +346,16 @@ func newTTSEngine(c config.Config) (ui.TTS, error) {
 // played is cancelled from what the mic hears, so wingtip never listens
 // to itself (the piper tap streams at the voice's own sample rate and
 // AddRef resamples it onto the 16 kHz mic clock).
-func startVoice(ctx context.Context, c config.Config, ag *agent.Agent, tts ui.TTS) error {
+//
+// Stage 1 of barge-in holds the agent AND ducks the speech router: the
+// active utterance is cut and routine lines stay silent while the user
+// talks. Stage 2 unducks on either outcome — a confirmed utterance
+// interrupts (the reply speaks normally), a false alarm carries on.
+//
+// The mic subprocess is owned by ctx: when it is cancelled the watchdog
+// closes the source, which kills the recorder and ends the read loop —
+// the recorder never outlives the session.
+func startVoice(ctx context.Context, c config.Config, ag *agent.Agent, tts ui.TTS, router *ui.Router) error {
 	mic, err := voice.StartMic()
 	if err != nil {
 		return err
@@ -354,22 +363,34 @@ func startVoice(ctx context.Context, c config.Config, ag *agent.Agent, tts ui.TT
 	stt := voice.NewSherpaSTT()
 	for _, f := range stt.Files() {
 		if _, err := os.Stat(f); err != nil {
+			mic.Close() // never started: the recorder must not linger
 			return fmt.Errorf("sherpa model missing (%s); run `wingtip voice init`", f)
 		}
 	}
 	bar := voice.NewBargeIn(stt, func(text string) {
+		router.Unduck() // the reply must be audible again
 		fmt.Printf("mic> %s\n", text)
 		ag.Interrupt(text) // aborts the stream; transcript keeps executed actions
 		ag.ReleaseHold()   // the utterance is over; the next task runs free
 	})
-	// stage 1 holds at speech onset; stage 2 either interrupts (above)
-	// or releases the hold on a false alarm
-	bar.OnSpeechStart = ag.Hold
-	bar.OnRejected = ag.ReleaseHold
+	// stage 1 holds at speech onset and silences routine speech;
+	// stage 2 either interrupts (above) or releases on a false alarm
+	bar.OnSpeechStart = func() {
+		ag.Hold()
+		router.Duck()
+	}
+	bar.OnRejected = func() {
+		ag.ReleaseHold()
+		router.Unduck()
+	}
 	aec := voice.NewAEC()
 	if p, ok := tts.(*voice.PiperTTS); ok {
 		p.Tap = func(pcm []int16, rate int) { aec.AddRef(pcm, rate) }
 	}
+	go func() {
+		<-ctx.Done()
+		mic.Close()
+	}()
 	go func() {
 		for {
 			frame, err := mic.ReadFrame()

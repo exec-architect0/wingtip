@@ -1,9 +1,12 @@
 package voice
 
 import (
+	"bytes"
 	"context"
+	"io"
 	"math"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -400,6 +403,105 @@ func TestPiperTapStreamsReference(t *testing.T) {
 			t.Fatalf("tap[%d] = %d, want %d", i, got[i], want[i])
 		}
 	}
+}
+
+// oddReader hands out deliberately odd-sized chunks: 3, 7, 1, 2049,
+// bytes… whatever pipe buffering happens to produce. Any byte that
+// cannot form a sample yet must be carried into the next read.
+func TestCopyPCMKeepsSamplesAlignedAcrossOddReads(t *testing.T) {
+	samples := make([]int16, 500)
+	for i := range samples {
+		samples[i] = int16(i*7 - 3000)
+	}
+	raw := make([]byte, len(samples)*2)
+	for i, s := range samples {
+		raw[2*i] = byte(uint16(s))
+		raw[2*i+1] = byte(uint16(s) >> 8)
+	}
+
+	chunkSizes := []int{3, 7, 1, 2049, 5, 8192, 13, 41, 2, 1}
+	pr, pw := io.Pipe()
+	go func() {
+		for off := 0; off < len(raw); {
+			n := chunkSizes[off%len(chunkSizes)]
+			if off+n > len(raw) {
+				n = len(raw) - off
+			}
+			if _, err := pw.Write(raw[off : off+n]); err != nil {
+				pw.CloseWithError(err)
+				return
+			}
+			off += n
+		}
+		pw.Close()
+	}()
+
+	var tapMu sync.Mutex
+	var tapped []int16
+	dst := &bytes.Buffer{}
+	if err := copyPCM(dst, pr, func(pcm []int16, rate int) {
+		if rate != 16000 {
+			t.Errorf("tap rate = %d, want 16000", rate)
+		}
+		tapMu.Lock()
+		tapped = append(tapped, pcm...)
+		tapMu.Unlock()
+	}, 16000); err != nil {
+		t.Fatal(err)
+	}
+	tapMu.Lock()
+	defer tapMu.Unlock()
+
+	if !bytesEqual(dst.Bytes(), raw) {
+		t.Fatal("the player stream lost or reordered bytes")
+	}
+	if len(tapped) != len(samples) {
+		t.Fatalf("tap got %d samples, want %d", len(tapped), len(samples))
+	}
+	for i := range samples {
+		if tapped[i] != samples[i] {
+			t.Fatalf("tap[%d] = %d, want %d — a sample was misaligned", i, tapped[i], samples[i])
+		}
+	}
+}
+
+// Close must be callable from the reader loop and the cancellation
+// watchdog alike — the first one wins, the second is a no-op.
+func TestMicSourceCloseIsIdempotent(t *testing.T) {
+	cmd := exec.Command("sh", "-c", "sleep 30")
+	if err := cmd.Start(); err != nil {
+		t.Skipf("cannot start a subprocess here: %v", err)
+	}
+	m := &MicSource{cmd: cmd}
+	var wg sync.WaitGroup
+	wg.Add(2)
+	for range 2 {
+		go func() {
+			defer wg.Done()
+			_ = m.Close()
+		}()
+	}
+	wg.Wait()
+	// the third Close replays the first result: it must not wait again
+	// (which would be "exec: Wait was already called") or panic
+	if err := m.Close(); err == nil {
+		t.Fatal("Close must report the kill it performed")
+	}
+	if cmd.ProcessState == nil {
+		t.Fatal("the recorder subprocess was not reaped")
+	}
+}
+
+func bytesEqual(a, b []byte) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func TestDetectPlayerFallback(t *testing.T) {

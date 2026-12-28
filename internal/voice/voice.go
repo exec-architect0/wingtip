@@ -358,21 +358,7 @@ func (p *PiperTTS) Speak(ctx context.Context, text string) error {
 		return fmt.Errorf("player: %w", err)
 	}
 	go func() {
-		buf := make([]byte, 8192)
-		for {
-			n, rerr := wavOut.Read(buf)
-			if n > 0 {
-				if tap != nil {
-					tap(pcmFromBytes(buf[:n]), rate)
-				}
-				if _, werr := playIn.Write(buf[:n]); werr != nil {
-					break
-				}
-			}
-			if rerr != nil {
-				break
-			}
-		}
+		_ = copyPCM(playIn, wavOut, tap, rate)
 		_ = playIn.Close()
 	}()
 	errP := play.Wait()
@@ -381,6 +367,43 @@ func (p *PiperTTS) Speak(ctx context.Context, text string) error {
 		return errC
 	}
 	return errP
+}
+
+// copyPCM streams raw s16le bytes from src to dst and hands every
+// sample-aligned chunk to tap (if set). Pipe reads are not guaranteed
+// to be even-length, so a lone byte at the end of a read is carried
+// into the next one — without the carry, one odd read would misalign
+// every later int16 sample of the AEC reference. Returns the first
+// write error, if any; a trailing byte at end-of-stream is no sample
+// at all and is dropped.
+func copyPCM(dst io.Writer, src io.Reader, tap func(pcm []int16, rate int), rate int) error {
+	buf := make([]byte, 8192)
+	var carry []byte // 0 or 1 byte from the previous read
+	for {
+		n, rerr := src.Read(buf)
+		if n > 0 {
+			data := buf[:n]
+			if len(carry) > 0 {
+				data = append(carry, data...)
+				carry = nil
+			}
+			if len(data)&1 == 1 {
+				carry = append(carry[:0], data[len(data)-1])
+				data = data[:len(data)-1]
+			}
+			if len(data) > 0 {
+				if tap != nil {
+					tap(pcmFromBytes(data), rate)
+				}
+				if _, werr := dst.Write(data); werr != nil {
+					return werr
+				}
+			}
+		}
+		if rerr != nil {
+			return nil
+		}
+	}
 }
 
 // playerTemplates are raw-PCM16 playback command lines in preference
@@ -421,10 +444,14 @@ func DetectRecorder() string {
 	return ""
 }
 
-// MicSource streams PCM16 frames from the recorder command.
+// MicSource streams PCM16 frames from the recorder command. Close is
+// idempotent, so the reader loop and a cancellation watchdog can both
+// stop it without racing on the subprocess.
 type MicSource struct {
-	cmd    *exec.Cmd
-	stdout io.Reader
+	cmd       *exec.Cmd
+	stdout    io.Reader
+	closeOnce sync.Once
+	closeErr  error
 }
 
 // StartMic launches the capture subprocess.
@@ -453,12 +480,17 @@ func (m *MicSource) ReadFrame() ([]int16, error) {
 	return pcmFromBytes(buf), nil
 }
 
-// Close stops the capture.
+// Close stops the capture and reaps the subprocess. Safe to call more
+// than once, and safe to call concurrently with ReadFrame: the first
+// caller wins, the kill closes the pipe, and ReadFrame then returns.
 func (m *MicSource) Close() error {
-	if m.cmd.Process != nil {
-		_ = m.cmd.Process.Kill()
-	}
-	return m.cmd.Wait()
+	m.closeOnce.Do(func() {
+		if m.cmd.Process != nil {
+			_ = m.cmd.Process.Kill()
+		}
+		m.closeErr = m.cmd.Wait()
+	})
+	return m.closeErr
 }
 
 func pcmFromBytes(b []byte) []int16 {

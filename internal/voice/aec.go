@@ -10,7 +10,7 @@
 //     mic pipelines add more, so the echo of a reference sample can
 //     arrive hundreds of milliseconds late — far past what a short
 //     time-domain NLMS could span. FFT cross-correlation estimates the
-//     reference→mic lag over 0..400 ms of combined playback buffering
+//     reference→mic lag over 0..600 ms of combined playback buffering
 //     and acoustic latency, continuously; the adaptive filter then
 //     spans Order taps (512 ms by default) of echo path after the
 //     aligned point, covering the room reverb tail. Re-alignment is
@@ -39,7 +39,7 @@ import (
 )
 
 // Block geometry: 32 ms adaptation blocks, an overlap-save FFT of two
-// blocks, a delay search window of 400 ms (player buffering + acoustic
+// blocks, a delay search window of 600 ms (player buffering + acoustic
 // latency) and the reference history that window plus the filter needs.
 const (
 	aecBlock  = 512
@@ -122,7 +122,7 @@ type AEC struct {
 
 // NewAEC builds the canceller: 8192 taps = 512 ms of echo path past
 // the delay-estimated alignment point, which itself covers another
-// 400 ms of combined playback and acoustic latency.
+// 600 ms of combined playback and acoustic latency.
 func NewAEC() *AEC {
 	a := &AEC{Order: 8192, Mu: 0.5}
 	a.init()

@@ -1,13 +1,21 @@
 ## [Unreleased]
 
 ### Added
+- Stage-1 barge-in now actually ducks the voice: the audit found `Router.Duck`/`Unduck` had zero callers, so TTS kept talking over the user during stage 1. `startVoice` wires them — speech onset holds the agent and cuts the active utterance (routine lines stay silent while the user talks), and stage 2 un-ducks on either outcome, so the reply to confirmed speech is audible again (unit-tested end to end alongside the interrupt chain).
+- The mic recorder is owned by the session: cancelling the context now closes the mic source, which kills the `pw-record`/`parec`/`arecord` subprocess and ends the read loop — previously it lingered until process exit. `MicSource.Close` is idempotent and concurrency-safe, so the reader loop and the cancellation watchdog can both stop it.
+- The piper AEC tap survives odd-length pipe reads: raw S16LE stdout is streamed through a carry-aware copier, so a lone byte at the end of a read is carried into the next one instead of misaligning every subsequent `int16` sample of the echo reference (unit-tested with deliberately odd chunk sizes).
+- The GTK4 pill behaves on Wayland now: it is transient to the chat window (so compositors like KDE Plasma 6 keep it in the chat's layer instead of burying an unrelated top-level), it is only mapped — never presented — so it does not raise itself over the user's work, and on GTK ≥ 4.14 it is mapped unfocusable, so it never takes the keyboard.
+- Pure-Go calling-convention fixes in the GTK4 bindings: `gtk_window_new` is called with its true zero arguments, and the label left-justify uses `gtk_widget_set_halign` (integer enum) — `gtk_label_set_xalign` takes a C float, which the integer-only purego helper cannot pass without violating the ABI.
+
+### Fixed
+- The AEC doc comments claimed a 0–400 ms delay search window; the code searches 600 ms (`aecMaxLag = 9600`) and the docs now say so.
+- The GTK4 chat window and pill now actually launch on Wayland (KDE Plasma 6 included): the Wayland session wires the same front-end selection as X11 (`chat = "auto"|"gtk"|"tui"`), falling back to the terminal chat only when the GTK4 stack is missing.
+- The CI workflow's push trigger (a typo meant pushes to `main` never started CI; tags and pull requests were unaffected).
+
+### Added (from the api-mode release line)
 - Real echo cancellation: a partitioned-block frequency-domain NLMS (MDF, 512 ms / 8192 taps after alignment) fed by the TTS engine's own output tap as reference — still fully in-process, no virtual PipeWire/PulseAudio devices. FFT cross-correlation estimates the reference→mic lag over 0–600 ms of combined player buffering and acoustic latency and re-aligns the filter when it drifts, so speaker echo is cancelled past the 187 ms real-world mic latency (unit-tested at 200 ms and 562 ms, including a mid-run delay change). A normalized-correlation double-talk detector freezes adaptation while the user speaks (the near-end survives the cancellation, unit-tested), a coherence-gated postfilter mops up the residue a linear filter cannot model (speaker exciters, late reverb), and with headphones the mic passes through untouched.
 - `api` inference mode (opt-in): any OpenAI-compatible provider works without GBNF — `wingtip init --mode api --base-url URL --model NAME`. A one-line notice states that the endpoint cannot enforce the grammar so syntax reliability depends on the model. Replies are parsed strictly first; common slips (unquoted speech or `/I` `/K` `/X` arguments, markdown fences) are recovered once, and anything that still does not parse is rejected and fed back — never executed. The system prompt now explains the vision loop (quoted speech ends the task, `/X` sends no screenshot, `/V` requests one, GUI verbs resume diff-gating, `/D` interrupts TTS) with valid and invalid reply examples. `llama-server` / llama.cpp-compatible endpoints stay strictly grammar-enforced, unchanged.
 - Release binaries for the `gtk` (GTK4 chat, still pure Go) and `desktop` (portal capture + GTK4) flavors on linux/amd64, plus `gtk` on linux/arm64, alongside the headless static binaries and a full `SHA256SUMS`.
-
-### Fixed
-- The GTK4 chat window and pill now actually launch on Wayland (KDE Plasma 6 included): the Wayland session wires the same front-end selection as X11 (`chat = "auto"|"gtk"|"tui"`), falling back to the terminal chat only when the GTK4 stack is missing.
-- The CI workflow's push trigger (a typo meant pushes to `main` never started CI; tags and pull requests were unaffected).
 
 ## [0.2.0] — 2026-12-28
 

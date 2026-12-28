@@ -14,6 +14,7 @@ import (
 	"github.com/exec-architect0/wingtip/internal/bus"
 	"github.com/exec-architect0/wingtip/internal/diff"
 	"github.com/exec-architect0/wingtip/internal/llm"
+	"github.com/exec-architect0/wingtip/internal/ui"
 	"github.com/exec-architect0/wingtip/internal/voice"
 )
 
@@ -859,31 +860,55 @@ func (f *fakeCapture) snapshotCalls() []int {
 }
 
 // The full two-stage barge-in chain exactly as startVoice wires it:
-// the VAD holds the agent at speech onset (stage 1), the STT
-// confirmation interrupts the in-flight turn (stage 2), the spoken
-// correction becomes the next task, and nothing double-dispatches.
+// the VAD holds the agent and ducks the speech router at speech onset
+// (stage 1), the STT confirmation interrupts the in-flight turn and
+// un-ducks it (stage 2), the spoken correction becomes the next task,
+// and nothing double-dispatches.
 func TestBargeInEndToEnd(t *testing.T) {
 	h := newHarness(t, "/D\n")
 	h.model.blocking = true // the first turn's inference is in flight
 	stop := runAgent(t, h)
 	defer stop()
 
+	// the router exactly as buildAgent wires it, over a TTS that only
+	// ends when it is cancelled — the stand-in for a piper utterance
+	rctx, rtcs := context.WithCancel(context.Background())
+	defer rtcs()
+	tts := &blockingTTS{}
+	router := ui.NewRouter(rctx, tts, nil, nil)
+	router.Say("i am talking over you") // an utterance is in flight
+
 	stt := &sttStub{text: "stop doing that"}
 	bar := voice.NewBargeIn(stt, func(text string) {
+		router.Unduck()         // the reply must be audible again
 		h.agent.Interrupt(text) // aborts the blocked stream
 		h.agent.ReleaseHold()   // the utterance is over
 	})
-	bar.OnSpeechStart = h.agent.Hold     // stage 1: soft-pause
-	bar.OnRejected = h.agent.ReleaseHold // stage 2 miss: carry on
+	bar.OnSpeechStart = func() { // stage 1: soft-pause + duck
+		h.agent.Hold()
+		router.Duck()
+	}
+	bar.OnRejected = func() { // stage 2 miss: carry on
+		h.agent.ReleaseHold()
+		router.Unduck()
+	}
 	bar.MinSpeechFrames = 5
 
 	h.agent.Submit("click the thing")
 	waitForRequests(t, h, 1) // the turn's request is now blocking
 
 	ctx := context.Background()
-	// ~90 ms of speech fires the stage-1 hold…
+	// ~90 ms of speech fires the stage-1 hold — and the duck must cut
+	// the active utterance right away…
 	for i := 0; i < 3; i++ {
 		bar.Feed(ctx, toneFrame(5000))
+	}
+	waitFor(t, func() bool { return tts.cuts() == 1 && !router.Busy() },
+		"stage 1 must cancel the in-flight utterance")
+	// …routine lines stay silent while the user talks…
+	router.Say("stale routine line")
+	if router.Busy() {
+		t.Fatal("a ducked router must not start new speech")
 	}
 	// …a quarter second of speech makes it worth transcribing…
 	for i := 0; i < 5; i++ {
@@ -893,6 +918,13 @@ func TestBargeInEndToEnd(t *testing.T) {
 	bar.Feed(ctx, make([]int16, voice.FrameLen))
 
 	waitEvent(t, h.events, "task.done")
+	// the confirmed speech unducked the router before it interrupted,
+	// so the next routine line speaks again
+	router.Say("back to normal")
+	if !router.Busy() {
+		t.Fatal("an un-ducked router must speak routine lines again")
+	}
+	router.StopSpeaking()
 
 	// nothing was dispatched while held or interrupted
 	if calls := h.actor.strings(); len(calls) != 0 {
@@ -912,6 +944,41 @@ func TestBargeInEndToEnd(t *testing.T) {
 
 // sttStub stands in for the sherpa engine in the barge-in e2e test.
 type sttStub struct{ text string }
+
+// blockingTTS stands in for a piper utterance: Speak blocks for the
+// full audio duration and only ends when the router cancels it, which
+// is exactly what Duck/StopSpeaking must do to the active utterance.
+type blockingTTS struct {
+	mu  sync.Mutex
+	cut int
+}
+
+func (b *blockingTTS) Speak(ctx context.Context, text string) error {
+	<-ctx.Done()
+	b.mu.Lock()
+	b.cut++
+	b.mu.Unlock()
+	return ctx.Err()
+}
+
+func (b *blockingTTS) cuts() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.cut
+}
+
+// waitFor polls cond until it holds or the deadline expires.
+func waitFor(t *testing.T, cond func() bool, what string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	t.Fatalf("timed out: %s", what)
+}
 
 func (s *sttStub) Transcribe(ctx context.Context, pcm []int16) (string, error) {
 	return s.text, nil
