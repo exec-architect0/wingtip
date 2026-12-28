@@ -49,13 +49,15 @@ func (f *gtkFE) Serve(ctx context.Context, ag *agent.Agent) error {
 	return f.g.Serve(ctx, ag)
 }
 
-// feedGUI translates bus events into transcript lines and pill text.
+// feedGUI translates bus events into transcript lines, pill text and the
+// step checklist.
 func feedGUI(events <-chan bus.Event, g *ui.GTKFrontend) {
 	for e := range events {
 		switch v := e.(type) {
 		case bus.TaskStarted:
 			g.Print("▶ task: " + v.Objective)
 			g.SetPill("▶ " + v.Objective)
+			g.BeginTask(v.Objective)
 		case bus.StepDone:
 			mark := "+"
 			if !v.Executed {
@@ -63,12 +65,15 @@ func feedGUI(events <-chan bus.Event, g *ui.GTKFrontend) {
 			}
 			g.Print("  " + mark + " " + v.Action)
 			g.SetPill("  " + mark + " " + v.Action)
+			g.AddStep(v.Index, v.Action, v.Executed)
 		case bus.TaskDone:
 			g.Print("ok  done: " + v.Summary)
 			g.SetPill("done: " + v.Summary)
+			g.EndTask("done: "+v.Summary, false)
 		case bus.TaskFailed:
 			g.Print("x  failed: " + v.Reason)
 			g.SetPill("failed: " + v.Reason)
+			g.EndTask("failed: "+v.Reason, true)
 		case bus.Paused:
 			g.Print("|| paused (you have control)")
 			g.SetPill("|| paused")

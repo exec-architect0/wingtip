@@ -30,16 +30,36 @@ type GTKFrontend struct {
 	byID   map[uint64]*prompt
 	nextID uint64
 
+	// the running task's step checklist, rendered into the step panel
+	taskObjective string
+	taskSteps     []stepRow
+	taskDone      string // "" while the task runs, else the outcome line
+	taskFailed    bool
+	stepsDirty    bool
+
 	agent agentAPI // set by Serve
+
+	// ctx cancellation must reach the GTK thread even when it fires
+	// before g_main_loop_run (an early quit is then a no-op)
+	canceled atomic.Bool
 
 	// widget handles, only touched from the GTK thread
 	win, pillWin, box, actionBox, entryBox,
 	view, buffer, entry, status, pillLabel, loop uintptr
-	cards []uintptr // widgets of the current card row
+	stepBox, stepTitle, stepList uintptr
+	cards                        []uintptr // widgets of the current card row
+	stepRows                     []uintptr // widgets of the current step rows
 
 	// single-registration C callbacks (NewCallback never frees)
 	cbPoll, cbActivate, cbCard, cbPause,
 	cbResume, cbStop, cbDestroy uintptr
+}
+
+// stepRow is one executed (or observed-only) step of the running task.
+type stepRow struct {
+	index    int
+	action   string
+	executed bool
 }
 
 // agentAPI is the slice of *agent.Agent the front end needs; it lives
@@ -113,6 +133,7 @@ func (g *GTKFrontend) registerCallbacks() {
 // It returns when the user closes the chat window or ctx ends.
 func (g *GTKFrontend) Serve(ctx context.Context, ag agentAPI) error {
 	g.agent = ag
+	g.canceled.Store(false)
 	// The thread that initializes GTK must be the one that runs the
 	// main loop; every other method only queues.
 	if !gtkInitCheck() {
@@ -123,6 +144,9 @@ func (g *GTKFrontend) Serve(ctx context.Context, ag agentAPI) error {
 	go func() {
 		select {
 		case <-ctx.Done():
+			// a quit before the loop runs is a no-op, so also raise the
+			// flag: the 50 ms poller (once the loop turns) quits it itself
+			g.canceled.Store(true)
 			call(fnGMainLoopQuit, g.loop) // thread-safe wake-up
 		case <-threadOK:
 		}
@@ -177,6 +201,25 @@ func (g *GTKFrontend) build() {
 	call(gtkFn.gtkWidgetSetVexpand, scroll, 1)
 	call(gtkFn.gtkScrolledWindowSetChild, scroll, g.view)
 	call(gtkFn.gtkBoxAppend, g.box, scroll)
+
+	// the step checklist: a dedicated panel (not transcript lines) that
+	// accumulates the current task's steps with their state, capped at a
+	// few rows and hidden until a task starts
+	g.stepBox = call(gtkFn.gtkBoxNew, gtkOrientVertical, 4)
+	call(gtkFn.gtkWidgetSetMarginTop, g.stepBox, 2)
+	g.stepTitle = call(gtkFn.gtkLabelNew, 0)
+	call(gtkFn.gtkWidgetSetHalign, g.stepTitle, gtkAlignStart)
+	withCStr("heading", func(s uintptr) { call(gtkFn.gtkWidgetAddCssClass, g.stepTitle, s) })
+	call(gtkFn.gtkBoxAppend, g.stepBox, g.stepTitle)
+	stepScroll := call(gtkFn.gtkScrolledWindowNew)
+	call(gtkFn.gtkScrolledWindowSetMaxContentHeight, stepScroll, 144)
+	call(gtkFn.gtkScrolledWindowSetPropagateNaturalHeight, stepScroll, 1)
+	call(gtkFn.gtkWidgetSetVexpand, stepScroll, 0)
+	g.stepList = call(gtkFn.gtkListBoxNew)
+	call(gtkFn.gtkScrolledWindowSetChild, stepScroll, g.stepList)
+	call(gtkFn.gtkBoxAppend, g.stepBox, stepScroll)
+	call(gtkFn.gtkBoxAppend, g.box, g.stepBox)
+	call(gtkFn.gtkWidgetSetVisible, g.stepBox, 0) // until a task starts
 
 	// choice cards / confirmations land here
 	g.actionBox = call(gtkFn.gtkBoxNew, gtkOrientVertical, 4)
@@ -285,11 +328,47 @@ func (g *GTKFrontend) SetPill(text string) {
 	g.mu.Unlock()
 }
 
+// BeginTask resets the step checklist for a new objective and shows the
+// step panel. Called from the bus feed goroutine.
+func (g *GTKFrontend) BeginTask(objective string) {
+	g.mu.Lock()
+	g.taskObjective = objective
+	g.taskSteps = nil
+	g.taskDone = ""
+	g.taskFailed = false
+	g.stepsDirty = true
+	g.mu.Unlock()
+}
+
+// AddStep appends one step of the running task: executed steps carry a
+// check, observed-only ones a dash.
+func (g *GTKFrontend) AddStep(index int, action string, executed bool) {
+	g.mu.Lock()
+	g.taskSteps = append(g.taskSteps, stepRow{index: index, action: action, executed: executed})
+	g.stepsDirty = true
+	g.mu.Unlock()
+}
+
+// EndTask stamps the outcome onto the checklist; the list stays up for
+// review until the next task begins.
+func (g *GTKFrontend) EndTask(summary string, failed bool) {
+	g.mu.Lock()
+	g.taskDone = summary
+	g.taskFailed = failed
+	g.stepsDirty = true
+	g.mu.Unlock()
+}
+
 // ---- GTK thread ----------------------------------------------------
 
 // poll drains the queues and refreshes the widgets; it runs on the GTK
 // thread every 50 ms.
 func (g *GTKFrontend) poll() {
+	if g.canceled.Load() {
+		// ctx ended before or while the loop runs: end it from inside
+		call(fnGMainLoopQuit, g.loop)
+		return
+	}
 	g.mu.Lock()
 	lines := g.lines
 	g.lines = nil
@@ -297,10 +376,16 @@ func (g *GTKFrontend) poll() {
 	g.pill = ""
 	staged := g.staged
 	g.staged = nil
+	stepsDirty := g.stepsDirty
+	g.stepsDirty = false
+	objective, steps, done, failed := g.taskObjective, g.taskSteps, g.taskDone, g.taskFailed
 	g.mu.Unlock()
 
 	for _, l := range lines {
 		g.appendLine(l)
+	}
+	if stepsDirty {
+		g.renderSteps(objective, steps, done, failed)
 	}
 	if pill != "" {
 		withCStr(pill, func(s uintptr) {
@@ -328,13 +413,53 @@ func (g *GTKFrontend) poll() {
 	}
 }
 
+// renderSteps rebuilds the step panel contents (only on the GTK thread,
+// only when the model changed).
+func (g *GTKFrontend) renderSteps(objective string, steps []stepRow, done string, failed bool) {
+	if objective == "" {
+		call(gtkFn.gtkWidgetSetVisible, g.stepBox, 0)
+		return
+	}
+	title := "Steps — " + objective
+	if done != "" {
+		mark := "✓"
+		if failed {
+			mark = "✗"
+		}
+		title = title + "  " + mark + " " + done
+	}
+	withCStr(title, func(s uintptr) { call(gtkFn.gtkLabelSetText, g.stepTitle, s) })
+
+	// rows are rebuilt (tasks have few steps; correctness beats diffing)
+	for _, w := range g.stepRows {
+		call(gtkFn.gtkListBoxRemove, g.stepList, w)
+	}
+	g.stepRows = nil
+	for _, st := range steps {
+		mark := "✓"
+		if !st.executed {
+			mark = "–"
+		}
+		text := fmt.Sprintf("  %s  %d. %s", mark, st.index, st.action)
+		withCStr(text, func(s uintptr) {
+			row := call(gtkFn.gtkLabelNew, s)
+			call(gtkFn.gtkWidgetSetHalign, row, gtkAlignStart)
+			call(gtkFn.gtkListBoxAppend, g.stepList, row)
+			g.stepRows = append(g.stepRows, row)
+		})
+	}
+	call(gtkFn.gtkWidgetSetVisible, g.stepBox, 1)
+}
+
 // appendLine writes one line into the transcript and scrolls down.
 func (g *GTKFrontend) appendLine(line string) {
 	var iter [24]uint64 // GtkTextIter by value; 24 words is ample headroom
 	iterAddr := uintptr(unsafe.Pointer(&iter[0]))
 	call(gtkFn.gtkTextBufferGetEndIter, g.buffer, iterAddr)
 	withCStr(line+"\n", func(s uintptr) {
-		call(gtkFn.gtkTextBufferInsert, g.buffer, iterAddr, s, uintptr(len(line)))
+		// len+1: the NUL-terminated string carries the newline — cutting
+		// it turned the whole transcript into one run-on line
+		call(gtkFn.gtkTextBufferInsert, g.buffer, iterAddr, s, uintptr(len(line)+1))
 	})
 	mark := call(gtkFn.gtkTextBufferGetInsert, g.buffer)
 	call(gtkFn.gtkTextViewScrollMarkOnscreen, g.view, mark)
@@ -418,7 +543,10 @@ func (g *GTKFrontend) cardClicked(id uint64, index int) {
 // the text answers it, otherwise it is a task (or a control command).
 func (g *GTKFrontend) entryActivated() {
 	text := goString(call(gtkFn.gtkEditableGetText, g.entry))
-	call(gtkFn.gtkEditableSetText, g.entry, 0)
+	// clear with an empty string, never NULL: gtk_editable_set_text is
+	// g_return_if_fail(text != NULL) and a NULL leaves the typed text
+	// in the entry (double submit) plus a Gtk-CRITICAL on stderr
+	withCStr("", func(s uintptr) { call(gtkFn.gtkEditableSetText, g.entry, s) })
 	if text == "" {
 		return
 	}

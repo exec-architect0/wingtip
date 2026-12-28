@@ -231,22 +231,28 @@ func (r *Router) speakLocked(line string) {
 	ctx, cancel := context.WithCancel(r.ctx)
 	r.speakCancel = cancel
 	done := ttsDone(make(chan struct{}))
-	r.t = &done
+	token := &done
+	r.t = token
 	lineCopy := line
 	go func() {
 		defer close(done)
 		_ = r.TTS.Speak(ctx, lineCopy)
-		r.afterSpeech()
+		r.finishUtterance(token)
 	}()
 }
 
-// afterSpeech runs when audio ends: hide the tooltip. A line that arrived
-// while the voice was busy was already shown silently and is not spoken
-// afterwards: routine speech that is late is stale, and replaying it
-// would keep the tooltip talking long after the model moved on.
-func (r *Router) afterSpeech() {
+// finishUtterance cleans up after one utterance ended — but only when it
+// is still the active one. A cancelled utterance's Speak returns
+// asynchronously; letting its old cleanup run anyway would hide the
+// successor's tooltip, clear busy, drop the successor's cancel handle
+// and discard its pending line while it is still talking (the
+// InterruptAndSay / barge-in path hits exactly this ordering).
+func (r *Router) finishUtterance(token *ttsDone) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.t != token {
+		return // a newer utterance, a stop or a duck owns the state now
+	}
 	if !r.hidden {
 		_ = r.Overlay.Hide()
 		r.hidden = true

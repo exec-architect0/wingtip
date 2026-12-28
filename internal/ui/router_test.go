@@ -367,3 +367,75 @@ func TestDuckCutsSpeechAndHoldsRoutineLines(t *testing.T) {
 		t.Fatalf("speech must resume after undock, got %v", tts.spoken())
 	}
 }
+
+// slowCancelTTS is the real-world TTS shape: Speak keeps hanging for a
+// moment AFTER its context is cancelled (a piper subprocess must die and
+// drain), so the stale utterance's cleanup races the successor's speech.
+type slowCancelTTS struct {
+	mu       sync.Mutex
+	said     []string
+	rel      []chan struct{}
+	released []bool
+}
+
+func (f *slowCancelTTS) Speak(ctx context.Context, text string) error {
+	f.mu.Lock()
+	f.said = append(f.said, text)
+	c := make(chan struct{})
+	f.rel = append(f.rel, c)
+	f.released = append(f.released, false)
+	f.mu.Unlock()
+	<-ctx.Done() // the utterance is cut…
+	<-c          // …but the teardown lingers a moment (subprocess drain)
+	return ctx.Err()
+}
+
+func (f *slowCancelTTS) release(i int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if i < len(f.rel) && !f.released[i] {
+		f.released[i] = true
+		close(f.rel[i])
+	}
+}
+
+// TestStaleUtteranceFinishKeepsSuccessorState pins the /D and barge-in
+// ordering: the cancelled utterance's Speak returns asynchronously, and
+// its cleanup must not hide the new line's tooltip, clear busy, or eat
+// the successor's cancel handle while it is still talking.
+func TestStaleUtteranceFinishKeepsSuccessorState(t *testing.T) {
+	tts := &slowCancelTTS{}
+	r, ov := newTestRouter(tts)
+
+	r.Say("first")
+	time.Sleep(50 * time.Millisecond) // let it become the active utterance
+	r.InterruptAndSay("second")
+	if ov.last() != "second" {
+		t.Fatalf("tooltip %q", ov.last())
+	}
+
+	// the FIRST utterance's Speak returns now, mid-second-speech
+	tts.release(0)
+	time.Sleep(150 * time.Millisecond)
+
+	if !r.Busy() {
+		t.Fatal("busy cleared by the stale utterance's cleanup")
+	}
+	if r.Hidden() {
+		t.Fatal("tooltip hidden by the stale utterance's cleanup")
+	}
+	if got := r.Displayed(); got != "second" {
+		t.Fatalf("displayed %q, want the successor's line", got)
+	}
+
+	// the successor must still be cancellable
+	r.StopSpeaking()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && r.Busy() {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if r.Busy() {
+		t.Fatal("the successor lost its cancel handle")
+	}
+	tts.release(1)
+}
