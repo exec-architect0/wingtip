@@ -38,6 +38,7 @@ type Overlay struct {
 	x, y     int
 	visible  bool
 	unmapped bool // Hide unmaps; the next Show must wait for configure
+	closed   bool // the compositor closed the layer surface: terminal
 
 	configure chan struct{} // one slot per configure event
 
@@ -71,8 +72,13 @@ func NewOverlay(c *Client) (*Overlay, error) {
 			_ = c.Conn().Request(o.surface, surfaceCommit)
 			signal(o.configure)
 		case layerSurfaceEvClosed:
+			// "Further changes to the surface will be ignored. The
+			// client should destroy the resource" — mark it terminal:
+			// committing into a closed surface is a protocol error on
+			// wlroots and kills the whole client
 			o.mu.Lock()
 			o.visible = false
+			o.closed = true
 			o.mu.Unlock()
 		}
 	})
@@ -104,12 +110,21 @@ func (o *Overlay) Show(text string, x, y int) error {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 
+	if o.closed {
+		return fmt.Errorf("wayland: the compositor closed the tooltip surface (output reconfigured?) — tooltip disabled")
+	}
 	if o.unmapped {
-		// after Hide's unmap the layer surface must be re-mapped the
-		// documented way: wait for the compositor's fresh configure
-		// (acked + committed by the handler) before attaching again
+		// the remap procedure the XML prescribes: commit WITHOUT a
+		// buffer, then wait for the fresh configure. Compositors send
+		// configure in response to commits — waiting without one
+		// deadlocks with o.mu held, taking the whole agent with it.
+		// A stale configure from before the unmap is drained first.
+		_ = o.client.Conn().Request(o.surface, surfaceAttach, ObjectRef(0), int32(0), int32(0))
+		_ = o.client.Conn().Request(o.surface, surfaceCommit)
 		select {
 		case <-o.configure:
+		case <-time.After(3 * time.Second):
+			return fmt.Errorf("wayland: layer surface never reconfigured")
 		case <-o.client.Conn().Dead():
 			return fmt.Errorf("wayland: layer surface never reconfigured: %w", o.client.Conn().LastError())
 		}
@@ -205,6 +220,12 @@ func (o *Overlay) Hide() error {
 	_ = o.client.Conn().Request(o.surface, surfaceAttach, ObjectRef(0), int32(0), int32(0))
 	if err := o.client.Conn().Request(o.surface, surfaceCommit); err != nil {
 		return err
+	}
+	// drain a configure that raced in before the unmap: Show's remap
+	// wait must see a FRESH one
+	select {
+	case <-o.configure:
+	default:
 	}
 	o.visible = false
 	o.unmapped = true

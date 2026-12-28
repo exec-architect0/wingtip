@@ -205,6 +205,12 @@ func (c Config) Save() error {
 		return err
 	}
 	tmp = nil // renamed: nothing to clean up
+	// flush the directory entry too: on power loss the rename itself
+	// must survive, or the new api_key silently never existed
+	if d, err := os.Open(filepath.Dir(p)); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
 	return nil
 }
 

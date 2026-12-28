@@ -1,3 +1,47 @@
+## [0.2.5] — 2026-12-29
+
+The hardening release: a repo-wide error-handling pass, then a four-way audit whose findings were all fixed and verified — including two HIGH shell-gate bypasses, an X11 authentication break, a nil-signal crash path, and the AEC's silent-disengagement root cause.
+
+### Fixed — security (shell gate)
+- **GNU long-option abbreviations defeated every denylist policy**: `sort --comp=cat file` ran an arbitrary program, `sort --o=out` wrote files, `file --comp` wrote magic.mgc, `journalctl --rot/--syn/--vacuum-s=` mutated the journal — all classified Auto (each proven live against the real binaries). Denylists now match GNU abbreviation semantics: the option part before `=` is matched as a prefix of the dangerous name.
+- **A credential path glued to a short option bypassed the secret check**: `file -f/home/x/.ssh/id_rsa` printed the private key (proven live). Path suffixes inside short-option tokens are now checked hop by hop like any other path.
+
+### Fixed — X11
+- **Connect could not authenticate**: the timeout dial bypassed xgb's cookie lookup entirely, so every xauth-protected session (ssh -X, startx, Xwayland -auth) was refused — CI's `-ac` Xvfb masked it. The cookie is now looked up exactly like xgb's dial path (honoring `$XAUTHORITY`, matching family/address/display) and handed over via `NewConnNetWithCookieHex`; malformed screen suffixes are rejected like xgb; the requested screen is honored.
+- **XTEST injection failures are no longer silent**: every synthetic click/key discarded its error, so a click that never landed looked like a broken agent. The actor records the first failure and every input method returns it; failed injections no longer arm the takeover grace window either.
+- RandR resizes no longer brick capture: root geometry is re-read before every capture (a mode change used to make every GetImage a BadMatch forever, with clicks mapped into stale coordinates).
+- The tooltip refuses 24-bpp-scanned depth-24 roots (3-byte pixmaps would shear), and a failed SHM grow no longer leaves a dangling mapping that the next Show writes through.
+- `\n` in /T text types Enter (U+000A is XK_Clear — multi-line typing used to fail the whole Type); `"a+ctrl"` no longer drops the key; one poller per pointer monitor.
+
+### Fixed — Wayland
+- The startup deadline now covers the bind round trip too (a compositor answering the registry sync then going silent used to wedge connect forever).
+- ext-copy: the frame destroy no longer fires for an object the compositor has never seen (a failed pool allocation once escalated to a lost connection), and each capture runs on a fresh session — from the second frame on, the protocol lets a compositor wait for content changes indefinitely, so a static screen used to wedge every /W, settle and pre-click capture.
+- The layer-shell tooltip tracks the compositor's `closed` event (committing into a closed surface is a protocol error), remaps after Hide with the spec's bufferless-commit-and-wait (previously it waited without committing — a deadlock holding the agent's lock), drains stale configures, and bounds the wait.
+- Wire writes are complete-or-fail, corrupt non-aligned sizes are rejected immediately, and `wl_display.error` closes the connection so waiters see `Dead()` at once.
+
+### Fixed — portal
+- **Restore tokens are validated the way the real portal validates them** (UUID *or* the base64-ish tokens current GNOME/KDE actually issue): accepting only UUIDs had silently disabled consent persistence on every modern desktop — the dialog re-appeared each run.
+- The owner watch is a single process-wide drain (a channel per Actor leaked a goroutine per bus name change once it filled), cannot nil-deref when the bus dies, and pending sessions are released on every failure path (the portal used to keep a live session object per failed attempt until exit).
+- The relative-motion fallback for input-only sessions clamps like the compositor (an unclamped virtual pointer accumulated a permanent offset) and re-seeds per session.
+- Input-only recovery is skipped where it cannot help: on compositors whose only capture source is the portal, wingtip reports the real failure instead of settling for a session that would leave it blind.
+- A denied consent dialog is announced when the uinput fallback takes over (it used to route around the denial silently).
+
+### Fixed — voice
+- **The AEC's silent disengagement, root-caused**: the reference is tapped before the player's stdin pipe, whose 64 KiB default capacity is ~1.5 s of audio — on any fast machine synthesis runs that far ahead of the speaker, past the AEC's 600 ms lag window, so cancellation never engaged and barge-in interrupted the agent on its own speech. The pipe is now capped at 16 KiB (~370 ms) via `F_SETPIPE_SZ`, keeping the reference inside the window; the estimator itself stays exactly as tested.
+- A dead mic (device unplugged, PipePipe restart) logs and reaps instead of ending voice silently; voice-model downloads are bounded, atomic (.part + rename) and no longer treat a truncated model as complete; the managed server's `/props` probe uses a 10 s client and treats "could not verify" as a failure (a port-stealing non-llama server used to pass silently).
+
+### Fixed — engine & plumbing
+- The pre-click staleness check re-checks barge-in/stop after its capture and cancels the click when the check itself fails (it used to proceed unverified, silently).
+- retryOrFail keeps per-source strike counters (a flaky capture no longer eats the model's strikes) and records the third strike in the transcript.
+- Startup grammar verification is bounded at 30 s (a hung endpoint used to wedge `wingtip run`); agent-loop errors are logged instead of discarded; task-memory write failures are logged; config saves fsync the directory; `wingtip ""` no longer panics; the takeover monitor's Close unblocks its relay; `doctor --consent` closes its sessions, checks the pointer bit before claiming "input works", and reports both failure causes.
+- Doctor no longer prints ✓ input when no probe ran and /dev/uinput is dead, and a failed portal probe now outranks the directory stat that used to print "available" next to it.
+
+### Added — test rigor (the point of this release)
+- The real-portal harness runs SEVEN scenarios (full, slow 3 s dialog, deny, backend crash mid-Start with recovery, failed source selection, no ScreenCast, core killed mid-flow) with per-scenario truthful portal configs, deterministic name-release cleanup between scenarios, a bounded crash babysitter, and exactly one retry when — and only when — the upstream core itself segfaults (Ubuntu's optimized build does; the identical deb runs clean locally).
+- failsel/nosc now assert the stream-less degradation they exist to pin, the crash-recovery click targets a non-center point (a center click's relative delta is (0,0) and proved nothing), corekill must fail in under 2 s, and the stub logs the options it receives (persist_mode/restore_token finally have wire-level coverage).
+- **CI now runs the live-weston wire test** (the test that would have caught the original swapped-header bug never ran in CI before) and a second X11 geometry.
+- Input-only sessions click via relative `NotifyPointerMotion` deltas (the core rejects absolute motion without a stream).
+
 ## [0.2.4] — 2026-12-28
 
 The real-portal release. `wingtip doctor` said "input ✓ portal RemoteDesktop" while the actual run failed with "portal RemoteDesktop unavailable" on the same machine — because doctor never talked to the portal at all, and neither did any test: the in-process mock mirrored the client's assumptions instead of the portal's behavior. Fixed by testing against the REAL xdg-desktop-portal: the daemon now runs in CI with a stub backend, and that one harness found six production bugs in the portal client, every one of them invisible to the mock and to spec-reading.

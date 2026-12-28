@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"golang.org/x/sys/unix"
 	"io"
 	"os"
 	"os/exec"
@@ -348,12 +349,23 @@ func (p *PiperTTS) Speak(ctx context.Context, text string) error {
 	// stream the raw samples through the tap (echo reference) into the
 	// player
 	play := exec.CommandContext(ctx, "sh", "-c", player)
-	playIn, err := play.StdinPipe()
+	// The AEC reference is tapped as samples are written here. The
+	// kernel default pipe capacity is 64 KiB = ~1.5 s of 22 kHz s16le:
+	// on a fast machine piper fills it instantly and the tap then runs
+	// ~1.5 s AHEAD of the speaker — past the AEC's lag window, so
+	// cancellation silently never engaged. Capping the pipe to 16 KiB
+	// (~370 ms) throttles synthesis to near-realtime and keeps the
+	// reference inside the window.
+	playRd, playWr, err := os.Pipe()
 	if err != nil {
 		_ = cmd.Process.Kill()
 		return err
 	}
+	_, _ = unix.FcntlInt(playRd.Fd(), unix.F_SETPIPE_SZ, 16384) // best effort
+	play.Stdin = playRd
+	playIn := io.WriteCloser(playWr)
 	if err := play.Start(); err != nil {
+		_ = playWr.Close()
 		_ = cmd.Process.Kill()
 		return fmt.Errorf("player: %w", err)
 	}

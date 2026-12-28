@@ -1,20 +1,31 @@
-// Command stub-backend is a minimal xdg-desktop-portal IMPL backend
-// used by TestRealPortalSession: it owns the bus name
+// Command stub-backend is a configurable xdg-desktop-portal IMPL
+// backend used by TestRealPortalSession. It owns the bus name
 // org.freedesktop.impl.portal.desktop.wingtiptest and implements the
-// RemoteDesktop and ScreenCast impl interfaces with INSTANT,
-// auto-approving responses — the worst case for a portal client's
-// request-path prediction, because the frontend Response signal can
-// race the client's method reply (exactly what a restore-token fast
-// path does on real desktops).
+// RemoteDesktop (+ScreenCast) impl interfaces against the REAL
+// xdg-desktop-portal core.
 //
-// It is run by scripts/run-real-portal-test.sh together with the REAL
-// xdg-desktop-portal core; the two together exercise the actual wire
-// behavior the in-process mock cannot prove.
+// WINGTIP_STUB_MODE selects the scenario — because a backend that only
+// answers instantly and happily can never expose the failure modes of
+// real desktop portals:
+//
+//	instant    method returns immediately (the fast path)
+//	slow       Start answers after 3s — a real consent dialog takes time,
+//	           and the response then lands long AFTER the method reply
+//	deny       Start answers response=1 — the user refused the dialog
+//	crash      the FIRST Start kills the backend mid-call (the real-world
+//	           "Remote peer disconnected": a portal backend dying), later
+//	           Starts answer instantly; the harness restarts the process
+//	failsel    ScreenCast SelectSources answers response=1 — the
+//	           combined session degrades to input-only
+//	nosc       ScreenCast is not exported at all (RemoteDesktop-only portal)
+//
+// WINGTIP_STUB_STATE points at the crash-once marker file.
 package main
 
 import (
-	"encoding/json"
+	"fmt"
 	"os"
+	"time"
 
 	"github.com/godbus/dbus/v5"
 )
@@ -26,20 +37,44 @@ const (
 	ifaceSC = "org.freedesktop.impl.portal.ScreenCast"
 )
 
+func mode() string {
+	m := os.Getenv("WINGTIP_STUB_MODE")
+	if m == "" {
+		return "instant"
+	}
+	return m
+}
+
+func statePath() string { return os.Getenv("WINGTIP_STUB_STATE") }
+
+func crashedOnce() bool {
+	_, err := os.Stat(statePath())
+	return err == nil
+}
+
+func markCrashed() {
+	if p := statePath(); p != "" {
+		_ = os.WriteFile(p, []byte("1"), 0o644)
+	}
+}
+
 // logger records every call the core forwarded, with its options, so
-// tests can assert what the portal actually delivered to the backend.
+// the harness can trigger on them (and tests can assert what the
+// portal actually delivered to the backend).
 type logger struct{ f *os.File }
 
 func (l *logger) record(event string, opts map[string]dbus.Variant) {
 	if l.f == nil {
 		return
 	}
-	m := map[string]any{"event": event}
+	// one compact JSON line per event INCLUDING the options: the
+	// harness asserts persist_mode/restore_token reach the backend
+	// ("consent asked once" finally has wire-level coverage)
+	line := `{"event":"` + event + `"`
 	for k, v := range opts {
-		m[k] = v.Value()
+		line += `,"` + k + `":` + fmt.Sprintf("%v", v.Value())
 	}
-	b, _ := json.Marshal(m)
-	l.f.Write(append(b, '\n'))
+	_, _ = l.f.WriteString(line + "}\n")
 }
 
 // rdStub implements org.freedesktop.impl.portal.RemoteDesktop.
@@ -52,15 +87,49 @@ func (s *rdStub) CreateSession(handle, session dbus.ObjectPath, appID string, op
 
 func (s *rdStub) SelectDevices(handle, session dbus.ObjectPath, appID string, opts map[string]dbus.Variant) (uint32, map[string]dbus.Variant, *dbus.Error) {
 	s.log.record("rd_select_devices", opts)
-	// instant approval — no dialog, method-return only
+	if mode() == "corekill" {
+		// hold the answer so the harness's killer (triggered by this
+		// very event) can take the CORE down while the client has a
+		// response pending — deterministically, not by racing a 10ms
+		// flow with a 50ms poll
+		time.Sleep(500 * time.Millisecond)
+	}
 	return 0, map[string]dbus.Variant{}, nil
 }
 
 func (s *rdStub) Start(handle, session dbus.ObjectPath, appID, parentWindow string, opts map[string]dbus.Variant) (uint32, map[string]dbus.Variant, *dbus.Error) {
 	s.log.record("rd_start", opts)
-	// a real combined-session backend (KDE, GNOME) returns devices AND
-	// streams from the RemoteDesktop Start: the core forwards only this
-	// call, never the ScreenCast one
+	switch mode() {
+	case "slow":
+		// a real dialog takes seconds: answer asynchronously, long
+		// after the frontend method reply reached the client
+		time.Sleep(3 * time.Second)
+	case "deny":
+		return 1, map[string]dbus.Variant{}, nil // user refused
+	case "crash":
+		if !crashedOnce() {
+			// the real-world portal-backend crash: die mid-call. The
+			// core reports "interaction ended unexpectedly" (code 2);
+			// the harness restarts this process for the retry.
+			markCrashed()
+			go func() {
+				time.Sleep(100 * time.Millisecond)
+				os.Exit(1)
+			}()
+			select {} // never answer
+		}
+	}
+	// failsel, nosc and the crash-recovery session must be genuinely
+	// STREAM-LESS so the scenarios pin the input-only degradation
+	// instead of vacuously passing through the streamed path
+	switch mode() {
+	case "failsel", "nosc", "crash":
+		return 0, map[string]dbus.Variant{
+			"devices":       dbus.MakeVariant(uint32(7)),
+			"restore_token": dbus.MakeVariant("12345678-1234-1234-1234-123456789abc"),
+		}, nil
+	}
+	// combined-session Start: devices AND streams, like KDE/GNOME
 	stream := streamEntry{
 		Node: 1,
 		Props: map[string]dbus.Variant{
@@ -118,6 +187,14 @@ func (s *scStub) CreateSession(handle, session dbus.ObjectPath, appID string, op
 
 func (s *scStub) SelectSources(handle, session dbus.ObjectPath, appID string, opts map[string]dbus.Variant) (uint32, map[string]dbus.Variant, *dbus.Error) {
 	s.log.record("sc_select_sources", opts)
+	if mode() == "failsel" {
+		return 1, map[string]dbus.Variant{}, nil // source selection refused
+	}
+	return 0, map[string]dbus.Variant{}, nil
+}
+
+func (s *scStub) Start(handle, session dbus.ObjectPath, appID, parentWindow string, opts map[string]dbus.Variant) (uint32, map[string]dbus.Variant, *dbus.Error) {
+	s.log.record("sc_start", opts)
 	return 0, map[string]dbus.Variant{}, nil
 }
 
@@ -130,27 +207,8 @@ type streamEntry struct {
 	Props map[string]dbus.Variant
 }
 
-func (s *scStub) Start(handle, session dbus.ObjectPath, appID, parentWindow string, opts map[string]dbus.Variant) (uint32, map[string]dbus.Variant, *dbus.Error) {
-	s.log.record("sc_start", opts)
-	// one 800x600 stream at (0,0), a(ua{sv}) exactly like real backends
-	stream := streamEntry{
-		Node: 1,
-		Props: map[string]dbus.Variant{
-			"position":        dbus.MakeVariant(xy{0, 0}),
-			"size":            dbus.MakeVariant(xy{800, 600}),
-			"source_type":     dbus.MakeVariant(uint32(1)), // monitor
-			"pipewire-serial": dbus.MakeVariant(uint64(42)),
-		},
-	}
-	return 0, map[string]dbus.Variant{
-		"streams":       dbus.MakeVariant([]streamEntry{stream}),
-		"restore_token": dbus.MakeVariant("12345678-1234-1234-1234-123456789abc"),
-	}, nil
-}
-
-// props answers org.freedesktop.DBus.Properties for the impl
-// interfaces: the core creates its backend proxies WITHOUT
-// DO_NOT_LOAD_PROPERTIES and reads the interface "version".
+// props answers org.freedesktop.DBus.Properties: the core reads the
+// interface "version" when creating its backend proxies.
 type props struct{}
 
 func (p *props) Get(iface, prop string) (dbus.Variant, *dbus.Error) {
@@ -189,9 +247,11 @@ func main() {
 		os.Stderr.WriteString("stub-backend: export RemoteDesktop: " + err.Error() + "\n")
 		os.Exit(1)
 	}
-	if err := conn.Export(&scStub{log: l}, objPath, ifaceSC); err != nil {
-		os.Stderr.WriteString("stub-backend: export ScreenCast: " + err.Error() + "\n")
-		os.Exit(1)
+	if mode() != "nosc" {
+		if err := conn.Export(&scStub{log: l}, objPath, ifaceSC); err != nil {
+			os.Stderr.WriteString("stub-backend: export ScreenCast: " + err.Error() + "\n")
+			os.Exit(1)
+		}
 	}
 	p := &props{}
 	_ = conn.Export(p, objPath, "org.freedesktop.DBus.Properties")

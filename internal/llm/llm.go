@@ -193,7 +193,13 @@ func (c *Client) Complete(ctx context.Context, req Request) (Response, error) {
 		wr.StreamOptions = nil
 		text, usage, err = c.doStream(ctx, wr)
 	}
-	return Response{Text: text, Usage: usage}, err
+	if err != nil {
+		// the endpoint is the first thing to check (wrong base_url, a
+		// server that died, a proxy) — an error without it sends the
+		// user hunting
+		return Response{}, fmt.Errorf("model server %s: %w", c.BaseURL, err)
+	}
+	return Response{Text: text, Usage: usage}, nil
 }
 
 func (c *Client) wireRequest(req Request) wireRequest {

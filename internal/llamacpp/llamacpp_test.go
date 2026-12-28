@@ -461,7 +461,10 @@ func TestCheckModel(t *testing.T) {
 		{`{"model_path":"` + mine + `"}`, mine, true},
 		{`{"model_path":"/elsewhere/m.gguf"}`, mine, false},
 		{`{"total_slots":1}`, mine, true}, // no model_path: nothing to compare
-		{`not json`, mine, true},
+		// "could not verify" is NOT "verified": a probe that answers
+		// garbage (a non-llama server that stole the port) must fail
+		// startup loudly — it once passed silently
+		{`not json`, mine, false},
 	} {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			_, _ = io.WriteString(w, tc.props)

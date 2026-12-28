@@ -220,8 +220,21 @@ func (c *Conn) Request(obj uint32, opcode uint16, args ...any) error {
 	}
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	_, err = c.sock.Write(msg)
-	return err
+	// a partial write would corrupt the stream — libwayland queues and
+	// retries; so does writeAll
+	return writeAll(c.sock, msg)
+}
+
+// writeAll writes every byte or fails.
+func writeAll(w io.Writer, b []byte) error {
+	for len(b) > 0 {
+		n, err := w.Write(b)
+		if err != nil {
+			return err
+		}
+		b = b[n:]
+	}
+	return nil
 }
 
 // RequestFD sends a request carrying file descriptors (SCM_RIGHTS).
@@ -236,8 +249,17 @@ func (c *Conn) RequestFD(obj uint32, opcode uint16, args ...any) error {
 	}
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	_, _, err = c.sock.WriteMsgUnix(msg, oob, nil)
-	return err
+	for len(msg) > 0 {
+		n, oobn, err := c.sock.WriteMsgUnix(msg, oob, nil)
+		if err != nil {
+			return err
+		}
+		msg = msg[n:]
+		if oobn > 0 {
+			oob = nil // descriptors are sent with the first byte
+		}
+	}
+	return nil
 }
 
 func marshal(obj uint32, opcode uint16, args []any) (msg []byte, fds []int, err error) {
@@ -290,6 +312,9 @@ func (c *Conn) onDisplayEvent(opcode uint16, r *Reader, _ []*os.File) {
 		code := r.Uint32()
 		msg := r.String()
 		c.setError(fmt.Errorf("compositor error on object %d (code %d): %s", obj, code, msg))
+		// the compositor hangs up after posting an error; close our
+		// side too so waiters see Dead() immediately
+		c.Close()
 	case displayEvDeleteID:
 		c.Unregister(r.Uint32())
 	}
@@ -308,7 +333,9 @@ func (c *Conn) ReadEvent() error {
 	// size counts the 8-byte header and is always a multiple of 4 ≥ 8;
 	// anything else means the stream is corrupt. Once, the swapped
 	// decode read a real opcode as the size and crashed makeslice here.
-	if size < 8 {
+	if size < 8 || size%4 != 0 {
+		// sizes are always header-aligned multiples of 4; anything
+		// else means the stream is corrupt NOW, not a few messages later
 		return fmt.Errorf("wayland: corrupt message header: size %d, object %d, opcode %d", size, objID, opcode)
 	}
 	body := make([]byte, size-8)

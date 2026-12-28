@@ -312,6 +312,21 @@ func (g *GTKFrontend) Ask(ctx context.Context, question string, options []string
 func (g *GTKFrontend) stage(p *prompt) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if g.staged != nil {
+		// the superseded prompt's Confirm would hang to its 2-minute
+		// timeout and its byID entry never got deleted: unblock it
+		// (nil channels never select — the default covers them) and
+		// drop it now
+		select {
+		case g.staged.boolCh <- false:
+		default:
+		}
+		select {
+		case g.staged.intCh <- -1:
+		default:
+		}
+		delete(g.byID, g.staged.id)
+	}
 	g.nextID++
 	p.id = g.nextID
 	g.byID[p.id] = p

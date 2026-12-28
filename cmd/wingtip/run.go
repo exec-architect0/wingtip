@@ -49,12 +49,22 @@ func runAgent(ctx context.Context, args []string) error {
 	}
 
 	// 3. backends by session
+	runErr := error(nil)
 	switch sess.Type {
 	case platform.SessionX11:
-		return runX11(ctx, c, client)
+		runErr = runX11(ctx, c, client)
 	default:
-		return runWayland(ctx, c, client)
+		runErr = runWayland(ctx, c, client)
 	}
+	// a managed llama-server that died mid-run shows up as a pile of
+	// connection errors — say what actually happened (its stderr was
+	// already streamed to the terminal at startup)
+	if runErr != nil && server != nil {
+		if exited, xerr := server.Exited(); exited {
+			return fmt.Errorf("%w\n(the managed llama-server exited: %v — its stderr was printed at startup)", runErr, xerr)
+		}
+	}
+	return runErr
 }
 
 func runX11(ctx context.Context, c config.Config, client *llm.Client) error {
@@ -71,7 +81,8 @@ func runX11(ctx context.Context, c config.Config, client *llm.Client) error {
 	}
 	overlay, err := x11.NewOverlay(conn)
 	if err != nil {
-		overlay = nil // tooltip unavailable: degrade gracefully
+		fmt.Fprintf(os.Stderr, "wingtip: tooltip unavailable on this display (continuing without it): %v\n", err)
+		overlay = nil // tooltip unavailable: degrade gracefully — but say so
 	}
 
 	ag, _, fe := buildAgent(ctx, c, client, capturer, actor, overlay, x11CursorOf(conn))
@@ -184,7 +195,9 @@ func registerOutcomeRecorder(ag *agent.Agent, dirs memory.Dirs) {
 				if objective == "" {
 					objective = td.Summary // older publishers carry no objective
 				}
-				_ = memory.RecordOutcome(dirs, objective, td.Summary)
+				if merr := memory.RecordOutcome(dirs, objective, td.Summary); merr != nil {
+					fmt.Fprintf(os.Stderr, "wingtip: could not record task memory: %v\n", merr)
+				}
 			}
 		}
 		_ = cancel
@@ -194,7 +207,11 @@ func registerOutcomeRecorder(ag *agent.Agent, dirs memory.Dirs) {
 // serveLoop runs the agent behind the selected front end. With the
 // GUI the terminal stays free for stderr; the terminal chat owns stdin.
 func serveLoop(ctx context.Context, ag *agent.Agent, fe frontEnd) error {
-	go func() { _ = ag.Run(ctx) }()
+	go func() {
+		if err := ag.Run(ctx); err != nil {
+			fmt.Fprintf(os.Stderr, "wingtip: agent loop: %v\n", err)
+		}
+	}()
 	return fe.Serve(ctx, ag)
 }
 
@@ -401,9 +418,13 @@ func startVoice(ctx context.Context, c config.Config, ag *agent.Agent, tts ui.TT
 		mic.Close()
 	}()
 	go func() {
+		defer mic.Close() // reap the recorder subprocess when its stream dies
 		for {
 			frame, err := mic.ReadFrame()
 			if err != nil {
+				// a dead mic (device unplugged, PipeWire restart) used
+				// to end voice SILENTLY for the rest of the session
+				fmt.Fprintf(os.Stderr, "wingtip: voice input ended: %v\n", err)
 				return
 			}
 			bar.Feed(ctx, aec.Cancel(nil, frame))

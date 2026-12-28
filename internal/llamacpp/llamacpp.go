@@ -442,6 +442,19 @@ type Server struct {
 	exitErr error
 }
 
+// Exited reports whether the managed llama-server process has died, and
+// why. A server that dies mid-task surfaces as generic connection
+// errors from the model client; callers use this to say what actually
+// happened.
+func (s *Server) Exited() (bool, error) {
+	select {
+	case <-s.done:
+		return true, s.exitErr
+	default:
+		return false, nil
+	}
+}
+
 // Start launches llama-server on a free port and health-polls it.
 func Start(s Spec, model ModelFiles) (*Server, error) {
 	bin := ServerBin()
@@ -537,18 +550,25 @@ func (s *Server) waitHealthy(timeout time.Duration) error {
 
 // checkModel refuses a port that is already served by another
 // llama-server: /props names the loaded model, and it must be ours.
+// propsClient is a short-deadline client: /props must answer in
+// seconds, and the 30-minute download client once let a hanging probe
+// block startup for half an hour.
+var propsClient = &http.Client{Timeout: 10 * time.Second}
+
 func (s *Server) checkModel(model string) error {
 	url := fmt.Sprintf("http://127.0.0.1:%d/props", s.Port)
-	resp, err := httpClient.Get(url)
+	resp, err := propsClient.Get(url)
 	if err != nil {
-		return nil
+		// "could not verify" is NOT "verified": a non-llama server that
+		// stole the picked port must fail startup loudly, not pass
+		return fmt.Errorf("llama-server health probe failed on port %d: %w", s.Port, err)
 	}
 	defer resp.Body.Close()
 	var props struct {
 		ModelPath string `json:"model_path"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, maxMarkerBytes)).Decode(&props); err != nil {
-		return nil
+		return fmt.Errorf("llama-server health probe on port %d returned no props: %w", s.Port, err)
 	}
 	if props.ModelPath != "" && !sameFile(props.ModelPath, model) {
 		return fmt.Errorf("port %d is served by another llama-server (model %s)", s.Port, props.ModelPath)

@@ -698,6 +698,9 @@ func promptTokens(t *taskState, since, reported int) int {
 func (a *Agent) retryOrFail(retries *int, what, msg string, t *taskState) bool {
 	*retries++
 	if *retries >= 3 {
+		// the final strike belongs in the transcript too — it was only
+		// ever spoken, leaving the model's history without the cause
+		t.appendUser(llm.UserText(fmt.Sprintf("[system: %s failed 3 times (%s); stopping]", what, msg)))
 		return true
 	}
 	a.deps.Speaker.SayUrgent(fmt.Sprintf("[retrying: %s error]", what))
@@ -727,9 +730,23 @@ func (a *Agent) dispatch(ctx context.Context, t *taskState, act *protocol.Action
 	// against the frame the model actually saw
 	if preClickAction(act) && t.lastImage != nil {
 		fresh, err := a.deps.Capture.Capture(ctx)
-		if err == nil && a.staleTarget(t, act, fresh) {
+		if err != nil {
+			// the staleness check could not run: never click blind —
+			// proceeding here once executed an unverifiable click with
+			// no transcript trace
+			t.appendUser(llm.UserText(fmt.Sprintf("[wingtip: pre-click check failed (%s); the click was cancelled; a fresh frame follows]", err)))
+			broadcast(false)
+			return false
+		}
+		if a.staleTarget(t, act, fresh) {
 			a.deps.Speaker.SayUrgent("[target moved — re-looking]")
 			t.appendUser(llm.UserText("[wingtip: the target area changed while you were generating; the click was cancelled; a fresh frame follows]"))
+			broadcast(false)
+			return false
+		}
+		// a barge-in or stop that landed during the capture must still
+		// cancel the click — the dispatch gate above ran before it
+		if ctx.Err() != nil || a.holdGeneration() != gen {
 			broadcast(false)
 			return false
 		}

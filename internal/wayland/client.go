@@ -211,7 +211,7 @@ func (c *Client) init() error {
 	if err := c.roundTripCtx(ctx); err != nil {
 		return err
 	}
-	return c.bindCore()
+	return c.bindCoreCtx(ctx)
 }
 
 // roundTrip syncs with the compositor and waits for the callback, so all
@@ -299,6 +299,16 @@ func (c *Client) HasInterface(iface string) bool {
 
 // bindCore binds the objects wingtip uses; optional ones are remembered,
 // absent ones are skipped (the doctor explains).
+// bindCoreCtx is bindCore under the init deadline: a compositor that
+// answers the registry sync and then goes silent while still holding
+// the socket must not wedge startup at the bind round trip either.
+func (c *Client) bindCoreCtx(ctx context.Context) error {
+	if err := c.bindCore(); err != nil {
+		return err
+	}
+	return c.roundTripCtx(ctx)
+}
+
 func (c *Client) bindCore() error {
 	type binding struct {
 		iface string
@@ -408,8 +418,8 @@ func (c *Client) bindCore() error {
 	// falls back to the portal, doctor reports what is missing
 	// the output binds above trigger geometry/mode/scale events; one
 	// more round trip makes OutputSize reliable as soon as
-	// ConnectClient returns
-	return c.roundTrip()
+	// ConnectClient returns (bindCoreCtx runs it under the deadline)
+	return nil
 }
 
 // EnsureCaptureSource lazily creates the ext_image_capture_source_v1
@@ -429,13 +439,22 @@ func (c *Client) EnsureCaptureSource() (uint32, error) {
 	if len(outputs) == 0 {
 		return 0, fmt.Errorf("wayland: no wl_output to capture")
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.srcID != 0 {
+		return c.srcID, nil
+	}
+	if mgrID == 0 {
+		return 0, fmt.Errorf("wayland: ext_output_image_capture_source_manager_v1 not advertised")
+	}
+	if len(c.outputIDs) == 0 {
+		return 0, fmt.Errorf("wayland: no wl_output to capture")
+	}
 	id := c.conn.NewID()
-	if err := c.conn.Request(mgrID, 0 /* create_source */, ObjectRef(id), ObjectRef(outputs[0])); err != nil {
+	if err := c.conn.Request(mgrID, 0 /* create_source */, ObjectRef(id), ObjectRef(c.outputIDs[0])); err != nil {
 		return 0, err
 	}
-	c.mu.Lock()
 	c.srcID = id
-	c.mu.Unlock()
 	return id, nil
 }
 

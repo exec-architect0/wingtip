@@ -38,8 +38,11 @@ func runWayland(ctx context.Context, c config.Config, client *llm.Client) error 
 	defer wl.Close()
 
 	// input first: the portal session serves capture too (a combined
-	// RemoteDesktop+ScreenCast session grants input and one consent)
-	actor, streamSize, err := waylandInput(wl)
+	// RemoteDesktop+ScreenCast session grants input and one consent).
+	// On compositors without capture protocols the portal is ALSO the
+	// only capture source — an input-only session is useless there.
+	needsPortalCapture := !wl.HasScreencopy() && !wl.HasExtCopy()
+	actor, streamSize, err := waylandInput(wl, needsPortalCapture)
 	if err != nil {
 		return err
 	}
@@ -69,7 +72,8 @@ func runWayland(ctx context.Context, c config.Config, client *llm.Client) error 
 	var overlay ui.Overlay
 	ov, err := wayland.NewOverlay(wl)
 	if err != nil {
-		overlay = nil // graceful: no tooltip on this compositor
+		fmt.Fprintf(os.Stderr, "wingtip: tooltip unavailable on this compositor (continuing without it): %v\n", err)
+		overlay = nil // graceful: no tooltip on this compositor — but say so
 	} else {
 		overlay = ov
 	}
@@ -142,14 +146,44 @@ func runWayland(ctx context.Context, c config.Config, client *llm.Client) error 
 
 // waylandInput prefers the portal RemoteDesktop session; uinput is the
 // fallback where permitted.
-func waylandInput(wl *wayland.Client) (agent.Actor, [2]int, error) {
+func waylandInput(wl *wayland.Client, captureNeedsPortal bool) (agent.Actor, [2]int, error) {
 	var portalErr error
 	if p, err := portal.Connect(); err == nil {
 		devices, err := p.StartSession()
-		if err != nil {
-			// fall through to uinput — but hand the portal
-			// connection back first: it must not leak for the
-			// lifetime of the process
+		if err != nil && portal.IsRetryableFailure(err) && !captureNeedsPortal {
+			// a full combined session can die mid-flow on real desktops
+			// (the backend crashing at Start shows up as "Remote peer
+			// disconnected" or "interaction ended unexpectedly"). The
+			// portal is bus-activated: a fresh connection gets a fresh
+			// instance, and the minimal input-only flow is the shape
+			// every backend supports — with capture coming from the
+			// compositor protocols, input-only is fully functional.
+			portalErr = err
+			p.Close()
+			if p2, err2 := portal.Connect(); err2 == nil {
+				if devices2, serr := p2.StartSessionInputOnly(); serr == nil && devices2&(portal.DevicePointer) != 0 {
+					return portalActor(p2, wl)
+				} else if serr != nil {
+					portalErr = fmt.Errorf("full session: %v; input-only retry: %v", err, serr)
+				} else {
+					portalErr = fmt.Errorf("full session: %v; input-only retry granted no pointer device (devices=%d)", err, devices2)
+				}
+				p2.Close()
+			} else {
+				portalErr = fmt.Errorf("full session: %v; reconnect: %v", err, err2)
+			}
+		} else if err != nil && portal.IsRetryableFailure(err) && captureNeedsPortal {
+			// capture on this compositor can ONLY come from the portal
+			// (no screencopy, no ext-image-copy): an input-only session
+			// would leave wingtip without eyes, so do not settle for it
+			p.Close()
+			return nil, [2]int{}, fmt.Errorf("portal session failed and this compositor needs the portal for capture: %v (re-run wingtip for a fresh consent attempt)", err)
+		} else if err != nil {
+			// a denial or a non-retryable failure: report it, do not
+			// spam another consent dialog
+			if portal.IsUserDenial(err) {
+				fmt.Fprintf(os.Stderr, "wingtip: the portal consent dialog was denied — falling back to uinput if available\n")
+			}
 			portalErr = err
 			p.Close()
 		} else if devices&(portal.DevicePointer) != 0 {
@@ -197,6 +231,23 @@ func waylandInput(wl *wayland.Client) (agent.Actor, [2]int, error) {
 		return nil, [2]int{}, fmt.Errorf("no Wayland input backend: portal RemoteDesktop failed: %v; and /dev/uinput is not writable (see `wingtip doctor`)", portalErr)
 	}
 	return nil, [2]int{}, fmt.Errorf("no Wayland input backend: portal RemoteDesktop unavailable and /dev/uinput not writable (see `wingtip doctor`)")
+}
+
+// portalActor wires a started portal session as the input actor: the
+// coordinate space is the session's stream when it has one, else the
+// compositor's output geometry, else the one canvas every desktop has.
+func portalActor(p *portal.Actor, wl *wayland.Client) (agent.Actor, [2]int, error) {
+	w, h, ok := 0, 0, false
+	if ss := p.Streams(); len(ss) > 0 && ss[0].W > 0 && ss[0].H > 0 {
+		w, h, ok = ss[0].W, ss[0].H, true
+	} else if ow, oh, oOK := wl.OutputSize(); oOK {
+		w, h, ok = ow, oh, true
+	}
+	if !ok {
+		w, h = 1920, 1080
+	}
+	p.SetStreamSize(w, h)
+	return p, [2]int{w, h}, nil
 }
 
 // uinputActor adapts the uinput device to agent.Actor (normalized coords).

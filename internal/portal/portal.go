@@ -6,6 +6,7 @@ package portal
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -65,6 +66,29 @@ type Actor struct {
 	session dbus.ObjectPath
 	streams []Stream
 	streamW int // logical stream size (set from capture geometry/scale)
+
+	// ownerLost fires when the portal bus name loses its owner: the
+	// portal process died, and any pending Response will NEVER arrive
+	// (the bus-activated replacement owns a fresh /request tree) —
+	// without this, every portal crash hung the client for the full
+	// request timeout.
+	ownerLost <-chan struct{}
+
+	// pendingSession: a CreateSession that has not reached Start yet —
+	// Close() must release it too or the portal keeps a live session
+	// object per failed attempt until process exit
+	pendingSession dbus.ObjectPath
+
+	// ScreenCast availability (checked once, mu-guarded)
+	castChecked bool
+	castOK      bool
+
+	// virtual pointer position for RELATIVE motion (input-only sessions
+	// have no stream, so the core rejects every absolute coordinate:
+	// check_position requires the point to fall inside a stream). The
+	// position is seeded at the logical center and moved by deltas.
+	vx, vy  float64
+	haveV   bool
 	streamH int
 }
 
@@ -104,6 +128,27 @@ func declineHint(code uint32) string {
 	}
 }
 
+// isValidPortalToken mirrors the REAL portal's restore-token validator:
+// it accepts generated UUIDs AND xdp_generate_token's [A-Za-z0-9_]
+// tokens (xdp_is_valid_token) — current GNOME/KDE issue the latter, and
+// accepting only UUIDs silently disabled consent persistence on every
+// modern desktop (the dialog re-appeared on each run).
+func isValidPortalToken(tok string) bool {
+	if tok == "" || len(tok) > 64 {
+		return false
+	}
+	if isUUIDToken(tok) {
+		return true
+	}
+	for i := 0; i < len(tok); i++ {
+		c := tok[i]
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
 func isUUIDToken(tok string) bool {
 	if len(tok) != 36 {
 		return false
@@ -124,7 +169,7 @@ func isUUIDToken(tok string) bool {
 }
 
 func saveToken(tok string) {
-	if !isUUIDToken(tok) {
+	if !isValidPortalToken(tok) {
 		return // a malformed token is worse than none
 	}
 	p := tokenPath()
@@ -150,7 +195,60 @@ func Connect() (*Actor, error) {
 	if err := obj.Call("org.freedesktop.DBus.Peer.Ping", 0).Err; err != nil {
 		return nil, fmt.Errorf("portal: %s unreachable: %w", portalBusName, err)
 	}
-	return &Actor{conn: conn, streamW: 1920, streamH: 1080}, nil
+	// a bus-activated portal owns its name a beat BEFORE it exports its
+	// interfaces: a client that proceeds on the ping alone dies on
+	// "No such interface" — exactly what happened to the crash-recovery
+	// path when the restarted core was still coming up. Wait (bounded)
+	// until the RemoteDesktop interface is actually served.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := conn.Object(portalBusName, portalPath).GetProperty(ifaceRemote + ".version"); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			return nil, fmt.Errorf("portal: %s is up but never exported RemoteDesktop", portalBusName)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return &Actor{conn: conn, streamW: 1920, streamH: 1080, ownerLost: watchPortalOwner(conn)}, nil
+}
+
+// watchPortalOwner installs ONE process-wide NameOwnerChanged watch on
+// the shared session bus: a channel per Actor (plus a match rule each)
+// leaked a goroutine per bus name change once the channel filled —
+// the shared singleton drains forever and never needs removal.
+var (
+	ownerOnce   sync.Once
+	ownerLostCh chan struct{}
+)
+
+func watchPortalOwner(conn *dbus.Conn) <-chan struct{} {
+	ownerOnce.Do(func() {
+		ownerLostCh = make(chan struct{}, 1)
+		ch := make(chan *dbus.Signal, 256)
+		_ = conn.AddMatchSignal(
+			dbus.WithMatchInterface("org.freedesktop.DBus"),
+			dbus.WithMatchMember("NameOwnerChanged"),
+		)
+		conn.Signal(ch)
+		go func() {
+			for sig := range ch { // closed when the bus connection dies
+				if sig == nil || len(sig.Body) != 3 {
+					continue
+				}
+				if name, _ := sig.Body[0].(string); name != portalBusName {
+					continue
+				}
+				if newOwner, _ := sig.Body[2].(string); newOwner == "" {
+					select {
+					case ownerLostCh <- struct{}{}:
+					default:
+					}
+				}
+			}
+		}()
+	})
+	return ownerLostCh
 }
 
 // SetStreamSize records the stream's logical size used to map normalized
@@ -171,7 +269,7 @@ func (a *Actor) StartSession() (uint32, error) {
 	// a restore token the portal no longer honors (rotated, expired,
 	// or from a different desktop) must not wedge every future run:
 	// discard it and start fresh, asking for consent once more
-	if tok := savedToken(); tok != "" && isUUIDToken(tok) && strings.Contains(err.Error(), "token") {
+	if tok := savedToken(); tok != "" && isValidPortalToken(tok) && strings.Contains(err.Error(), "token") {
 		clearToken()
 		return a.startSession("")
 	}
@@ -214,23 +312,32 @@ func (a *Actor) startSession(restore string) (uint32, error) {
 	if restore != "" {
 		devOpts["restore_token"] = dbus.MakeVariant(restore)
 	}
+	a.mu.Lock()
+	a.pendingSession = session // Close()/closePending() can release it from here on
+	a.mu.Unlock()
 	if _, err := a.requestOn(session, ifaceRemote+".SelectDevices", devOpts); err != nil {
+		a.closePending()
 		return 0, err
 	}
 
 	// 3. ScreenCast.SelectSources on the same session (combined flow;
-	// persist_mode=2 so consent is granted once, not re-asked)
-	opts := map[string]dbus.Variant{
-		"types":        dbus.MakeVariant(uint32(1)), // monitor
-		"multiple":     dbus.MakeVariant(false),
-		"persist_mode": dbus.MakeVariant(uint32(2)),
-	}
-	if restore != "" {
-		opts["restore_token"] = dbus.MakeVariant(restore)
-	}
-	if _, err := a.requestOn(session, ifaceCast+".SelectSources", opts); err != nil {
-		// RemoteDesktop-only flows (input without capture) stay usable
-		_ = err
+	// persist_mode=2 so consent is granted once, not re-asked). Only
+	// when the portal actually exports the ScreenCast interface — a
+	// RemoteDesktop-only portal must not be poked with ScreenCast
+	// calls (a real 1.21 core segfaulted in that path).
+	if a.castAvailable() {
+		opts := map[string]dbus.Variant{
+			"types":        dbus.MakeVariant(uint32(1)), // monitor
+			"multiple":     dbus.MakeVariant(false),
+			"persist_mode": dbus.MakeVariant(uint32(2)),
+		}
+		if restore != "" {
+			opts["restore_token"] = dbus.MakeVariant(restore)
+		}
+		if _, err := a.requestOn(session, ifaceCast+".SelectSources", opts); err != nil {
+			// RemoteDesktop-only flows (input without capture) stay usable
+			_ = err
+		}
 	}
 
 	// 4. Start — returns devices (+ streams for combined sessions); the
@@ -239,11 +346,14 @@ func (a *Actor) startSession(restore string) (uint32, error) {
 	// session path)
 	startRes, err := a.requestAt(portalPath, ifaceRemote+".Start", map[string]dbus.Variant{}, session, "")
 	if err != nil {
+		a.closePending()
 		return 0, err
 	}
 
 	a.mu.Lock()
 	a.session = session
+	a.pendingSession = ""
+	a.haveV = false // new session: the virtual pointer re-seeds on next use
 	a.streams = parseStreams(startRes["streams"])
 	// the coordinate space for Notify* absolute positions is the
 	// session's real stream geometry — seed it from the Start results
@@ -257,6 +367,75 @@ func (a *Actor) startSession(restore string) (uint32, error) {
 	if tok, ok := startRes["restore_token"].Value().(string); ok && tok != "" {
 		saveToken(tok)
 	}
+	devices, _ := startRes["devices"].Value().(uint32)
+	return devices, nil
+}
+
+// castAvailable reports whether the portal exports the ScreenCast
+// interface, checked once per Actor (the interface set does not change
+// while a portal lives). A portal without ScreenCast is a legitimate
+// configuration — RemoteDesktop input plus compositor-protocol capture
+// — and must not receive ScreenCast calls.
+func (a *Actor) castAvailable() bool {
+	a.mu.Lock()
+	if a.castChecked {
+		a.mu.Unlock()
+		return a.castOK
+	}
+	a.mu.Unlock()
+	// reading the interface's version property is the availability
+	// probe libportal-style clients use
+	_, err := a.conn.Object(portalBusName, portalPath).GetProperty(ifaceCast + ".version")
+	ok := err == nil
+	a.mu.Lock()
+	a.castChecked, a.castOK = true, ok
+	a.mu.Unlock()
+	return ok
+}
+
+// StartSessionInputOnly runs the MINIMAL RemoteDesktop flow:
+// CreateSession + SelectDevices(types) + Start — no ScreenCast
+// combination, no persistence options. This is the v1 shape every
+// portal backend supports, and it is the recovery path when a full
+// combined session dies mid-flow: the portal is bus-activated, so a
+// fresh connection gets a fresh instance, and an input-only session
+// with compositor-protocol capture (screencopy / ext-image-copy) is a
+// fully functional configuration — streams are optional on Wayland.
+func (a *Actor) StartSessionInputOnly() (uint32, error) {
+	results, err := a.request(ifaceRemote+".CreateSession", map[string]dbus.Variant{
+		"session_handle_token": dbus.MakeVariant("wingtip_session_" + a.nextToken()),
+	})
+	if err != nil {
+		return 0, err
+	}
+	var session dbus.ObjectPath
+	switch v := results["session_handle"].Value().(type) {
+	case dbus.ObjectPath:
+		session = v
+	case string:
+		session = dbus.ObjectPath(v)
+	default:
+		return 0, fmt.Errorf("portal: CreateSession returned no session_handle")
+	}
+	a.mu.Lock()
+	a.pendingSession = session
+	a.mu.Unlock()
+	if _, err := a.requestOn(session, ifaceRemote+".SelectDevices", map[string]dbus.Variant{
+		"types": dbus.MakeVariant(uint32(DeviceKeyboard | DevicePointer)),
+	}); err != nil {
+		a.closePending()
+		return 0, err
+	}
+	startRes, err := a.requestAt(portalPath, ifaceRemote+".Start", map[string]dbus.Variant{}, session, "")
+	if err != nil {
+		return 0, err
+	}
+	a.mu.Lock()
+	a.session = session
+	a.pendingSession = ""
+	a.haveV = false
+	a.streams = nil
+	a.mu.Unlock()
 	devices, _ := startRes["devices"].Value().(uint32)
 	return devices, nil
 }
@@ -363,7 +542,13 @@ func (a *Actor) ProbeSession() error {
 	default:
 		return fmt.Errorf("portal: CreateSession returned no session_handle")
 	}
-	return a.conn.Object(portalBusName, session).Call("org.freedesktop.portal.Session.Close", 0).Err
+	if err := a.conn.Object(portalBusName, session).Call("org.freedesktop.portal.Session.Close", 0).Err; err != nil {
+		return err
+	}
+	a.mu.Lock()
+	a.pendingSession = ""
+	a.mu.Unlock()
+	return nil
 }
 
 // Session returns the session handle ("" before StartSession).
@@ -379,10 +564,26 @@ func (a *Actor) Session() dbus.ObjectPath {
 func (a *Actor) Close() {
 	a.mu.Lock()
 	session := a.session
-	a.session = ""
+	pending := a.pendingSession
+	a.session, a.pendingSession = "", ""
 	a.mu.Unlock()
 	if session != "" {
 		_ = a.conn.Object(portalBusName, session).Call("org.freedesktop.portal.Session.Close", 0).Err
+	}
+	if pending != "" && pending != session {
+		_ = a.conn.Object(portalBusName, pending).Call("org.freedesktop.portal.Session.Close", 0).Err
+	}
+}
+
+// closePending releases a session that was created but never started —
+// the portal would keep it alive until process exit otherwise.
+func (a *Actor) closePending() {
+	a.mu.Lock()
+	pending := a.pendingSession
+	a.pendingSession = ""
+	a.mu.Unlock()
+	if pending != "" {
+		_ = a.conn.Object(portalBusName, pending).Call("org.freedesktop.portal.Session.Close", 0).Err
 	}
 }
 
@@ -412,6 +613,47 @@ func (a *Actor) request(method string, options map[string]dbus.Variant) (map[str
 // argument, per the portal interface spec.
 func (a *Actor) requestOn(session dbus.ObjectPath, method string, options map[string]dbus.Variant) (map[string]dbus.Variant, error) {
 	return a.requestAt(portalPath, method, options, session)
+}
+
+// requestTimeout bounds each portal request's wait for the Response
+// signal. 120s covers the slowest consent dialog; tests shrink it.
+var requestTimeout = 120 * time.Second
+
+// DeclinedError is a portal Response with a non-zero code: the portal
+// answered the request with a refusal instead of a result.
+type DeclinedError struct {
+	Code   uint32
+	Method string
+}
+
+func (e *DeclinedError) Error() string {
+	return fmt.Sprintf("portal: request declined (%d)%s", e.Code, declineHint(e.Code))
+}
+
+// IsUserDenial reports whether the error is the user actively refusing
+// the consent dialog (code 1). Retrying a denial would only spam
+// another dialog, so callers must not.
+func IsUserDenial(err error) bool {
+	var d *DeclinedError
+	return errors.As(err, &d) && d.Code == 1
+}
+
+// IsRetryableFailure reports whether a StartSession failure is worth
+// one clean retry: the interaction broke without the user saying no
+// (backend crash → code 2) or the portal connection died mid-call.
+// Both are exactly what a crashed xdg-desktop-portal looks like — and
+// the portal is bus-activated, so a fresh connection gets a fresh
+// instance.
+func IsRetryableFailure(err error) bool {
+	if IsUserDenial(err) {
+		return false
+	}
+	var d *DeclinedError
+	if errors.As(err, &d) {
+		return true // code 2 and any other non-denial code
+	}
+	// transport failures: dead peer, closed connection, timeouts
+	return true
 }
 
 // requestAt runs one portal round trip.
@@ -444,13 +686,16 @@ func (a *Actor) requestAt(dest dbus.ObjectPath, method string, options map[strin
 	// a bare time.After would hold its timer (and the response
 	// goroutine's frame) alive for the full two minutes of every
 	// successful request too
-	deadline := time.NewTimer(120 * time.Second)
+	deadline := time.NewTimer(requestTimeout)
 	defer deadline.Stop()
 	for {
 		select {
 		case sig, ok := <-ch:
 			if !ok {
-				continue
+				// godbus closes signal channels when the connection
+				// dies; `continue` here once hot-spun until the full
+				// deadline after a portal crash
+				return nil, fmt.Errorf("portal: connection lost waiting for %s", method)
 			}
 			if sig.Name != ifaceRequest+".Response" {
 				continue
@@ -466,15 +711,22 @@ func (a *Actor) requestAt(dest dbus.ObjectPath, method string, options map[strin
 				return nil, fmt.Errorf("portal: malformed response code")
 			}
 			if code != 0 {
-				return nil, fmt.Errorf("portal: request declined (%d)%s", code, declineHint(code))
+				return nil, &DeclinedError{Code: code, Method: method}
 			}
 			results, ok := sig.Body[1].(map[string]dbus.Variant)
 			if !ok {
 				return nil, fmt.Errorf("portal: malformed results")
 			}
 			return results, nil
+		case <-a.ownerLost:
+			// the portal bus name lost its owner mid-request: the
+			// process died, and the Response we are waiting for can
+			// never arrive now (this also covers the bus dying: the
+			// watch goroutine's channel closes, and a closed channel
+			// fires immediately — no nil-signal deref is possible)
+			return nil, fmt.Errorf("portal: portal process died while waiting for %s", method)
 		case <-deadline.C:
-			return nil, fmt.Errorf("portal: response timeout")
+			return nil, fmt.Errorf("portal: response timeout waiting for %s", method)
 		}
 	}
 }
@@ -542,11 +794,7 @@ func (a *Actor) streamID() uint32 {
 
 // Click moves and clicks at normalized (x, y).
 func (a *Actor) Click(x, y int) error {
-	a.mu.Lock()
-	w, h := a.streamW, a.streamH
-	a.mu.Unlock()
-	stream := a.streamID()
-	if err := a.notify("NotifyPointerMotionAbsolute", stream, a.normToLogical(x, w), a.normToLogical(y, h)); err != nil {
+	if err := a.moveTo(x, y); err != nil {
 		return err
 	}
 	time.Sleep(15 * time.Millisecond)
@@ -566,13 +814,50 @@ func (a *Actor) DoubleClick(x, y int) error {
 	return a.Click(x, y)
 }
 
-// RightClick right-clicks at normalized (x, y).
-func (a *Actor) RightClick(x, y int) error {
+// moveTo drives the pointer to normalized (x, y): absolute motion when
+// the session has a stream, relative deltas when it does not (an
+// input-only session has no stream geometry, and the core rejects
+// absolute coordinates that fall outside a stream — "Invalid
+// position"). Relative deltas are applied to a virtual position seeded
+// at the logical center.
+func (a *Actor) moveTo(x, y int) error {
 	a.mu.Lock()
 	w, h := a.streamW, a.streamH
+	inputOnly := len(a.streams) == 0
 	a.mu.Unlock()
-	stream := a.streamID()
-	if err := a.notify("NotifyPointerMotionAbsolute", stream, a.normToLogical(x, w), a.normToLogical(y, h)); err != nil {
+	if !inputOnly {
+		return a.notify("NotifyPointerMotionAbsolute", a.streamID(), a.normToLogical(x, w), a.normToLogical(y, h))
+	}
+	tx := float64(x) * float64(w) / 1000
+	ty := float64(y) * float64(h) / 1000
+	// clamp like the compositor does: the real pointer stops at the
+	// screen edge, and an unclamped virtual position accumulates a
+	// permanent offset from every clamped move
+	if tx < 0 {
+		tx = 0
+	} else if tx > float64(w) {
+		tx = float64(w)
+	}
+	if ty < 0 {
+		ty = 0
+	} else if ty > float64(h) {
+		ty = float64(h)
+	}
+	a.mu.Lock()
+	if !a.haveV {
+		a.vx = float64(w) / 2
+		a.vy = float64(h) / 2
+		a.haveV = true
+	}
+	dx, dy := tx-a.vx, ty-a.vy
+	a.vx, a.vy = tx, ty
+	a.mu.Unlock()
+	return a.notify("NotifyPointerMotion", dx, dy)
+}
+
+// RightClick right-clicks at normalized (x, y).
+func (a *Actor) RightClick(x, y int) error {
+	if err := a.moveTo(x, y); err != nil {
 		return err
 	}
 	time.Sleep(15 * time.Millisecond)
@@ -585,19 +870,12 @@ func (a *Actor) RightClick(x, y int) error {
 
 // Move hovers the pointer.
 func (a *Actor) Move(x, y int) error {
-	a.mu.Lock()
-	w, h := a.streamW, a.streamH
-	a.mu.Unlock()
-	return a.notify("NotifyPointerMotionAbsolute", a.streamID(), a.normToLogical(x, w), a.normToLogical(y, h))
+	return a.moveTo(x, y)
 }
 
 // Drag presses, moves and releases.
 func (a *Actor) Drag(x1, y1, x2, y2 int) error {
-	a.mu.Lock()
-	w, h := a.streamW, a.streamH
-	a.mu.Unlock()
-	stream := a.streamID()
-	if err := a.notify("NotifyPointerMotionAbsolute", stream, a.normToLogical(x1, w), a.normToLogical(y1, h)); err != nil {
+	if err := a.moveTo(x1, y1); err != nil {
 		return err
 	}
 	if err := a.notify("NotifyPointerButton", int32(0x110), uint32(1)); err != nil {
@@ -607,7 +885,7 @@ func (a *Actor) Drag(x1, y1, x2, y2 int) error {
 	for i := 1; i <= steps; i++ {
 		x := x1 + (x2-x1)*i/steps
 		y := y1 + (y2-y1)*i/steps
-		if err := a.notify("NotifyPointerMotionAbsolute", stream, a.normToLogical(x, w), a.normToLogical(y, h)); err != nil {
+		if err := a.moveTo(x, y); err != nil {
 			return err
 		}
 		time.Sleep(10 * time.Millisecond)

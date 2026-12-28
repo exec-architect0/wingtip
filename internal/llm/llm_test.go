@@ -3,6 +3,7 @@ package llm
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -219,9 +220,14 @@ func TestServerErrorSurfaces(t *testing.T) {
 	defer mock.Close()
 	c := &Client{BaseURL: mock.URL(), Model: "m"}
 	_, err := c.Complete(context.Background(), Request{Messages: []Message{UserText("hi")}})
-	se, ok := err.(StatusError)
-	if !ok || se.Code != 500 {
-		t.Fatalf("want StatusError 500, got %#v", err)
+	// Complete wraps every error with the endpoint — the status must
+	// still be reachable through the chain
+	var se StatusError
+	if !errors.As(err, &se) || se.Code != 500 {
+		t.Fatalf("want StatusError 500 through the wrap, got %#v", err)
+	}
+	if !strings.Contains(err.Error(), c.BaseURL) {
+		t.Fatalf("error must name the endpoint: %v", err)
 	}
 }
 

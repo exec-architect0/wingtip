@@ -347,10 +347,14 @@ func (e *ExtCopyCapturer) Capture(ctx context.Context) (*agent.Frame, error) {
 		}
 	})
 
-	// the protocol allows at most ONE live frame per session: every
-	// exit path from here on must destroy it, or the next create_frame
-	// raises duplicate_frame and kills the connection
-	frameAlive := true
+	// the protocol allows at most ONE live frame per session: after
+	// create_frame is SENT, every exit path must destroy it, or the
+	// next create_frame raises duplicate_frame and kills the
+	// connection. Before that request the compositor has never seen
+	// the object — destroying it then is itself a protocol error (a
+	// failed pool allocation once killed the whole connection this
+	// way), so the defer is armed only once create_frame is on the wire.
+	frameAlive := false
 	defer func() {
 		if frameAlive {
 			_ = conn.Request(frameID, frmDestroy)
@@ -386,6 +390,7 @@ func (e *ExtCopyCapturer) Capture(ctx context.Context) (*agent.Frame, error) {
 	if err := conn.Request(e.sess, sessCreateFrame, ObjectRef(frameID)); err != nil {
 		return nil, err
 	}
+	frameAlive = true
 	if err := conn.Request(frameID, frmAttachBuffer, ObjectRef(bufID)); err != nil {
 		return nil, err
 	}
@@ -410,6 +415,14 @@ func (e *ExtCopyCapturer) Capture(ctx context.Context) (*agent.Frame, error) {
 	_ = conn.Request(bufID, bufferDestroy)
 	bufAlive = false
 	img := argbToRGBA(e.pool.Data(), int(w), int(h), stride, false)
+	// destroy the session too: from its SECOND frame on, the protocol
+	// lets a compositor wait indefinitely for source content to change
+	// (damage-driven delivery) — a static screen would wedge every
+	// /W, settle and pre-click capture. A fresh session restores the
+	// "first frame must be delivered" contract per capture.
+	_ = conn.Request(e.sess, sessDestroy)
+	conn.Unregister(e.sess)
+	e.sess = 0
 	return &agent.Frame{Image: img, W: int(w), H: int(h), When: time.Now()}, nil
 }
 
