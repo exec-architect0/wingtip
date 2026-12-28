@@ -358,7 +358,13 @@ func (p *PiperTTS) Speak(ctx context.Context, text string) error {
 		return fmt.Errorf("player: %w", err)
 	}
 	go func() {
-		_ = copyPCM(playIn, wavOut, tap, rate)
+		// a broken pipe between piper and the player must not
+		// silently truncate the utterance: kill both sides so
+		// the Waits below surface the failure
+		if err := copyPCM(playIn, wavOut, tap, rate); err != nil {
+			_ = cmd.Process.Kill()
+			_ = play.Process.Kill()
+		}
 		_ = playIn.Close()
 	}()
 	errP := play.Wait()
@@ -401,7 +407,10 @@ func copyPCM(dst io.Writer, src io.Reader, tap func(pcm []int16, rate int), rate
 			}
 		}
 		if rerr != nil {
-			return nil
+			if rerr == io.EOF {
+				return nil // clean end of stream
+			}
+			return rerr // real read failure: surface it, do not swallow
 		}
 	}
 }
@@ -506,10 +515,12 @@ func pcmFromBytes(b []byte) []int16 {
 //     OnSpeechStart fires and the caller Holds the agent: no further
 //     actions run, but the model stream is not cancelled, so a false
 //     alarm costs nothing;
-//  2. STT confirms real human speech once the utterance closes —
-//     OnConfirmed fires and the caller Interrupts (aborting streams
-//     and timers) — or OnRejected fires and the hold is released: the
-//     held turn simply proceeds.
+//  2. STT confirms real human speech once the utterance closes — the
+//     pause that closes it is SilenceFrames consecutive unvoiced
+//     frames (a hangover, so inter-word gaps do not split a sentence
+//     into word-chunks) — OnConfirmed fires and the caller Interrupts
+//     (aborting streams and timers) — or OnRejected fires and the hold
+//     is released: the held turn simply proceeds.
 //
 // Every already-executed action is already in the agent transcript, so
 // nothing double-submits.
@@ -527,6 +538,11 @@ type BargeIn struct {
 
 	// HoldFrames is the voiced-frame run that triggers stage 1.
 	HoldFrames int
+	// SilenceFrames is the unvoiced-frame run that closes the
+	// utterance — the hangover. Inter-word gaps routinely dip
+	// unvoiced for one or two 30 ms frames; closing there fragmented
+	// every sentence into per-word STT confirmations.
+	SilenceFrames int
 	// MinSpeechFrames transcribes an utterance once it has at least
 	// this many voiced frames; MaxUtteranceFrames closes it even mid
 	// speech so a rambling user cannot grow the buffer forever.
@@ -537,6 +553,9 @@ type BargeIn struct {
 	buffer  []int16
 	voicedN int
 	heldN   int
+	silentN int
+	totalN  int
+	started bool
 	inUtter bool
 }
 
@@ -547,13 +566,15 @@ func NewBargeIn(stt STTEngine, onConfirmed func(string)) *BargeIn {
 		VAD:                NewVAD(),
 		OnConfirmed:        onConfirmed,
 		HoldFrames:         3,   // ~90 ms of speech → hold
+		SilenceFrames:      5,   // ~150 ms pause → the utterance ends
 		MinSpeechFrames:    8,   // ~240ms of speech → worth transcribing
 		MaxUtteranceFrames: 100, // ~3s per utterance
 	}
 }
 
 // Feed processes one mic frame AFTER echo cancellation. Returns true
-// when the VAD stage considers speech in progress.
+// when the VAD stage considers speech in progress (including the
+// hangover window that follows it).
 func (b *BargeIn) Feed(ctx context.Context, frame []int16) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -561,15 +582,19 @@ func (b *BargeIn) Feed(ctx context.Context, frame []int16) bool {
 	if voiced {
 		b.voicedN++
 		b.heldN++
+		b.silentN = 0
 		if !b.inUtter {
 			b.inUtter = true
 			b.buffer = nil
+			b.totalN = 0
 		}
 		b.buffer = append(b.buffer, frame...)
-		if b.heldN == b.HoldFrames && b.OnSpeechStart != nil {
+		b.totalN++
+		if b.heldN == b.HoldFrames && !b.started && b.OnSpeechStart != nil {
+			b.started = true // once per utterance, gaps included
 			b.OnSpeechStart()
 		}
-		if b.voicedN >= b.MaxUtteranceFrames {
+		if b.totalN >= b.MaxUtteranceFrames {
 			// spoken for the whole window: confirm what is buffered
 			// without waiting for the pause
 			b.confirm(ctx)
@@ -578,15 +603,24 @@ func (b *BargeIn) Feed(ctx context.Context, frame []int16) bool {
 		return true
 	}
 	b.heldN = 0
-	if b.inUtter {
-		if b.voicedN >= b.MinSpeechFrames {
-			b.confirm(ctx)
-		} else if b.OnRejected != nil {
-			// too short to transcribe after a stage-1 hold
-			b.OnRejected()
-		}
-		b.reset()
+	if !b.inUtter {
+		return false
 	}
+	// hangover: short pauses are part of the utterance, and only
+	// SilenceFrames consecutive unvoiced frames close it
+	b.silentN++
+	b.buffer = append(b.buffer, frame...)
+	b.totalN++
+	if b.silentN < b.SilenceFrames && b.totalN < b.MaxUtteranceFrames {
+		return true // speech in progress, pause tolerated
+	}
+	if b.voicedN >= b.MinSpeechFrames {
+		b.confirm(ctx)
+	} else if b.OnRejected != nil {
+		// too short to transcribe after a stage-1 hold
+		b.OnRejected()
+	}
+	b.reset()
 	return false
 }
 
@@ -594,6 +628,9 @@ func (b *BargeIn) reset() {
 	b.inUtter = false
 	b.voicedN = 0
 	b.heldN = 0
+	b.silentN = 0
+	b.totalN = 0
+	b.started = false
 	b.buffer = nil
 }
 
@@ -632,12 +669,14 @@ func writeTempWav(pcm []int16) (string, func(), error) {
 	}
 	name := f.Name()
 	cleanup := func() { _ = os.Remove(name) }
-	// WAV header for 16-bit mono 16k
+	// WAV header for 16-bit mono 16k: byte rate = rate × channels ×
+	// 2 = 32000, block align = channels × 2 = 2 (readers that check
+	// frame counts reject the old sample-rate-duplicated header)
 	dataLen := uint32(len(pcm) * 2)
 	hdr := []byte{
 		'R', 'I', 'F', 'F', 0, 0, 0, 0, 'W', 'A', 'V', 'E', 'f', 'm', 't', ' ',
-		16, 0, 0, 0, 1, 0, 1, 0, 0x80, 0x3e, 0, 0, 0x80, 0x3e, 0, 0,
-		1, 0, 16, 0, 'd', 'a', 't', 'a', 0, 0, 0, 0,
+		16, 0, 0, 0, 1, 0, 1, 0, 0x80, 0x3e, 0, 0, 0x00, 0x7d, 0, 0,
+		2, 0, 16, 0, 'd', 'a', 't', 'a', 0, 0, 0, 0,
 	}
 	le(hdr, 4, 36+dataLen)
 	le(hdr, 40, dataLen)

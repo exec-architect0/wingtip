@@ -3,6 +3,8 @@ package voice
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
+	"errors"
 	"io"
 	"math"
 	"os"
@@ -186,6 +188,7 @@ func TestBargeInTwoStage(t *testing.T) {
 		confirms <- text
 	})
 	b.MinSpeechFrames = 5
+	b.SilenceFrames = 1 // close on the first unvoiced frame (unit level)
 
 	ctx := context.Background()
 	// stage 1: VAD sees speech in progress
@@ -215,6 +218,7 @@ func TestBargeInShortNoiseNoConfirm(t *testing.T) {
 	confirms := make(chan string, 4)
 	b := NewBargeIn(stt, func(text string) { confirms <- text })
 	b.MinSpeechFrames = 5
+	b.SilenceFrames = 1
 	ctx := context.Background()
 	for i := 0; i < 3; i++ { // too short
 		b.Feed(ctx, mkFrame(5000))
@@ -233,6 +237,7 @@ func TestBargeInStage1HoldAndReject(t *testing.T) {
 	holds, rejects := 0, 0
 	b := NewBargeIn(stt, func(text string) { confirms <- text })
 	b.MinSpeechFrames = 5
+	b.SilenceFrames = 1
 	b.OnSpeechStart = func() { holds++ }
 	b.OnRejected = func() { rejects++ }
 	ctx := context.Background()
@@ -262,6 +267,7 @@ func TestBargeInEmptyTranscriptReleases(t *testing.T) {
 	rejected := make(chan struct{}, 4)
 	b := NewBargeIn(stt, func(text string) { confirms <- text })
 	b.MinSpeechFrames = 5
+	b.SilenceFrames = 1
 	b.OnRejected = func() { rejected <- struct{}{} }
 	ctx := context.Background()
 	for i := 0; i < 8; i++ {
@@ -303,6 +309,101 @@ func TestBargeInCapsLongUtterances(t *testing.T) {
 	}
 	if len(stt.got) != 1 || len(stt.got[0]) != 10*FrameLen {
 		t.Fatalf("transcribe got %d buffers of %d samples", len(stt.got), len(stt.got[0]))
+	}
+}
+
+// TestBargeInHangoverBridgesWordGaps pins the soft pause: one or two
+// unvoiced frames mid-speech are part of the utterance, only the full
+// SilenceFrames run closes it — so "hey wingtip … stop that" is ONE STT
+// confirmation, not per-word fragments.
+func TestBargeInHangoverBridgesWordGaps(t *testing.T) {
+	stt := &fakeSTT{text: "hey wingtip stop that"}
+	confirms := make(chan string, 4)
+	rejected := make(chan struct{}, 4)
+	b := NewBargeIn(stt, func(text string) { confirms <- text })
+	b.MinSpeechFrames = 5
+	b.OnRejected = func() { rejected <- struct{}{} }
+	ctx := context.Background()
+
+	for i := 0; i < 6; i++ {
+		b.Feed(ctx, mkFrame(5000))
+	}
+	// a two-frame inter-word gap must not close the utterance…
+	for i := 0; i < 2; i++ {
+		if !b.Feed(ctx, silence()) {
+			t.Fatalf("gap frame %d closed the utterance (no hangover)", i)
+		}
+	}
+	select {
+	case <-rejected:
+		t.Fatal("an inter-word gap must not reject the utterance")
+	default:
+	}
+	for i := 0; i < 4; i++ {
+		b.Feed(ctx, mkFrame(5000))
+	}
+	// …only the full SilenceFrames run does
+	for i := 0; i < b.SilenceFrames; i++ {
+		b.Feed(ctx, silence())
+	}
+	select {
+	case txt := <-confirms:
+		if txt != "hey wingtip stop that" {
+			t.Fatalf("confirmed %q", txt)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("utterance never confirmed after the full pause")
+	}
+	// one utterance: 6 voiced + 2 gap + 4 voiced frames, plus the
+	// SilenceFrames tail that closed it (the whole buffered window)
+	want := (6 + 2 + 4 + b.SilenceFrames) * FrameLen
+	if len(stt.got) != 1 || len(stt.got[0]) != want {
+		t.Fatalf("transcribe got %d buffers of %d samples, want 1 of %d", len(stt.got), len(stt.got[0]), want)
+	}
+}
+
+// TestCopyPCMReturnsReadErrors pins the error semantics: a broken read
+// must surface (the old copy returned nil for every read error).
+func TestCopyPCMReturnsReadErrors(t *testing.T) {
+	boom := errors.New("pipe broken")
+	src := io.MultiReader(strings.NewReader("\x01\x02\x03\x04"), errReader{boom})
+	var dst bytes.Buffer
+	err := copyPCM(&dst, src, nil, 16000)
+	if err == nil || !strings.Contains(err.Error(), "pipe broken") {
+		t.Fatalf("copyPCM err = %v, want the read error", err)
+	}
+	if dst.String() != "\x01\x02\x03\x04" {
+		t.Fatalf("written %q", dst.String())
+	}
+}
+
+type errReader struct{ err error }
+
+func (r errReader) Read([]byte) (int, error) { return 0, r.err }
+
+// TestTempWavHeader checks the canonical 16-bit mono 16k header: byte
+// rate 32000 and block align 2 (the old header repeated the sample rate
+// and claimed 1-byte blocks, breaking frame-count-validating readers).
+func TestTempWavHeader(t *testing.T) {
+	pcm := mkFrame(100)
+	path, cleanup, err := writeTempWav(pcm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(raw) < 44 {
+		t.Fatalf("file too short: %d", len(raw))
+	}
+	sampleRate := binary.LittleEndian.Uint32(raw[24:28])
+	byteRate := binary.LittleEndian.Uint32(raw[28:32])
+	blockAlign := binary.LittleEndian.Uint16(raw[32:34])
+	bits := binary.LittleEndian.Uint16(raw[34:36])
+	if sampleRate != 16000 || byteRate != 32000 || blockAlign != 2 || bits != 16 {
+		t.Fatalf("rate=%d byteRate=%d align=%d bits=%d", sampleRate, byteRate, blockAlign, bits)
 	}
 }
 

@@ -549,7 +549,14 @@ func (a *AEC) estimateDelay() {
 		if bestV/denom >= 0.2 {
 			switch {
 			case !a.lagOK:
+				// First confident lock: whatever the filter learned so far
+				// was learned against the lag-0 alignment, so its taps sit
+				// at the wrong offsets for the locked lag. Clear only the
+				// weights — keeping the adaptation state (power, cEX/cEE/cXX)
+				// lets NLMS re-converge immediately instead of restarting
+				// from a cold normalization.
 				a.lag, a.lagOK = lag, true
+				a.clearWeights()
 			case lag-a.lag > aecRealign || a.lag-lag > aecRealign:
 				a.lag = lag
 				a.resetFilter() // the learned path belongs to the old alignment
@@ -561,14 +568,21 @@ func (a *AEC) estimateDelay() {
 // resetFilter clears the adaptive path (used after a decisive delay
 // re-alignment).
 func (a *AEC) resetFilter() {
-	for _, w := range a.w {
-		clearC(w)
-	}
+	a.clearWeights()
 	clearF(a.power)
 	clearC(a.cEX)
 	clearF(a.cEE)
 	clearF(a.cXX)
 	a.xhist = nil
+}
+
+// clearWeights zeroes only the adaptive taps, keeping the adaptation
+// state (power estimate, cross-correlation accumulators): re-convergence
+// after a first-lag lock stays warm.
+func (a *AEC) clearWeights() {
+	for _, w := range a.w {
+		clearC(w)
+	}
 }
 
 func conjc(c complex128) complex128 { return complex(real(c), -imag(c)) }

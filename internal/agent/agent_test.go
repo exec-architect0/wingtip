@@ -914,8 +914,11 @@ func TestBargeInEndToEnd(t *testing.T) {
 	for i := 0; i < 5; i++ {
 		bar.Feed(ctx, toneFrame(5000))
 	}
-	// …and the pause closes the utterance → STT confirms → interrupt
-	bar.Feed(ctx, make([]int16, voice.FrameLen))
+	// …and the full soft pause closes the utterance → STT confirms →
+	// interrupt (the hangover bridges inter-word gaps before that)
+	for i := 0; i < bar.SilenceFrames; i++ {
+		bar.Feed(ctx, make([]int16, voice.FrameLen))
+	}
 
 	waitEvent(t, h.events, "task.done")
 	// the confirmed speech unducked the router before it interrupted,
