@@ -74,6 +74,24 @@ jobs:
       - name: mock-portal D-Bus tests
         run: dbus-run-session -- go test -count=1 -timeout 60s -v ./internal/portal/
 
+  e2e-real-portal:
+    name: portal flow against the REAL xdg-desktop-portal
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with: { go-version: '1.27' }
+      # the in-process mock mirrors the client's assumptions; only the
+      # real portal core proves the actual wire contract (mandatory
+      # session_handle_token, string-typed session_handle, the real
+      # request-path layout, instant responses racing the method reply,
+      # restore-token validation). This job exists because every one of
+      # those divergences once passed the mock and failed real desktops.
+      - name: install the real portal + a session bus
+        run: sudo apt-get update && sudo apt-get install -y xdg-desktop-portal dbus
+      - name: full portal flow against the real portal core
+        run: dbus-run-session -- scripts/run-real-portal-test.sh
+
   desktop:
     name: desktop build (portal capture + GTK chat)
     runs-on: ubuntu-latest

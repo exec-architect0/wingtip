@@ -1,3 +1,25 @@
+## [0.2.4] — 2026-12-28
+
+The real-portal release. `wingtip doctor` said "input ✓ portal RemoteDesktop" while the actual run failed with "portal RemoteDesktop unavailable" on the same machine — because doctor never talked to the portal at all, and neither did any test: the in-process mock mirrored the client's assumptions instead of the portal's behavior. Fixed by testing against the REAL xdg-desktop-portal: the daemon now runs in CI with a stub backend, and that one harness found six production bugs in the portal client, every one of them invisible to the mock and to spec-reading.
+
+### Fixed — portal client (all found by the new real-portal harness)
+- **`session_handle_token` was missing from CreateSession** — the real portal core requires it (`xdp-session.c`: "Missing token") and answers the very first call with an error. This was the exact failure behind "no Wayland input backend: portal RemoteDesktop unavailable": no consent dialog ever appeared because the session was refused before it.
+- **`session_handle` arrives as a plain string, not an object-path variant** (`g_variant_new_string` in remote-desktop.c) — the strict decode always failed against the real core.
+- **The predicted request path used `_` where the real core uses `/`** (`/request/<sender>/<token>`, xdp-request.c): the prediction never matched, so wingtip only received responses slower than its own method reply — instant responses (SelectDevices on KDE records without a dialog; any restore-token fast path) were dropped and hung until the 120s timeout.
+- **Request tokens were per-Actor, not per-process**: a second session collided with the first's claimed paths, the core renamed the request with an unpredictable suffix, and the same hang followed.
+- **The input coordinate space defaulted to 1920x1080 until a caller called SetStreamSize**: on any other stream geometry the core rejected every click with "Invalid position". The actor now seeds itself from the session's real stream results.
+- **Restore tokens were persisted and re-sent without validation**: the real core validates them as UUIDs, so one malformed token from a misbehaving backend wedged every future session at the first call. Tokens are UUID-checked on save, and a portal that rejects a stale token now gets one clean retry without it (self-healing) instead of a permanent failure.
+- Decline codes read like diagnoses now ("the consent dialog was denied or dismissed"), and `waylandInput`'s final error carries the actual portal failure instead of collapsing everything into "unavailable".
+
+### Fixed — doctor stops guessing
+- The Wayland `input` row was hardcoded ✓ and the "xdg-desktop-portal available" row was a filesystem stat of `/usr/share/xdg-desktop-portal`. Doctor now runs a real side-effect-free CreateSession + Session.Close round trip against the actual portal (no consent dialog involved) and reports the outcome — ✓ only when it genuinely works, ✗ with the real error and a fix when it does not.
+- Fix lines are printed only under failing checks (✓ rows no longer carry a "fix:" that made passing checks look broken).
+
+### Added
+- **CI now runs the real xdg-desktop-portal** (`e2e-real-portal` job): a stub impl backend that responds INSTANTLY — the worst case for request-path prediction, exactly what a restore-token fast path does on real desktops — drives the full flow: CreateSession, SelectDevices with persistence options, SelectSources, combined Start with devices+streams, coordinate mapping, Notify* delivery, restore-token persistence across sessions, probe round trip, and session teardown. Every divergence found here is one the mock could never see.
+- `Actor.ProbeSession()`: the side-effect-free round trip that powers doctor.
+- `scripts/run-real-portal-test.sh`: runs the same harness locally with a system or extracted portal.
+
 ## [0.2.3] — 2026-12-28
 
 The wire-format release: a panic on real compositors led to the discovery that the Wayland wire encoder had size and opcode swapped — and behind it, a whole family of client-vs-mock misunderstandings that only ever met each other. Fixed against libwayland itself, and now tested against a real headless weston.

@@ -19,6 +19,7 @@ import (
 	"github.com/exec-architect0/wingtip/internal/llamacpp"
 	"github.com/exec-architect0/wingtip/internal/llm"
 	"github.com/exec-architect0/wingtip/internal/platform"
+	"github.com/exec-architect0/wingtip/internal/portal"
 	"github.com/exec-architect0/wingtip/internal/ui"
 	"github.com/exec-architect0/wingtip/internal/update"
 	"github.com/exec-architect0/wingtip/internal/version"
@@ -143,6 +144,23 @@ func cmdDoctor(args []string) error {
 		probe = appendProbe(probe, "stt_engine", "sherpa-onnx parakeet")
 	}
 	probe = appendProbe(probe, "chat", ui.ChatBackend())
+	// the one honest portal probe: a real, side-effect-free
+	// CreateSession + Session.Close round trip through the actual
+	// xdg-desktop-portal — no consent dialog involved. A filesystem
+	// stat or a bus ping cannot tell "installed" from "works", and
+	// doctor once reported ✓ while the run failed.
+	if sess.Type == platform.SessionWayland {
+		if p, err := portal.Connect(); err == nil {
+			if err := p.ProbeSession(); err == nil {
+				probe = appendProbe(probe, "portal_probe", "ok")
+			} else {
+				probe = appendProbe(probe, "portal_probe", "fail: "+err.Error())
+			}
+			p.Close()
+		} else {
+			probe = appendProbe(probe, "portal_probe", "fail: "+err.Error())
+		}
+	}
 	checks := platform.Doctor(sess, probe)
 	checks = append(checks, grammarCheck(ctx))
 	fmt.Print(platform.RenderDoctor(checks))

@@ -143,12 +143,14 @@ func runWayland(ctx context.Context, c config.Config, client *llm.Client) error 
 // waylandInput prefers the portal RemoteDesktop session; uinput is the
 // fallback where permitted.
 func waylandInput(wl *wayland.Client) (agent.Actor, [2]int, error) {
+	var portalErr error
 	if p, err := portal.Connect(); err == nil {
 		devices, err := p.StartSession()
 		if err != nil {
 			// fall through to uinput — but hand the portal
 			// connection back first: it must not leak for the
 			// lifetime of the process
+			portalErr = err
 			p.Close()
 		} else if devices&(portal.DevicePointer) != 0 {
 			// the stream's logical size — what the portal maps absolute
@@ -170,8 +172,11 @@ func waylandInput(wl *wayland.Client) (agent.Actor, [2]int, error) {
 			p.SetStreamSize(w, h)
 			return p, [2]int{w, h}, nil
 		} else {
+			portalErr = fmt.Errorf("portal granted no pointer device (devices=%d)", devices)
 			p.Close()
 		}
+	} else {
+		portalErr = err
 	}
 	if u, err := takeover.OpenUinput(); err == nil {
 		// uinput injects in a 0..1000 normalized space; the tooltip
@@ -183,6 +188,13 @@ func waylandInput(wl *wayland.Client) (agent.Actor, [2]int, error) {
 			w, h = ow, oh
 		}
 		return uinputActor{u}, [2]int{w, h}, nil
+	}
+	if portalErr != nil {
+		// the REAL reason, not "unavailable": a denied consent dialog,
+		// a stale restore token, a missing backend — each needs a
+		// different fix, and "see wingtip doctor" alone hides all of
+		// them
+		return nil, [2]int{}, fmt.Errorf("no Wayland input backend: portal RemoteDesktop failed: %v; and /dev/uinput is not writable (see `wingtip doctor`)", portalErr)
 	}
 	return nil, [2]int{}, fmt.Errorf("no Wayland input backend: portal RemoteDesktop unavailable and /dev/uinput not writable (see `wingtip doctor`)")
 }

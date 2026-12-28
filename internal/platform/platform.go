@@ -164,7 +164,17 @@ func Doctor(sess Session, probe func(string) string) []Check {
 		add("overlay", "override-redirect + XShape click-through", true, "")
 	case SessionWayland:
 		add("capture", "screencopy / ext-image-copy-capture (compositor protocol)", true, "")
-		add("input", "portal RemoteDesktop (uinput fallback)", true, "")
+		// the input row reflects a REAL portal round trip when the
+		// probe ran (cmdDoctor); before, it was hardcoded ✓ while the
+		// actual run failed on the very same machine
+		if v := probe("portal_probe"); v == "ok" {
+			add("input", "portal RemoteDesktop (round trip verified; consent asked once per session)", true, "")
+		} else if v, ok := strings.CutPrefix(probe("portal_probe"), "fail:"); ok {
+			add("input", "portal RemoteDesktop: "+v, false,
+				"the portal refused a side-effect-free round trip — usually the desktop backend is not running: systemctl --user status xdg-desktop-portal xdg-desktop-portal-kde (or -gnome / -wlr)")
+		} else {
+			add("input", "portal RemoteDesktop (uinput fallback)", true, "")
+		}
 		add("overlay", "layer-shell (click-through tooltip)", true, "")
 	}
 
@@ -188,7 +198,9 @@ func Doctor(sess Session, probe func(string) string) []Check {
 	// (portal backends installed under /usr/share/xdg-desktop-portal)
 	// still counts as present — reporting "not found" on machines
 	// where the portal is installed was exactly backwards
-	if v := probe("portal"); v == "yes" || v == "maybe" {
+	if v := probe("portal_probe"); v == "ok" {
+		add("xdg-desktop-portal", "available (real round trip verified)", true, "")
+	} else if v := probe("portal"); v == "yes" || v == "maybe" {
 		add("xdg-desktop-portal", "available (ScreenCast/RemoteDesktop)", true, "")
 	} else if sess.Type == SessionWayland {
 		add("xdg-desktop-portal", "not found", false,
@@ -227,7 +239,9 @@ func RenderDoctor(checks []Check) string {
 			mark = "✗"
 		}
 		fmt.Fprintf(&b, "  %-18s: %s %s\n", c.Name, mark, c.Detail)
-		if c.Fix != "" {
+		// a fix line under a ✓ is noise (and once made passing checks
+		// look like failures); fixes belong to failures only
+		if c.Fix != "" && !c.OK {
 			fmt.Fprintf(&b, "    fix: %s\n", c.Fix)
 		}
 	}
