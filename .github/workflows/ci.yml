@@ -56,22 +56,34 @@ jobs:
       # server ourselves, with access control off, and wait for the socket
       - name: full-stack e2e (Xvfb real X server + mock model)
         run: |
-          Xvfb :99 -screen 0 1280x1024x24 -ac -nolisten tcp >/tmp/xvfb.log 2>&1 &
-          for i in $(seq 1 50); do
-            [ -S /tmp/.X11-unix/X99 ] && break
-            sleep 0.2
-          done
+          # a socket FILE is not a live server: Xvfb on runners
+          # occasionally dies at startup, and the tests then race a
+          # dying X (BadIDChoice + connection-reset noise). Probe a
+          # real accept with a unix-socket connect, restart once.
+          rm -f /tmp/.X11-unix/X99
+          start_xvfb() { Xvfb :$1 -screen 0 $2 -ac -nolisten tcp >>/tmp/xvfb.log 2>&1 & }
+          probe() { python3 -c "import socket,sys; s=socket.socket(socket.AF_UNIX); s.connect('/tmp/.X11-unix/X$1')" 2>/dev/null; }
+          start_xvfb 99 1280x1024x24
+          up=""
+          for i in $(seq 1 40); do probe 99 && up=1 && break; sleep 0.25; done
+          if [ -z "$up" ]; then
+            echo "Xvfb :99 died at startup; restarting once"; cat /tmp/xvfb.log
+            pkill -x Xvfb || true; rm -f /tmp/.X11-unix/X99
+            start_xvfb 99 1280x1024x24
+            for i in $(seq 1 40); do probe 99 && up=1 && break; sleep 0.25; done
+          fi
+          [ -n "$up" ] || { echo "no X server ever came up"; cat /tmp/xvfb.log; exit 1; }
           # -p 1: the two packages' test binaries share the X server and
           # painted windows over each other's pixel assertions when run
           # in parallel — the failures looked like Xvfb flakes for weeks
           DISPLAY=:99 go test -p 1 -count=1 -timeout 180s -v ./internal/e2e/ ./internal/x11/
       - name: second geometry (coordinate math is size-sensitive)
         run: |
-          Xvfb :98 -screen 0 800x600x24 -ac -nolisten tcp >/tmp/xvfb2.log 2>&1 &
-          for i in $(seq 1 50); do
-            [ -S /tmp/.X11-unix/X98 ] && break
-            sleep 0.2
-          done
+          rm -f /tmp/.X11-unix/X98
+          Xvfb :98 -screen 0 800x600x24 -ac -nolisten tcp >>/tmp/xvfb2.log 2>&1 &
+          up2=""
+          for i in $(seq 1 40); do probe 98 && up2=1 && break; sleep 0.25; done
+          [ -n "$up2" ] || { echo "no X server on :98"; cat /tmp/xvfb2.log; exit 1; }
           DISPLAY=:98 go test -p 1 -count=1 -timeout 180s ./internal/e2e/ ./internal/x11/
 
   e2e-portal:
@@ -129,16 +141,17 @@ jobs:
       # harness's own instance — the retry after a core crash dead
       # -ended on exactly this. No service file, no activation: the
       # harness is the only thing that can start a portal.
-      - name: disable bus activation for the portal and its permission store
+      - name: disable bus activation for the portal and ALL its helpers
         run: |
-          sudo rm -f /usr/share/dbus-1/services/org.freedesktop.portal.Desktop.service
-          # REPRODUCED: the upstream core segfaults in its permission
-          # -store interaction whenever the store is reachable in this
-          # bus environment (core dump captured locally; 30+ clean full
-          # -matrix runs with the store absent, one handled crash per
-          # matrix with it present). The harness pins the store-absent
-          # configuration — the same one all local verification used.
-          sudo rm -f /usr/share/dbus-1/services/org.freedesktop.impl.portal.PermissionStore.service
+          # The upstream core crashes on runner hardware whenever any
+          # of its helper services (permission store, documents portal)
+          # is reachable — reproduced locally with the permission
+          # store reachable (core dump captured), 30+ clean full-matrix
+          # runs with every helper absent. Pin the helper-absent
+          # configuration that all local verification used: only the
+          # harness may start a portal, and the core stands alone.
+          sudo rm -f /usr/share/dbus-1/services/org.freedesktop.portal.*.service \
+                     /usr/share/dbus-1/services/org.freedesktop.impl.portal.*.service
       # Ubuntu's portal build (v3 AND plain amd64 alike) segfaults at
       # Start on Azure runner hardware — unreproducible anywhere local
       # (30+ clean full-matrix runs of the identical debs). Pin the
