@@ -132,6 +132,10 @@ func cmdInit(args []string) error {
 }
 
 func cmdDoctor(args []string) error {
+	fs := flag.NewFlagSet("doctor", flag.ExitOnError)
+	consent := fs.Bool("consent", false, "also run the full portal consent flow (a dialog appears on Wayland)")
+	_ = fs.Parse(args)
+
 	ctx, cancel := signalCtx()
 	defer cancel()
 	sess := platform.Detect(nil)
@@ -165,7 +169,48 @@ func cmdDoctor(args []string) error {
 	checks = append(checks, grammarCheck(ctx))
 	fmt.Print(platform.RenderDoctor(checks))
 	fmt.Printf("\nwingtip %s  |  config: %s\n", version.Build, config.Path())
+
+	// the default doctor verifies the portal with a side-effect-free
+	// round trip; --consent additionally drives the FULL flow — the
+	// same StartSession the agent runs, dialog included — because the
+	// round trip cannot prove the consent path (a backend that crashes
+	// at Start passed the plain probe on real desktops).
+	if *consent {
+		fmt.Println()
+		if sess.Type != platform.SessionWayland {
+			fmt.Println("consent check: skipped (X11 input does not use the portal)")
+			return nil
+		}
+		fmt.Println(consentCheck())
+	}
 	return nil
+}
+
+// consentCheck runs the production portal flow end to end, including
+// the consent dialog, and reports exactly what happened — the same
+// fallback chain waylandInput uses.
+func consentCheck() string {
+	p, err := portal.Connect()
+	if err != nil {
+		return "consent check: ✗ portal unreachable: " + err.Error()
+	}
+	devices, err := p.StartSession()
+	if err == nil {
+		ss := p.Streams()
+		return fmt.Sprintf("consent check: ✓ granted (devices=%d, streams=%d) — input works", devices, len(ss))
+	}
+	if portal.IsUserDenial(err) {
+		return "consent check: ✗ the consent dialog was denied — allow it (or run without --consent to skip this check)"
+	}
+	first := err
+	p.Close()
+	if p2, err2 := portal.Connect(); err2 == nil {
+		if devices2, serr := p2.StartSessionInputOnly(); serr == nil {
+			return fmt.Sprintf("consent check: ~ full flow failed (%v) — but the minimal input-only session works (devices=%d); the agent will use that automatically", first, devices2)
+		}
+		p2.Close()
+	}
+	return "consent check: ✗ portal flow failed: " + first.Error() + " — report this with `wingtip doctor` output"
 }
 
 func appendProbe(base func(string) string, key, val string) func(string) string {

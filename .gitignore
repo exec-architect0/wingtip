@@ -19,3 +19,4 @@ coverage.out
 # never commit credentials
 .env
 *.token
+stub-backend
