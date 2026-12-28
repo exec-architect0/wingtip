@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -66,6 +67,94 @@ func TestAECCancelsEcho(t *testing.T) {
 	eIn, eOut := energy(mic), energy(out)
 	if eOut >= eIn {
 		t.Fatalf("AEC did not reduce echo: in=%d out=%d", eIn, eOut)
+	}
+}
+
+func TestAECCancelsDelayedEcho(t *testing.T) {
+	// a real room: the echo of a ref sample reaches the mic ~25 ms
+	// later, inside the 100 ms filter window, while near-end speech at
+	// another frequency must survive the cancellation
+	a := NewAEC()
+	const delay = 400 // samples = 25 ms
+	var hist []int16
+	total := 0
+	var lastIn, lastOut int
+	for iter := 0; iter < 400; iter++ {
+		ref := make([]int16, FrameLen)
+		for i := range ref {
+			ref[i] = int16(toneAmp(total+i, 4000))
+		}
+		hist = append(hist, ref...)
+		mic := make([]int16, FrameLen)
+		for i := range mic {
+			src := total + i - delay
+			if src >= 0 {
+				mic[i] = int16(0.7 * float64(hist[src]))
+			}
+			// near-end voice: 1900 Hz, much quieter than the echo
+			mic[i] += int16(600 * math.Sin(2*math.Pi*float64(total+i)*1900/16000))
+		}
+		total += FrameLen
+		lastIn, lastOut = energy(mic), energy(a.Cancel(ref, mic))
+	}
+	// the echo (~2800 amplitude) must be gone…
+	if lastOut > lastIn/2 {
+		t.Fatalf("delayed echo not cancelled: in=%d out=%d", lastIn, lastOut)
+	}
+	// …while the near-end tone (RMS ~424) stays audible in the output
+	if lastOut < 200 {
+		t.Fatalf("near-end speech damaged by over-cancellation: out=%d", lastOut)
+	}
+}
+
+func TestAECAddRefResamplesToMicClock(t *testing.T) {
+	// the TTS tap streams at 22050 Hz; the AEC must land it on 16 kHz
+	a := NewAEC()
+	a.AddRef(mkFrame(4000), SampleRate) // 480 aligned samples
+	tts := make([]int16, 2205)          // 100 ms at 22050 Hz
+	for i := range tts {
+		tts[i] = int16(3000 * math.Sin(2*math.Pi*float64(i)*440/22050))
+	}
+	a.AddRef(tts, 22050)
+	a.mu.Lock()
+	got := len(a.ref)
+	a.mu.Unlock()
+	// 480 + 100 ms resampled to 16 kHz = 480 + 1600
+	if got < 2080-1 || got > 2080+1 {
+		t.Fatalf("reference history = %d samples, want ~2080", got)
+	}
+}
+
+func TestResamplerKeepsStreamAndLength(t *testing.T) {
+	r := Resampler{From: 22050, To: SampleRate}
+	var total int
+	for chunk := 0; chunk < 10; chunk++ {
+		in := make([]int16, 2205) // 100 ms
+		for i := range in {
+			in[i] = int16(toneAmp(i+chunk*2205, 3000) * 22050 / SampleRate)
+		}
+		out := r.Process(in)
+		total += len(out)
+	}
+	// 1 s of 22050 Hz → ~16000 samples at 16 kHz (±1 per chunk)
+	if total < 16000-10 || total > 16000+10 {
+		t.Fatalf("resampled length = %d, want ~16000", total)
+	}
+	// and the waveform survives: RMS of one chunk stays in the ballpark
+	r = Resampler{From: 22050, To: SampleRate}
+	in := make([]int16, 2205)
+	for i := range in {
+		in[i] = int16(toneAmp(i, 3000) * 22050 / SampleRate)
+	}
+	out := r.Process(in)
+	inRMS, outRMS := energy(in), energy(out)
+	if float64(outRMS) < 0.8*float64(inRMS) || float64(outRMS) > 1.25*float64(inRMS) {
+		t.Fatalf("waveform amplitude distorted: in=%d out=%d", inRMS, outRMS)
+	}
+	// passthrough when rates match
+	pas := Resampler{From: SampleRate, To: SampleRate}
+	if got := pas.Process(in); len(got) != len(in) {
+		t.Fatalf("passthrough changed length: %d", len(got))
 	}
 }
 
@@ -181,6 +270,55 @@ func TestRecorderTemplatesAreRaw16k(t *testing.T) {
 	for _, tmpl := range recorderTemplates {
 		if !strings.Contains(tmpl, "16000") {
 			t.Fatalf("template %q does not record at 16 kHz", tmpl)
+		}
+	}
+}
+
+func TestPiperTapStreamsReference(t *testing.T) {
+	dir := t.TempDir()
+	// a fake piper: ignores its args, streams a fixed byte pattern to
+	// stdout after reading stdin (octal escapes: printf must stay POSIX)
+	script := filepath.Join(dir, "piper")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nhead -c 64 >/dev/null\nprintf '\\001\\000\\002\\000\\377\\177'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	model := filepath.Join(dir, "voice.onnx")
+	if err := os.WriteFile(model, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(model+".json", []byte(`{"audio":{"sample_rate":16000}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var got []int16
+	gotRate := 0
+	p := &PiperTTS{
+		Binary: script,
+		Model:  model,
+		Player: "cat > /dev/null",
+		Tap: func(pcm []int16, rate int) {
+			mu.Lock()
+			defer mu.Unlock()
+			got = append(got, pcm...)
+			gotRate = rate
+		},
+	}
+	if err := p.Speak(context.Background(), "hello"); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if gotRate != 16000 {
+		t.Fatalf("tap rate = %d, want 16000", gotRate)
+	}
+	want := []int16{1, 2, 32767}
+	if len(got) != len(want) {
+		t.Fatalf("tap got %d samples, want %d", len(got), len(want))
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("tap[%d] = %d, want %d", i, got[i], want[i])
 		}
 	}
 }

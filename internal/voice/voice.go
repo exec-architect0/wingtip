@@ -97,59 +97,119 @@ func sqrt(x float64) float64 {
 	return r
 }
 
-// AEC is a normalized least-mean-squares echo canceller running on the
-// app's own mic and TTS reference streams — in-process, no virtual
-// PipeWire/PulseAudio devices, no system audio changes.
+// Resampler linearly converts between sample rates, carrying its phase
+// across Process calls so a stream stays continuous. Linear
+// interpolation is plenty for AEC reference material: the adaptive
+// filter relearns the exact path anyway.
+type Resampler struct {
+	// From and To are the sample rates in Hz.
+	From, To int
+
+	prev float64 // last input sample
+	pos  float64 // phase toward the current input sample, in [0,1)
+}
+
+// Process converts one buffer; the output length varies by ±1 sample.
+// From == To (or unset rates) passes the input through untouched.
+func (r *Resampler) Process(in []int16) []int16 {
+	if r.From <= 0 || r.To <= 0 || r.From == r.To {
+		return in
+	}
+	step := float64(r.From) / float64(r.To) // input samples per output sample
+	out := make([]int16, 0, len(in)*r.To/r.From+2)
+	for _, s := range in {
+		cur := float64(s)
+		for r.pos < 1 {
+			out = append(out, f2i(r.prev+(cur-r.prev)*r.pos))
+			r.pos += step
+		}
+		r.pos--
+		r.prev = cur
+	}
+	return out
+}
+
+// AEC is a block-NLMS echo canceller running on the app's own mic and
+// TTS reference streams — in-process, no virtual PipeWire/PulseAudio
+// devices, no system audio changes.
+//
+// The reference ring is fed by AddRef (TTS output, resampled to the
+// 16 kHz mic clock) or the immediate ref argument of Cancel; the filter
+// spans Order samples of echo path, which covers the speaker→mic
+// acoustic delay plus one frame of arrival skew.
 type AEC struct {
-	// Filter length in samples (10ms at 16k).
+	// Order is the adaptive filter length in samples (10 ms per 160).
 	Order int
-	// Step size.
+	// Mu is the NLMS step size (0 < Mu ≤ 2; 0.5 is a safe default).
 	Mu float64
 
-	w   []float64 // adaptive filter
+	w   []float64
 	ref []float64
+	rs  Resampler
 	mu  sync.Mutex
 }
 
-// NewAEC builds the canceller.
-func NewAEC() *AEC {
-	return &AEC{Order: 160, Mu: 0.2}
+// NewAEC builds the canceller: 1600 taps = 100 ms of echo path.
+func NewAEC() *AEC { return &AEC{Order: 1600, Mu: 0.5} }
+
+// AddRef feeds TTS output at rate Hz into the reference ring. Safe for
+// concurrent use with Cancel (the mic loop and the TTS tap run on
+// different goroutines).
+func (a *AEC) AddRef(pcm []int16, rate int) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.rs.From != rate || a.rs.To != SampleRate {
+		a.rs = Resampler{From: rate, To: SampleRate}
+	}
+	a.ref = append(a.ref, i2f(a.rs.Process(pcm))...)
+	a.trim()
 }
 
-// Cancel removes the reference (TTS) signal from the mic frame.
-// ref is what wingtip just played; mic is what the microphone captured.
-// Returns the cleaned frame.
+func (a *AEC) trim() {
+	if len(a.ref) > a.Order*2 {
+		a.ref = a.ref[len(a.ref)-a.Order*2:]
+	}
+}
+
+// Cancel removes the reference (TTS) signal from the mic frame and
+// adapts the filter. A non-nil ref appends it to the ring first
+// (aligned streams); nil uses what AddRef has fed so far. Returns the
+// cleaned frame.
 func (a *AEC) Cancel(ref, mic []int16) []int16 {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.Order <= 0 {
+		return mic
+	}
 	if len(a.w) != a.Order {
 		a.w = make([]float64, a.Order)
 	}
-	a.ref = append(a.ref, i2f(ref)...)
-	if len(a.ref) > a.Order*4 {
-		a.ref = a.ref[len(a.ref)-a.Order*4:]
+	if ref != nil {
+		a.ref = append(a.ref, i2f(ref)...)
+		a.trim()
+	}
+	if len(a.ref) < a.Order {
+		// not enough history to model the path yet: pass through
+		return mic
 	}
 	out := make([]int16, len(mic))
 	for i, s := range mic {
-		// estimated echo: convolution of recent ref samples with the filter
-		var est float64
-		for j := 0; j < a.Order && j < len(a.ref); j++ {
-			idx := len(a.ref) - 1 - j
-			est += a.w[j] * a.ref[idx]
+		n := len(a.ref)
+		// estimated echo: the newest reference samples are the echo of
+		// the recent past the filter spans
+		var est, pwr float64
+		for j := 0; j < a.Order; j++ {
+			x := a.ref[n-1-j]
+			est += a.w[j] * x
+			pwr += x * x
 		}
-		clean := float64(s) - est
-		out[i] = f2i(clamp16(clean))
-		// NLMS weight update toward the error
-		var norm float64
-		for j := 0; j < a.Order && j < len(a.ref); j++ {
-			idx := len(a.ref) - 1 - j
-			norm += a.ref[idx] * a.ref[idx]
-		}
-		if norm > 1e-6 {
-			gain := a.Mu / (norm + 1e-6)
-			for j := 0; j < a.Order && j < len(a.ref); j++ {
-				idx := len(a.ref) - 1 - j
-				a.w[j] += gain * clean * a.ref[idx]
+		e := float64(s) - est
+		out[i] = f2i(clamp16(e))
+		// NLMS weight update toward the error (stable for 0 < Mu < 2)
+		if pwr > 1e-6 {
+			g := a.Mu / pwr
+			for j := 0; j < a.Order; j++ {
+				a.w[j] += g * e * a.ref[n-1-j]
 			}
 		}
 	}
@@ -297,6 +357,9 @@ type PiperTTS struct {
 	Config string
 	// Player is the raw-PCM playback template ("" = auto-detect).
 	Player string
+	// Tap, when set, receives every raw PCM chunk piper produces (at
+	// rate Hz) as it streams to the player — the AEC reference signal.
+	Tap func(pcm []int16, rate int)
 }
 
 // PiperBinary resolves the piper executable: PATH first, then the copy
@@ -365,13 +428,39 @@ func (p *PiperTTS) Speak(ctx context.Context, text string) error {
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("piper: %w", err)
 	}
-	// pipe the raw samples into the player
+	rate := ModelSampleRate(p.Model)
+	tap := p.Tap
+
+	// stream the raw samples through the tap (echo reference) into the
+	// player
 	play := exec.CommandContext(ctx, "sh", "-c", player)
-	play.Stdin = wavOut
+	playIn, err := play.StdinPipe()
+	if err != nil {
+		_ = cmd.Process.Kill()
+		return err
+	}
 	if err := play.Start(); err != nil {
 		_ = cmd.Process.Kill()
 		return fmt.Errorf("player: %w", err)
 	}
+	go func() {
+		buf := make([]byte, 8192)
+		for {
+			n, rerr := wavOut.Read(buf)
+			if n > 0 {
+				if tap != nil {
+					tap(pcmFromBytes(buf[:n]), rate)
+				}
+				if _, werr := playIn.Write(buf[:n]); werr != nil {
+					break
+				}
+			}
+			if rerr != nil {
+				break
+			}
+		}
+		_ = playIn.Close()
+	}()
 	errP := play.Wait()
 	errC := cmd.Wait()
 	if errC != nil {

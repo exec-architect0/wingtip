@@ -102,7 +102,7 @@ func runWayland(ctx context.Context, c config.Config, client *llm.Client) error 
 	registerOutcomeRecorder(ag, dirs)
 
 	if c.Voice.Enabled {
-		if err := startVoice(ctx, c, ag); err != nil {
+		if err := startVoice(ctx, c, ag, tts); err != nil {
 			fmt.Fprintf(os.Stderr, "voice disabled: %v\n", err)
 		}
 	}

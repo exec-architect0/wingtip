@@ -141,7 +141,7 @@ func buildAgent(ctx context.Context, c config.Config, client *llm.Client,
 
 	// voice: mic → AEC → VAD/STT → barge-in
 	if c.Voice.Enabled {
-		if err := startVoice(ctx, c, ag); err != nil {
+		if err := startVoice(ctx, c, ag, tts); err != nil {
 			fmt.Fprintf(os.Stderr, "voice disabled: %v\n", err)
 		}
 	}
@@ -332,8 +332,12 @@ func newTTSEngine(c config.Config) (ui.TTS, error) {
 	}
 }
 
-// startVoice wires the mic → AEC → VAD → STT → barge-in chain.
-func startVoice(ctx context.Context, c config.Config, ag *agent.Agent) error {
+// startVoice wires the mic → AEC → VAD → STT → barge-in chain. The TTS
+// engine's output tap is the AEC reference: what the speakers just
+// played is cancelled from what the mic hears, so wingtip never listens
+// to itself (the piper tap streams at the voice's own sample rate and
+// AddRef resamples it onto the 16 kHz mic clock).
+func startVoice(ctx context.Context, c config.Config, ag *agent.Agent, tts ui.TTS) error {
 	mic, err := voice.StartMic()
 	if err != nil {
 		return err
@@ -349,17 +353,16 @@ func startVoice(ctx context.Context, c config.Config, ag *agent.Agent) error {
 		ag.Interrupt(text) // aborts the stream; transcript keeps executed actions
 	})
 	aec := voice.NewAEC()
+	if p, ok := tts.(*voice.PiperTTS); ok {
+		p.Tap = func(pcm []int16, rate int) { aec.AddRef(pcm, rate) }
+	}
 	go func() {
 		for {
 			frame, err := mic.ReadFrame()
 			if err != nil {
 				return
 			}
-			clean := aec.Cancel(nil, frame) // the TTS reference stream is
-			// provided by the piper player; in v0.1 the AEC adapts on mic
-			// only when echo is present — full reference capture lands with
-			// the GTK build's audio pipeline.
-			bar.Feed(ctx, clean)
+			bar.Feed(ctx, aec.Cancel(nil, frame))
 		}
 	}()
 	return nil
