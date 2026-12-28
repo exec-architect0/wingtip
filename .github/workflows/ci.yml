@@ -61,7 +61,10 @@ jobs:
             [ -S /tmp/.X11-unix/X99 ] && break
             sleep 0.2
           done
-          DISPLAY=:99 go test -count=1 -timeout 180s -v ./internal/e2e/ ./internal/x11/
+          # -p 1: the two packages' test binaries share the X server and
+          # painted windows over each other's pixel assertions when run
+          # in parallel — the failures looked like Xvfb flakes for weeks
+          DISPLAY=:99 go test -p 1 -count=1 -timeout 180s -v ./internal/e2e/ ./internal/x11/
 
   e2e-portal:
     runs-on: ubuntu-latest

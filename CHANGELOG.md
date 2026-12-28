@@ -15,6 +15,13 @@ The real-portal release. `wingtip doctor` said "input ✓ portal RemoteDesktop" 
 - The Wayland `input` row was hardcoded ✓ and the "xdg-desktop-portal available" row was a filesystem stat of `/usr/share/xdg-desktop-portal`. Doctor now runs a real side-effect-free CreateSession + Session.Close round trip against the actual portal (no consent dialog involved) and reports the outcome — ✓ only when it genuinely works, ✗ with the real error and a fix when it does not.
 - Fix lines are printed only under failing checks (✓ rows no longer carry a "fix:" that made passing checks look broken).
 
+### Fixed — X11 (found by the CI failures this round forced to be reproducible)
+- The ZPixmap decoder's 32-bpp big-endian (MSBFirst) mapping had R and B swapped: `[X,R,G,B]` was decoded as if the pad byte were blue — every red pixel on a big-endian server came out blue. The decoder is extracted and unit-tested for both byte orders, both depths, and padded strides.
+- The tooltip wrote little-endian BGRx bytes regardless of the server's byte order; on MSBFirst servers every channel scrambled. It now writes `[X,R,G,B]` there.
+- `x11.Connect` dials and handshakes under a hard 5-second deadline (xgb has none): a cold or wedged X server — one that accepts the socket but never answers — used to hang wingtip at startup forever. This is also what stalled CI test runs for minutes at a time.
+- **The recurring "Xvfb flake" was never a flake**: `go test` runs the e2e and x11 packages' binaries in PARALLEL on the same X server, and their painted windows overwrote each other's pixel assertions (a blue cover window from the e2e is exactly the wrong-blue capture CI kept reporting). CI and `make test-e2e` now run with `-p 1`; four consecutive local combined runs are clean.
+- The e2e tooltip-stacking assertion polls for the repaint instead of assuming one fixed sleep (slow shared runners schedule the post-restack repaint a beat late).
+
 ### Added
 - **CI now runs the real xdg-desktop-portal** (`e2e-real-portal` job): a stub impl backend that responds INSTANTLY — the worst case for request-path prediction, exactly what a restore-token fast path does on real desktops — drives the full flow: CreateSession, SelectDevices with persistence options, SelectSources, combined Start with devices+streams, coordinate mapping, Notify* delivery, restore-token persistence across sessions, probe round trip, and session teardown. Every divergence found here is one the mock could never see.
 - `Actor.ProbeSession()`: the side-effect-free round trip that powers doctor.

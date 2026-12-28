@@ -300,3 +300,55 @@ func abs(x int) int {
 	}
 	return x
 }
+
+// TestDecodeZPixmapByteOrders pins the ZPixmap byte layouts for BOTH
+// server byte orders, including a width that needs scanline padding —
+// CI's MSBFirst Xvfb once proved the 32bpp big-endian mapping wrong by
+// turning every painted red pixel blue.
+func TestDecodeZPixmapByteOrders(t *testing.T) {
+	const w, h = 3, 2 // 3px wide at 32bpp needs stride padding: 12 → 12? (3*4=12, already aligned); use 24bpp for the padding case
+	red := func(order string, msb bool) (uint8, uint8, uint8) {
+		t.Helper()
+		img := image.NewRGBA(image.Rect(0, 0, w, h))
+		var data []byte
+		for row := 0; row < h; row++ {
+			var rowBytes []byte
+			for col := 0; col < w; col++ {
+				if msb {
+					rowBytes = append(rowBytes, 0x00, 0xff, 0x00, 0x00) // [X R G B] red
+				} else {
+					rowBytes = append(rowBytes, 0x00, 0x00, 0xff, 0xff) // [B G R X] red
+				}
+			}
+			data = append(data, rowBytes...)
+		}
+		if err := decodeZPixmap(data, img, 32, msb); err != nil {
+			t.Fatalf("%s: %v", order, err)
+		}
+		r, g, b, _ := img.At(1, 1).RGBA()
+		return uint8(r >> 8), uint8(g >> 8), uint8(b >> 8)
+	}
+	if r, g, b := red("LSBFirst", false); r != 0xff || g != 0 || b != 0 {
+		t.Errorf("LSBFirst 32bpp red decoded as (%d,%d,%d)", r, g, b)
+	}
+	if r, g, b := red("MSBFirst", true); r != 0xff || g != 0 || b != 0 {
+		t.Errorf("MSBFirst 32bpp red decoded as (%d,%d,%d)", r, g, b)
+	}
+	// 24bpp packed with padding: 3px * 3 bytes = 9 → padded to 12
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	data := make([]byte, 12*h)
+	for row := 0; row < h; row++ {
+		for col := 0; col < w; col++ {
+			i := row*12 + col*3
+			// LSB [B G R] = green: B=0,G=255,R=0
+			data[i], data[i+1], data[i+2] = 0x00, 0xff, 0x00
+		}
+	}
+	if err := decodeZPixmap(data, img, 24, false); err != nil {
+		t.Fatal(err)
+	}
+	r, g, b, _ := img.At(2, 1).RGBA() // last column of row 1: proves no stride skew
+	if r != 0 || uint8(g>>8) != 0xff || b != 0 {
+		t.Errorf("24bpp padded green decoded as (%d,%d,%d)", r, uint8(g>>8), b)
+	}
+}
