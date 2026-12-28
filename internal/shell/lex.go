@@ -56,8 +56,14 @@ func lex(s string) (script, error) {
 			// a comment starts a word, never the middle of one: "a#b" is
 			// a word, "a #b" is a comment
 			if i == 0 || strings.IndexByte(meta, s[i-1]) >= 0 {
-				flush() // a comment ends the line, not the words before it
-				return sc, nil
+				// a comment ends at the NEWLINE, not at the end of the
+				// string: sh still runs every later line, so the gate
+				// must keep lexing (returning here once made it blind
+				// to everything after a comment on multi-line input)
+				for i < len(s) && s[i] != '\n' {
+					i++
+				}
+				continue
 			}
 			w, next, err := readWord(s, i)
 			if err != nil {

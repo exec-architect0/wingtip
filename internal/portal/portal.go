@@ -130,10 +130,18 @@ func (a *Actor) StartSession() (uint32, error) {
 		return 0, fmt.Errorf("portal: CreateSession returned no session_handle")
 	}
 
-	// 2. SelectDevices (keyboard + pointer)
-	if _, err := a.requestOn(session, ifaceRemote+".SelectDevices", map[string]dbus.Variant{
-		"types": dbus.MakeVariant(uint32(DeviceKeyboard | DevicePointer)),
-	}); err != nil {
+	// 2. SelectDevices (keyboard + pointer). persist_mode + the saved
+	// restore_token belong here too (spec v2): without them the
+	// RemoteDesktop half of the consent is never persisted and the
+	// dialog re-appears every run despite the stored token.
+	devOpts := map[string]dbus.Variant{
+		"types":        dbus.MakeVariant(uint32(DeviceKeyboard | DevicePointer)),
+		"persist_mode": dbus.MakeVariant(uint32(2)),
+	}
+	if restore != "" {
+		devOpts["restore_token"] = dbus.MakeVariant(restore)
+	}
+	if _, err := a.requestOn(session, ifaceRemote+".SelectDevices", devOpts); err != nil {
 		return 0, err
 	}
 
@@ -152,8 +160,11 @@ func (a *Actor) StartSession() (uint32, error) {
 		_ = err
 	}
 
-	// 4. Start — returns devices (+ streams for combined sessions)
-	startRes, err := a.requestAt(session, ifaceRemote+".Start", map[string]dbus.Variant{}, session, "")
+	// 4. Start — returns devices (+ streams for combined sessions); the
+	// method is called on the PORTAL path with the session handle as
+	// its first argument (real portals export no interfaces on the
+	// session path)
+	startRes, err := a.requestAt(portalPath, ifaceRemote+".Start", map[string]dbus.Variant{}, session, "")
 	if err != nil {
 		return 0, err
 	}
@@ -254,14 +265,16 @@ func (a *Actor) Session() dbus.ObjectPath {
 	return a.session
 }
 
-// Close releases the session.
+// Close releases the session: org.freedesktop.portal.Session.Close on
+// the session object — the ONE method real portals export on the
+// session path (RemoteDesktop has no Close of its own).
 func (a *Actor) Close() {
 	a.mu.Lock()
 	session := a.session
 	a.session = ""
 	a.mu.Unlock()
 	if session != "" {
-		_ = a.conn.Object(portalBusName, session).Call(ifaceRemote+".Close", 0).Err
+		_ = a.conn.Object(portalBusName, session).Call("org.freedesktop.portal.Session.Close", 0).Err
 	}
 }
 
@@ -281,11 +294,14 @@ func (a *Actor) request(method string, options map[string]dbus.Variant) (map[str
 	return a.requestAt(portalPath, method, options)
 }
 
-// requestOn issues a session-scoped portal method (session_handle is the
-// first wire argument, per the portal interface spec) and awaits the
-// response.
+// requestOn issues a session-scoped portal method and awaits the
+// response. The METHOD lives on the portal object
+// (/org/freedesktop/portal/desktop) — real xdg-desktop-portal exports
+// the RemoteDesktop/ScreenCast interfaces there only, never on the
+// session path — and the session_handle travels as the first wire
+// argument, per the portal interface spec.
 func (a *Actor) requestOn(session dbus.ObjectPath, method string, options map[string]dbus.Variant) (map[string]dbus.Variant, error) {
-	return a.requestAt(session, method, options, session)
+	return a.requestAt(portalPath, method, options, session)
 }
 
 // requestAt runs one portal round trip.
@@ -368,7 +384,9 @@ func (a *Actor) predictedRequestPath(token string) dbus.ObjectPath {
 	return dbus.ObjectPath("/org/freedesktop/portal/desktop/request/" + sender + "_" + token)
 }
 
-// notify issues a Notify* method on the session.
+// notify issues a Notify* method: called on the PORTAL path with the
+// session handle as the first argument (the session path exports only
+// org.freedesktop.portal.Session).
 func (a *Actor) notify(method string, args ...any) error {
 	a.mu.Lock()
 	session := a.session
@@ -377,7 +395,7 @@ func (a *Actor) notify(method string, args ...any) error {
 		return fmt.Errorf("portal: no session")
 	}
 	full := append([]any{session, map[string]dbus.Variant{}}, args...)
-	return a.conn.Object(portalBusName, session).Call(ifaceRemote+"."+method, 0, full...).Err
+	return a.conn.Object(portalBusName, portalPath).Call(ifaceRemote+"."+method, 0, full...).Err
 }
 
 // normToLogical maps normalized 0..1000 onto the stream's logical space.
@@ -619,11 +637,13 @@ func evdevCode(r rune) (code uint32, shift bool, ok bool) {
 	return 0, false, false
 }
 
-// comboToCodes expands "ctrl+alt+t" into keycodes (shift prepended when a
-// member needs it, so ctrl+question works too).
+// comboToCodes expands "ctrl+alt+t" into keycodes. Shift is PREPENDED
+// when a member needs it (so ctrl+question injects ctrl+shift+slash —
+// the shifted form of the same key — rather than ctrl+slash).
 func comboToCodes(combo string) ([]uint32, error) {
 	parts := strings.Split(combo, "+")
 	var codes []uint32
+	needShift := false
 	for _, p := range parts {
 		p = strings.TrimSpace(strings.ToLower(p))
 		if p == "" {
@@ -641,9 +661,12 @@ func comboToCodes(combo string) ([]uint32, error) {
 			code = 125
 		default:
 			if len(p) == 1 {
-				c, _, ok := evdevCode(rune(p[0]))
+				c, shift, ok := evdevCode(rune(p[0]))
 				if !ok {
 					return nil, fmt.Errorf("portal: unknown key %q", p)
+				}
+				if shift {
+					needShift = true
 				}
 				code = c
 			} else {
@@ -658,6 +681,11 @@ func comboToCodes(combo string) ([]uint32, error) {
 	}
 	if len(codes) == 0 {
 		return nil, fmt.Errorf("portal: empty combo")
+	}
+	if needShift {
+		// the shifted member must be typed through Shift: prepend it so
+		// the chord is e.g. ctrl+shift+slash, not ctrl+slash
+		codes = append([]uint32{42 /* KEY_LEFTSHIFT */}, codes...)
 	}
 	return codes, nil
 }

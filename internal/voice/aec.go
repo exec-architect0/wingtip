@@ -181,7 +181,25 @@ func (a *AEC) AddRef(pcm []int16, rate int) {
 	if a.rs.From != rate || a.rs.To != SampleRate {
 		a.rs = Resampler{From: rate, To: SampleRate}
 	}
-	a.pushRef(i2f(a.rs.Process(pcm)))
+	x := i2f(a.rs.Process(pcm))
+	// Rebase onto the MIC clock: the ref ring once ran on its own
+	// clock whose index 0 was the first synthesized sample — seconds
+	// after mic index 0 — so the true echo lag grew past the 600 ms
+	// search window and cancellation silently never engaged (the mic
+	// heard wingtip's own TTS and barge-in interrupted the agent).
+	// TTS synthesized "now" is heard by the mic after the player buffer
+	// + the acoustic path, both well inside the window, so aligning the
+	// ring's logical end to the current mic position is correct; a long
+	// pause (gap > the history) just rebases the base.
+	end := a.refStart + len(a.ref)
+	switch gap := a.micPos - end; {
+	case gap > aecHist:
+		a.ref = a.ref[:0]
+		a.refStart = a.micPos
+	case gap > 0:
+		a.pushRef(make([]float64, gap))
+	}
+	a.pushRef(x)
 }
 
 // pushRef appends 16 kHz reference samples to the ring and trims it to

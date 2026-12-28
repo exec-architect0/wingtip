@@ -19,6 +19,7 @@ type mockPortal struct {
 	lastNotify     string
 	lastNotifyArgs []any
 	pwFiles        []*os.File
+	closed         int
 }
 
 const mockBusName = "org.freedesktop.portal.Desktop"
@@ -35,6 +36,17 @@ func (m *mockPortal) export(conn *dbus.Conn) error {
 	return err
 }
 
+// mockSession implements org.freedesktop.portal.Session: the ONE
+// interface real portals export on the session object path.
+type mockSession struct{ m *mockPortal }
+
+func (s *mockSession) Close() *dbus.Error {
+	s.m.mu.Lock()
+	s.m.closed++
+	s.m.mu.Unlock()
+	return nil
+}
+
 // CreateSession returns a request handle; the response carries the
 // session handle.
 func (m *mockPortal) CreateSession(options map[string]dbus.Variant) (dbus.ObjectPath, *dbus.Error) {
@@ -45,9 +57,12 @@ func (m *mockPortal) CreateSession(options map[string]dbus.Variant) (dbus.Object
 	handle := dbus.ObjectPath("/org/freedesktop/portal/desktop/request/mock" + itoa(n))
 	go func() {
 		session := dbus.ObjectPath("/org/freedesktop/portal/desktop/session/mock" + itoa(n))
-		// the session object must exist on the bus for session-scoped calls
+		// the session object exports ONLY org.freedesktop.portal.Session
+		// — exactly like a real xdg-desktop-portal (a mock that
+		// re-exported the portal interfaces here once hid a client bug
+		// that addressed every session method to the session path)
 		if emitConn != nil {
-			_ = emitConn.Export(m, session, ifaceRemote)
+			_ = emitConn.Export(&mockSession{m: m}, session, "org.freedesktop.portal.Session")
 		}
 		m.emitResponse(handle, 0, map[string]dbus.Variant{
 			"session_handle": dbus.MakeVariant(session),

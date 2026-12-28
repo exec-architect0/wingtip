@@ -59,10 +59,14 @@ package pipewire
 //	pw_capture *c = data;
 //	(void)old;
 //	if (state == PW_STREAM_STATE_ERROR) {
+//		pthread_mutex_lock(&c->lock);
 //		if (c->state >= 0)
 //			c->state = -1;
 //		snprintf(c->error, sizeof(c->error), "stream: %s",
 //				error ? error : "unknown error");
+//		pthread_cond_broadcast(&c->cond);
+//		pthread_mutex_unlock(&c->lock);
+//		return;
 //	}
 //	pthread_cond_broadcast(&c->cond);
 // }
@@ -359,6 +363,11 @@ type Capture struct {
 	format   uint32
 	gotFrame bool
 	closeOne sync.Once
+
+	// opMu serializes the grab loop against Close: an in-flight
+	// pw_capture_grab must never race pw_capture_free (a NULL/in-use pointer in the cgo call once segfaulted the exit path)
+	opMu   sync.Mutex
+	closed bool
 }
 
 // New connects to the portal's private PipeWire remote on fd (from
@@ -404,7 +413,12 @@ func (cap *Capture) Capture(ctx context.Context) (*agent.Frame, error) {
 	if cap.buf == nil {
 		cap.buf = make([]byte, 1<<20)
 	}
+	cap.opMu.Lock()
+	defer cap.opMu.Unlock()
 	for attempt := 0; attempt < 3; attempt++ {
+		if cap.closed {
+			return nil, errors.New("pipewire: stream closed")
+		}
 		var w, h, stride, format C.uint32_t
 		rc := C.pw_capture_grab(cap.c, (*C.uint8_t)(unsafe.Pointer(&cap.buf[0])),
 			C.size_t(len(cap.buf)), &w, &h, &stride, &format, C.int(timeout))
@@ -454,6 +468,12 @@ func (cap *Capture) Size() (int, int) {
 // Close tears the stream and connection down.
 func (cap *Capture) Close() {
 	cap.closeOne.Do(func() {
+		// wait out any in-flight grab before freeing, and mark closed
+		// so a Capture that starts later returns instead of touching
+		// the freed pointer
+		cap.opMu.Lock()
+		defer cap.opMu.Unlock()
+		cap.closed = true
 		C.pw_capture_free(cap.c)
 		cap.c = nil
 	})

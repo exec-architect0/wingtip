@@ -26,11 +26,6 @@ type Actor struct {
 	keymap map[uint32]keyEntry
 }
 
-type keyEntry struct {
-	keycode xproto.Keycode
-	shift   bool
-}
-
 // NewActor builds the input backend.
 func NewActor(conn *Conn) (*Actor, error) {
 	a := &Actor{conn: conn, keymap: map[uint32]keyEntry{}}
@@ -72,16 +67,32 @@ func (a *Actor) loadKeymap() error {
 		keycode := minCode + xproto.Keycode(i/perCode)
 		level := i % perCode
 		if e, ok := a.keymap[uint32(sym)]; ok {
-			// prefer level 0 (no shift) over level 1+ (shift)
-			if !e.shift || level == 0 {
+			// prefer the LOWEST level: level 0 needs no shift, level 1
+			// needs shift. Levels 2+ sit behind Mode_switch/AltGr, not
+			// behind Shift — treating them as Shift-reachable once
+			// typed the wrong glyph on international layouts.
+			if e.level <= level {
 				continue
 			}
-			continue
 		}
-		a.keymap[uint32(sym)] = keyEntry{keycode: keycode, shift: level > 0}
+		a.keymap[uint32(sym)] = keyEntry{keycode: keycode, level: level}
 	}
 	return nil
 }
+
+type keyEntry struct {
+	keycode xproto.Keycode
+	level   int // keyboard shift level: 0 = plain, 1 = Shift, 2+ = behind Mode_switch/AltGr
+}
+
+// reachable reports whether the shift level can be produced by wingtip:
+// level 0 (plain) and level 1 (Shift) only. Level 2+ requires
+// Mode_switch/AltGr state wingtip never sets — using such an entry
+// types the wrong glyph, so the caller must refuse instead.
+func (e keyEntry) reachable() bool { return e.level <= 1 }
+
+// needsShift reports whether level 1 requires the Shift modifier.
+func (e keyEntry) needsShift() bool { return e.level == 1 }
 
 // --- low-level injection ------------------------------------------------
 
@@ -255,12 +266,17 @@ func (a *Actor) typeRune(r rune) error {
 	if !ok {
 		return fmt.Errorf("x11: no keycode for keysym %d (%q)", sym, r)
 	}
-	if e.shift {
+	if !e.reachable() {
+		return fmt.Errorf("x11: %q sits on shift level %d (needs AltGr/Mode_switch); wingtip cannot type it", r, e.level)
+	}
+	// resolve everything BEFORE pressing anything: an error after the
+	// modifiers go down would leave them physically stuck
+	if e.needsShift() {
 		pressModifier(a, keysymShift)
 	}
 	a.keyPress(e.keycode)
 	a.keyRelease(e.keycode)
-	if e.shift {
+	if e.needsShift() {
 		releaseModifier(a, keysymShift)
 	}
 	return nil
@@ -296,19 +312,29 @@ func (a *Actor) Key(combo string) error {
 	if main == 0 {
 		return fmt.Errorf("x11: empty combo %q", combo)
 	}
-	for _, m := range mods {
-		pressModifier(a, m)
-	}
+	// the whole combo must resolve before ANY key goes down — pressing
+	// Ctrl first and then failing the lookup once left Ctrl stuck
 	e, ok := a.keymap[main]
 	if !ok {
 		return fmt.Errorf("x11: no keycode for keysym %d (%q)", main, combo)
 	}
-	if e.shift {
+	if !e.reachable() {
+		return fmt.Errorf("x11: %q sits on shift level %d (needs AltGr/Mode_switch); wingtip cannot type it", combo, e.level)
+	}
+	for _, m := range mods {
+		if _, ok := a.keymap[m]; !ok {
+			return fmt.Errorf("x11: no keycode for modifier %q", combo)
+		}
+	}
+	for _, m := range mods {
+		pressModifier(a, m)
+	}
+	if e.needsShift() {
 		pressModifier(a, keysymShift)
 	}
 	a.keyPress(e.keycode)
 	a.keyRelease(e.keycode)
-	if e.shift {
+	if e.needsShift() {
 		releaseModifier(a, keysymShift)
 	}
 	for i := len(mods) - 1; i >= 0; i-- {
@@ -390,12 +416,14 @@ func keyNameToKeysym(name string) (uint32, bool) {
 	return 0, false
 }
 
-// runeToKeysym maps runes to keysyms: latin-1 keysyms equal their unicode
-// code points; other scripts fall back to the raw code (works with most
-// servers' 106-key layouts for Latin-1, and best-effort otherwise).
+// runeToKeysym maps runes to keysyms. Latin-1 keysyms equal their
+// code points; every other script uses the keysym-Encoding form
+// 0x01000000 | codepoint (per the X11 protocol's KEYSYM encoding —
+// looking up e.g. Cyrillic under the raw codepoint once matched a
+// random legacy keysym or nothing).
 func runeToKeysym(r rune) uint32 {
 	if r < 0x100 {
 		return uint32(r)
 	}
-	return uint32(r)
+	return 0x01000000 | uint32(r)
 }

@@ -60,23 +60,42 @@ func (cap *Capturer) Capture(ctx context.Context) (*agent.Frame, error) {
 	}
 	w, h := cap.conn.Size()
 	img := image.NewRGBA(image.Rect(0, 0, w, h))
-	// X ZPixmap little-endian: 32bpp is BGRx, a true 24-bit server
-	// packs BGR triples — decode per the root depth's advertised
-	// bits per pixel instead of assuming 4 bytes per pixel
+	// ZPixmap rows are padded to a 32-bit boundary (PixmapBytePad), so
+	// a width that is not a multiple of 4 would skew every row after
+	// the first when decoded flat. 32bpp is BGRx, a true 24-bit server
+	// packs BGR triples; MSB-first servers need the pairs swapped.
+	stride := (int(w)*cap.conn.BitsPerPixel()/8 + 3) &^ 3
+	msb := cap.conn.imageByteOrderMSB()
 	switch cap.conn.BitsPerPixel() {
 	case 32:
-		for i, p := 0, 0; i+4 <= len(data) && p+4 <= len(img.Pix); i, p = i+4, p+4 {
-			img.Pix[p+0] = data[i+2] // R
-			img.Pix[p+1] = data[i+1] // G
-			img.Pix[p+2] = data[i+0] // B
-			img.Pix[p+3] = 0xff
+		for row := 0; row < h; row++ {
+			i := row * stride
+			p := row * img.Stride
+			for col := 0; col < w && i+4 <= len(data) && p+4 <= len(img.Pix); col, i, p = col+1, i+4, p+4 {
+				r, g, b := data[i+2], data[i+1], data[i+0]
+				if msb { // xBGR on MSBFirst servers
+					r, g, b = data[i+3], data[i+2], data[i+1]
+				}
+				img.Pix[p+0] = r
+				img.Pix[p+1] = g
+				img.Pix[p+2] = b
+				img.Pix[p+3] = 0xff
+			}
 		}
 	case 24:
-		for i, p := 0, 0; i+3 <= len(data) && p+4 <= len(img.Pix); i, p = i+3, p+4 {
-			img.Pix[p+0] = data[i+2] // R
-			img.Pix[p+1] = data[i+1] // G
-			img.Pix[p+2] = data[i+0] // B
-			img.Pix[p+3] = 0xff
+		for row := 0; row < h; row++ {
+			i := row * stride
+			p := row * img.Stride
+			for col := 0; col < w && i+3 <= len(data) && p+4 <= len(img.Pix); col, i, p = col+1, i+3, p+4 {
+				r, g, b := data[i+2], data[i+1], data[i+0]
+				if msb { // BGR byte order flips on MSBFirst servers
+					r, g, b = data[i+0], data[i+1], data[i+2]
+				}
+				img.Pix[p+0] = r
+				img.Pix[p+1] = g
+				img.Pix[p+2] = b
+				img.Pix[p+3] = 0xff
+			}
 		}
 	default:
 		return nil, fmt.Errorf("x11: unsupported root pixmap format: depth %d at %d bits/pixel", cap.conn.Depth(), cap.conn.BitsPerPixel())
@@ -108,7 +127,10 @@ func (cap *Capturer) detachLocked() {
 // captureSHM attaches (or resizes) the shared segment and grabs the frame.
 func (cap *Capturer) captureSHM() ([]byte, error) {
 	w, h := cap.conn.Size()
-	size := int(w) * int(h) * cap.conn.BitsPerPixel() / 8
+	// the segment must hold PADDED rows — the server writes
+	// PixmapBytePad(width) bytes per row, not width*bpp/8
+	stride := (int(w)*cap.conn.BitsPerPixel()/8 + 3) &^ 3
+	size := stride * int(h)
 	if !cap.shmAttached || cap.shmLen < size {
 		cap.detachLocked()
 		seg, err := shm.NewSegId(cap.conn.c)
@@ -125,7 +147,9 @@ func (cap *Capturer) captureSHM() ([]byte, error) {
 			return nil, fmt.Errorf("x11: shmat: %w", err)
 		}
 		if err := shm.AttachChecked(cap.conn.c, seg, uint32(id), false).Check(); err != nil {
+			// never leak the client mapping on the attach-failure path
 			_, _ = unix.SysvShmCtl(id, unix.IPC_RMID, nil)
+			_ = unix.SysvShmDetach(buf)
 			return nil, fmt.Errorf("x11: shm attach: %w", err)
 		}
 		cap.shmseg = seg

@@ -28,7 +28,18 @@ import (
 func main() {
 	args := os.Args[1:]
 	cmd := "run"
-	if len(args) > 0 && args[0][0] != '-' {
+	// flag-style global flags must be routed before the '-' heuristic
+	// below, or "wingtip --version" would fall through to the agent
+	// (starting the model server and popping portal consent instead of
+	// printing one line)
+	if len(args) > 0 {
+		switch args[0] {
+		case "--version", "-v":
+			cmd = "version"
+			args = args[1:]
+		}
+	}
+	if cmd == "run" && len(args) > 0 && args[0][0] != '-' {
 		cmd = args[0]
 		args = args[1:]
 	}

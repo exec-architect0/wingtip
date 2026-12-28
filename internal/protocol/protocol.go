@@ -140,7 +140,10 @@ func sdelta(s string) (int, error) {
 		s = s[1:]
 	}
 	v, err := strconv.Atoi(s)
-	if err != nil {
+	if err != nil || v < 0 {
+		// v < 0 means "--5": after stripping the sign the rest must be
+		// a plain non-negative integer, never a second minus that
+		// would silently flip back to positive
 		return 0, fmt.Errorf("bad scroll delta %q", s)
 	}
 	if v > MaxCoord {

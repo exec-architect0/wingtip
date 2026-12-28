@@ -1,13 +1,16 @@
 // Package e2e runs the full wingtip stack end-to-end under a real X11
 // server (CI: Xvfb) with a scripted mock model: agent loops, XShm
-// capture, XTest input, click-through tooltip overlay, screen-diff
-// gating, pre-click diff, shell gate, compaction, and /D completion —
-// everything the product does, verified together.
+// capture, XTest input, click-through tooltip overlay (including its
+// restack above windows created after it), screen-diff gating, pre-click
+// diff, shell gate, compaction, and /D completion — everything the
+// product does, verified together.
 package e2e
 
 import (
 	"context"
+	"image"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -36,18 +39,42 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-// stub speaker for assertions
+// stub speaker for assertions (mutex-guarded: the agent goroutine
+// appends while the test's deadline path reads)
 type recSpeaker struct {
+	mu   sync.Mutex
 	said []string
 	urg  []string
 	intr []string
 	stop int
 }
 
-func (s *recSpeaker) Say(line string)             { s.said = append(s.said, line) }
-func (s *recSpeaker) SayUrgent(line string)       { s.urg = append(s.urg, line) }
-func (s *recSpeaker) InterruptAndSay(line string) { s.intr = append(s.intr, line) }
-func (s *recSpeaker) StopSpeaking()               { s.stop++ }
+func (s *recSpeaker) Say(line string) {
+	s.mu.Lock()
+	s.said = append(s.said, line)
+	s.mu.Unlock()
+}
+func (s *recSpeaker) SayUrgent(line string) {
+	s.mu.Lock()
+	s.urg = append(s.urg, line)
+	s.mu.Unlock()
+}
+func (s *recSpeaker) InterruptAndSay(line string) {
+	s.mu.Lock()
+	s.intr = append(s.intr, line)
+	s.mu.Unlock()
+}
+func (s *recSpeaker) StopSpeaking() {
+	s.mu.Lock()
+	s.stop++
+	s.mu.Unlock()
+}
+func (s *recSpeaker) snapshot() (said, urg, intr []string, stop int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.said...), append([]string(nil), s.urg...),
+		append([]string(nil), s.intr...), s.stop
+}
 
 // TestFullStackX11 drives the whole system against a scripted model.
 func TestFullStackX11(t *testing.T) {
@@ -58,7 +85,7 @@ func TestFullStackX11(t *testing.T) {
 	defer conn.Close()
 	w, h := conn.Size()
 
-	// scripted model: speak+click, type, ask, shell, done
+	// scripted model: speak+click, type, shell, done
 	mock := llmtest.New(
 		llmtest.Script{Text: "\"painting the screen\" /C 500 500\n"},
 		llmtest.Script{Text: "\"typing text\" /I \"hello\"\n"},
@@ -100,7 +127,8 @@ func TestFullStackX11(t *testing.T) {
 		}
 	}()
 
-	// a window that records clicks (verifies XTest delivery end-to-end)
+	// a window that records clicks AND key presses (verifies XTest
+	// delivery end-to-end, coordinates included)
 	clickWin, err := xproto.NewWindowId(conn.X())
 	if err != nil {
 		t.Fatal(err)
@@ -108,7 +136,8 @@ func TestFullStackX11(t *testing.T) {
 	err = xproto.CreateWindowChecked(conn.X(), conn.Depth(), clickWin, conn.Root(),
 		0, 0, uint16(w), uint16(h), 0, xproto.WindowClassInputOutput, 0,
 		xproto.CwBackPixel|xproto.CwOverrideRedirect|xproto.CwEventMask,
-		[]uint32{0x101018, 1, uint32(uint32(xproto.EventMaskButtonPress | xproto.EventMaskPointerMotion))}).Check()
+		[]uint32{0x101018, 1, uint32(uint32(xproto.EventMaskButtonPress |
+			xproto.EventMaskKeyPress | xproto.EventMaskPointerMotion))}).Check()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,12 +148,56 @@ func TestFullStackX11(t *testing.T) {
 	time.Sleep(120 * time.Millisecond)
 	defer xproto.DestroyWindow(conn.X(), clickWin)
 
-	// tooltip overlay in front of everything
+	// tooltip overlay in front of everything; prove the stacking with a
+	// window mapped AFTER the tooltip's first show — Show must restack
+	// above it (a plain MapWindow never raises)
+	var tipRect image.Rectangle
 	if overlay != nil {
-		if err := overlay.Show("wingtip e2e", 40, 40); err != nil {
+		if err := overlay.Show("wingtip e2e first", 40, 40); err != nil {
 			t.Logf("overlay show failed: %v (continuing without it)", err)
+			overlay.Close()
 			overlay = nil
 		}
+	}
+	if overlay != nil {
+		coverWin, err := xproto.NewWindowId(conn.X())
+		if err != nil {
+			t.Fatal(err)
+		}
+		// a solid, distinctive color: pure blue 0x0000ff
+		if err := xproto.CreateWindowChecked(conn.X(), conn.Depth(), coverWin, conn.Root(),
+			0, 0, uint16(w), uint16(h), 0, xproto.WindowClassInputOutput, 0,
+			xproto.CwBackPixel|xproto.CwOverrideRedirect,
+			[]uint32{0x0000ff, 1}).Check(); err != nil {
+			t.Fatal(err)
+		}
+		if err := xproto.MapWindowChecked(conn.X(), coverWin).Check(); err != nil {
+			t.Fatal(err)
+		}
+		conn.Flush()
+		time.Sleep(120 * time.Millisecond)
+		_ = coverWin // destroyed after the stacking assertion
+
+		// re-Show must raise the tooltip above the cover window
+		if err := overlay.Show("wingtip e2e raised", 40, 40); err != nil {
+			t.Fatalf("overlay re-show: %v", err)
+		}
+		conn.Flush()
+		time.Sleep(120 * time.Millisecond)
+
+		frame, err := capturer.Capture(context.Background())
+		if err != nil {
+			t.Fatalf("capture after overlay: %v", err)
+		}
+		tipRect = overlay.Bounds()
+		if !hasWhiteText(frame.Image, tipRect) {
+			t.Error("tooltip is NOT visible above a window created after it — Show must restack (StackModeAbove)")
+		}
+		// the cover window's job is done: destroy it so the agent's
+		// click (and key events) reach the click-recording window
+		_ = xproto.DestroyWindowChecked(conn.X(), coverWin).Check()
+		conn.Flush()
+		time.Sleep(120 * time.Millisecond)
 	}
 
 	speaker := &recSpeaker{}
@@ -141,7 +214,13 @@ func TestFullStackX11(t *testing.T) {
 		SysPrompt:  func() string { return "e2e system prompt" },
 		Settle:     40 * time.Millisecond,
 		WatchPoll:  40 * time.Millisecond,
-		Logger:     testLogger{t},
+		OverlayRect: func() image.Rectangle {
+			if overlay == nil {
+				return image.Rectangle{}
+			}
+			return overlay.Bounds()
+		},
+		Logger: testLogger{t},
 	})
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -164,20 +243,38 @@ func TestFullStackX11(t *testing.T) {
 				t.Fatalf("task failed: %v", e)
 			}
 		case <-deadline:
-			t.Fatalf("task did not complete; said=%v urg=%v intr=%v", speaker.said, speaker.urg, speaker.intr)
+			said, urg, intr, _ := speaker.snapshot()
+			t.Fatalf("task did not complete; said=%v urg=%v intr=%v", said, urg, intr)
 		}
 	}
 completed:
 
-	// 1. the click really happened on the X server
-	if !clickArrived(t, conn) {
+	// 1. the click really happened on the X server — at the right pixel
+	// (normalized 500,500 on this screen), with button 1
+	click, key := drainEvents(t, conn)
+	if !click.ok {
 		t.Fatal("no ButtonPress reached the X server")
 	}
-	// 2. speech lines were routed
-	if len(speaker.said) == 0 {
+	wantX := 500 * w / 1000
+	wantY := 500 * h / 1000
+	if click.x != wantX || click.y != wantY {
+		t.Errorf("click landed at (%d,%d), want (%d,%d)", click.x, click.y, wantX, wantY)
+	}
+	if click.button != 1 {
+		t.Errorf("click button = %d, want 1", click.button)
+	}
+	// 2. the typed text reached the server as real keys: the first
+	// KeyPress of "hello" must translate to the keysym 'h'
+	if !key.ok {
+		t.Error("no KeyPress reached the X server after /I")
+	} else if sym := keysymOf(t, conn, key.keycode); sym != 'h' {
+		t.Errorf("first typed key has keysym %d (%q), want 'h'", sym, rune(sym))
+	}
+	// 3. speech lines were routed
+	if said, _, _, _ := speaker.snapshot(); len(said) == 0 {
 		t.Fatal("no speech routed")
 	}
-	// 3. the shell ran and its output went back into context
+	// 4. the shell ran and its output went back into context
 	reqs := mock.Requests()
 	found := false
 	for _, req := range reqs {
@@ -190,13 +287,13 @@ completed:
 	if !found {
 		t.Fatal("shell output missing from model context")
 	}
-	// 4. every turn carried the grammar
+	// 5. every turn carried the grammar
 	for _, req := range reqs[probes:] {
 		if req.Grammar != grammar.G() {
 			t.Fatalf("turn request without the wingtip grammar: %q", req.Grammar)
 		}
 	}
-	// 5. the first turn carried a real screenshot
+	// 6. the first turn carried a real screenshot
 	imgCount := 0
 	for _, m := range reqs[probes].Messages {
 		imgCount += m.Images
@@ -204,8 +301,8 @@ completed:
 	if imgCount == 0 {
 		t.Fatal("no screenshot in first request")
 	}
-	// 6. the overlay is excluded from the diff (mask honored) — only
-	// where the overlay actually exists (SHM-restricted CI skips this)
+	// 7. the overlay stayed visible (bounds non-empty), and its rect was
+	// wired into the agent's diff mask — only where the overlay exists
 	if overlay != nil {
 		b := overlay.Bounds()
 		if b.Empty() {
@@ -214,23 +311,70 @@ completed:
 	}
 }
 
-func clickArrived(t *testing.T, conn *x11.Conn) bool {
+type clickInfo struct {
+	ok     bool
+	x, y   int
+	button byte
+}
+type keyInfo struct {
+	ok      bool
+	keycode xproto.Keycode
+}
+
+// drainEvents polls the connection for the first ButtonPress and the
+// first KeyPress (the click/key window was created on the agent's
+// connection with the matching masks).
+func drainEvents(t *testing.T, conn *x11.Conn) (clickInfo, keyInfo) {
 	t.Helper()
-	// the click window was created on the agent's connection with a
-	// ButtonPress mask: its events queue on that connection's event
-	// channel; drain them non-blockingly.
+	var click clickInfo
+	var key keyInfo
 	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
+	for time.Now().Before(deadline) && (!click.ok || !key.ok) {
 		ev, err := conn.X().PollForEvent()
 		if err != nil {
-			return false
+			return click, key
 		}
 		if ev == nil {
 			time.Sleep(50 * time.Millisecond)
 			continue
 		}
-		if _, ok := ev.(xproto.ButtonPressEvent); ok {
-			return true
+		switch e := ev.(type) {
+		case xproto.ButtonPressEvent:
+			if !click.ok {
+				click = clickInfo{ok: true, x: int(e.EventX), y: int(e.EventY), button: byte(e.Detail)}
+			}
+		case xproto.KeyPressEvent:
+			if !key.ok {
+				key = keyInfo{ok: true, keycode: e.Detail}
+			}
+		}
+	}
+	return click, key
+}
+
+// keysymOf translates a keycode through the server's keyboard mapping
+// (level 0).
+func keysymOf(t *testing.T, conn *x11.Conn, code xproto.Keycode) uint32 {
+	t.Helper()
+	setup := xproto.Setup(conn.X())
+	per := int(setup.MinKeycode)
+	_ = per
+	reply, err := xproto.GetKeyboardMapping(conn.X(), code, 1).Reply()
+	if err != nil || len(reply.Keysyms) == 0 {
+		return 0
+	}
+	return uint32(reply.Keysyms[0])
+}
+
+// hasWhiteText reports whether the tooltip rectangle contains white
+// text pixels (the tooltip renders white glyphs on a dark panel).
+func hasWhiteText(img image.Image, rect image.Rectangle) bool {
+	for y := rect.Min.Y; y < rect.Max.Y; y += 2 {
+		for x := rect.Min.X; x < rect.Max.X; x += 2 {
+			r, g, b, _ := img.At(x, y).RGBA()
+			if r > 0xc000 && g > 0xc000 && b > 0xc000 {
+				return true
+			}
 		}
 	}
 	return false

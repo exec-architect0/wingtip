@@ -1,15 +1,23 @@
 package wayland
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"sync"
+	"time"
 )
 
-// Core protocol opcodes (constants used by the client).
+// Core protocol opcodes. An opcode is the request's/event's position in
+// its interface's definition in wayland.xml — cross-checked against the
+// generated wayland-client-protocol.h (libwayland 1.23). wl_surface's
+// first request is destroy (0), which shifts every later request up by
+// one from the naive reading.
 const (
 	displaySync             = 0
 	displayGetRegistry      = 1
+	displayEvError          = 0
+	displayEvDeleteID       = 1
 	registryBind            = 0
 	registryGlobal          = 0
 	callbackDone            = 0
@@ -21,14 +29,16 @@ const (
 	bufferReleaseEv         = 0
 	compositorCreateSurface = 0
 	compositorCreateRegion  = 1
-	surfaceAttach           = 0
-	surfaceDamage           = 1
-	surfaceFrame            = 2
-	surfaceSetOpaqueRegion  = 3
-	surfaceSetInputRegion   = 4
-	surfaceCommit           = 5
-	surfaceSetBufferScale   = 7
-	regionAdd               = 0
+	surfaceDestroy          = 0
+	surfaceAttach           = 1
+	surfaceDamage           = 2
+	surfaceFrame            = 3
+	surfaceSetOpaqueRegion  = 4
+	surfaceSetInputRegion   = 5
+	surfaceCommit           = 6
+	surfaceSetBufferScale   = 8
+	regionDestroy           = 0
+	regionAdd               = 1
 )
 
 // SHM formats.
@@ -40,7 +50,7 @@ const (
 // wlr-screencopy-unstable-v1.
 const (
 	screencopyCaptureOutput  = 0
-	screencopyDestroyManager = 1
+	screencopyDestroyManager = 2
 	frameCopy                = 0
 	frameDestroy             = 1
 	frameEvBuffer            = 0
@@ -143,18 +153,24 @@ type Client struct {
 
 	shmID        uint32
 	compositorID uint32
-	seatID       uint32
 	outputIDs    []uint32
 	outputs      []outputInfo
 	screencopyID uint32
 	extCopyID    uint32
 	layerShellID uint32
 
+	// ext_image_capture_source_v1 for the primary output (created
+	// lazily; the source outlives capture sessions)
+	srcMgrID uint32
+	srcID    uint32
+
 	// screencopy manager version (for buffer_done semantics)
 	screencopyVersion uint32
 }
 
-// Connect opens the compositor and gathers globals.
+// Connect opens the compositor and gathers globals. A compositor that
+// accepts the socket but never answers cannot wedge startup: the
+// registry round trips run under a short deadline.
 func ConnectClient(path string) (*Client, error) {
 	conn, err := Connect(path)
 	if err != nil {
@@ -177,6 +193,8 @@ func (c *Client) Conn() *Conn { return c.conn }
 func (c *Client) Close() { c.conn.Close() }
 
 func (c *Client) init() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 	regID := c.conn.NewID()
 	c.regID = regID
 	c.conn.Register(regID, "wl_registry", func(opcode uint16, r *Reader, _ []*os.File) {
@@ -190,7 +208,7 @@ func (c *Client) init() error {
 	if err := c.conn.Request(1, displayGetRegistry, ObjectRef(regID)); err != nil {
 		return err
 	}
-	if err := c.roundTrip(); err != nil {
+	if err := c.roundTripCtx(ctx); err != nil {
 		return err
 	}
 	return c.bindCore()
@@ -198,8 +216,13 @@ func (c *Client) init() error {
 
 // roundTrip syncs with the compositor and waits for the callback, so all
 // events triggered by previously issued requests have been delivered
-// when it returns.
-func (c *Client) roundTrip() error {
+// when it returns. A compositor that dies before answering must unwind
+// the wait, not wedge it forever — hence the Dead() select.
+func (c *Client) roundTrip() error { return c.roundTripCtx(context.Background()) }
+
+// roundTripCtx is roundTrip under a caller-supplied context (init uses
+// a deadline so a live-but-silent compositor fails startup cleanly).
+func (c *Client) roundTripCtx(ctx context.Context) error {
 	cbID := c.conn.NewID()
 	done := make(chan struct{})
 	c.conn.Register(cbID, "wl_callback", func(opcode uint16, _ *Reader, _ []*os.File) {
@@ -214,8 +237,34 @@ func (c *Client) roundTrip() error {
 	if err := c.conn.Request(1, displaySync, ObjectRef(cbID)); err != nil {
 		return err
 	}
-	<-done
-	return nil
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("wayland: compositor did not answer sync: %w", ctx.Err())
+	case <-c.conn.Dead():
+		if err := c.conn.LastError(); err != nil {
+			return fmt.Errorf("wayland: %w", err)
+		}
+		return fmt.Errorf("wayland: %w", ErrCompositorGone)
+	}
+}
+
+// waitSignal blocks until ch fires, the context dies, or the compositor
+// connection is lost — a compositor that hangs up mid-capture must
+// return an error, not wedge the agent loop until the context expires.
+func (c *Client) waitSignal(ctx context.Context, ch chan struct{}) error {
+	select {
+	case <-ch:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-c.conn.Dead():
+		if err := c.conn.LastError(); err != nil {
+			return fmt.Errorf("wayland: %w", err)
+		}
+		return fmt.Errorf("wayland: %w", ErrCompositorGone)
+	}
 }
 
 // bind binds one interface and returns the new object id.
@@ -256,10 +305,13 @@ func (c *Client) bindCore() error {
 		want  uint32
 		dst   *uint32
 	}
+	// wl_seat is deliberately not bound: wingtip injects input through
+	// the RemoteDesktop portal or uinput, never through wl_seat, and
+	// compositors without a seat (weston headless) still support
+	// screencopy capture.
 	for _, b := range []binding{
 		{"wl_shm", 1, &c.shmID},
 		{"wl_compositor", 4, &c.compositorID},
-		{"wl_seat", 1, &c.seatID},
 	} {
 		g, ok := c.find(b.iface)
 		if !ok {
@@ -318,7 +370,13 @@ func (c *Client) bindCore() error {
 			return err
 		}
 		c.screencopyID = id
-		c.screencopyVersion = g.Version
+		// buffer_done semantics exist from v3; the bound version is
+		// min(advertised, 3)
+		if g.Version > 3 {
+			c.screencopyVersion = 3
+		} else {
+			c.screencopyVersion = g.Version
+		}
 	}
 	if g, ok := c.find("ext_image_copy_capture_manager_v1"); ok {
 		id, err := c.bind(g, 1)
@@ -327,6 +385,17 @@ func (c *Client) bindCore() error {
 		}
 		c.extCopyID = id
 	}
+	// ext-image-copy-capture captures THROUGH a source object created
+	// by ext_output_image_capture_source_manager_v1 — passing a wl_seat
+	// as the source (as this code once did) is a type error every real
+	// compositor disconnects for
+	if g, ok := c.find("ext_output_image_capture_source_manager_v1"); ok {
+		id, err := c.bind(g, 1)
+		if err != nil {
+			return err
+		}
+		c.srcMgrID = id
+	}
 	if g, ok := c.find("zwlr_layer_shell_v1"); ok {
 		id, err := c.bind(g, 4)
 		if err != nil {
@@ -334,13 +403,40 @@ func (c *Client) bindCore() error {
 		}
 		c.layerShellID = id
 	}
-	if c.screencopyID == 0 && c.extCopyID == 0 {
-		return fmt.Errorf("wayland: no capture protocol (need wlr-screencopy or ext-image-copy-capture)")
-	}
+	// a compositor with no capture protocol (e.g. weston headless) is
+	// NOT a connect error: the caller decides what to do — runWayland
+	// falls back to the portal, doctor reports what is missing
 	// the output binds above trigger geometry/mode/scale events; one
 	// more round trip makes OutputSize reliable as soon as
 	// ConnectClient returns
 	return c.roundTrip()
+}
+
+// EnsureCaptureSource lazily creates the ext_image_capture_source_v1
+// object for the primary output (used by ext-image-copy-capture; the
+// source outlives capture sessions).
+func (c *Client) EnsureCaptureSource() (uint32, error) {
+	c.mu.Lock()
+	srcID, mgrID := c.srcID, c.srcMgrID
+	outputs := append([]uint32(nil), c.outputIDs...)
+	c.mu.Unlock()
+	if srcID != 0 {
+		return srcID, nil
+	}
+	if mgrID == 0 {
+		return 0, fmt.Errorf("wayland: ext_output_image_capture_source_manager_v1 not advertised")
+	}
+	if len(outputs) == 0 {
+		return 0, fmt.Errorf("wayland: no wl_output to capture")
+	}
+	id := c.conn.NewID()
+	if err := c.conn.Request(mgrID, 0 /* create_source */, ObjectRef(id), ObjectRef(outputs[0])); err != nil {
+		return 0, err
+	}
+	c.mu.Lock()
+	c.srcID = id
+	c.mu.Unlock()
+	return id, nil
 }
 
 // OutputSize returns the logical size of the first output with a known
@@ -404,6 +500,7 @@ func (c *Client) CreateShmPool(size int) (*ShmPool, error) {
 	c.conn.Register(poolID, "wl_shm_pool", nil)
 	if err := c.conn.RequestFD(c.shmID, shmCreatePool, ObjectRef(poolID), FD(fd), int32(size)); err != nil {
 		unixClose(fd)
+		munmap(data) // never leak the mapping when the request fails
 		return nil, err
 	}
 	return &ShmPool{client: c, id: poolID, fd: fd, data: data}, nil

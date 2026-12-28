@@ -255,6 +255,12 @@ func (c *Client) VerifyGrammar(ctx context.Context) error {
 	})
 	wr.Grammar = CanaryGrammar
 	text, _, err := c.doStream(ctx, wr)
+	if err != nil && isStreamOptionsRejection(err) {
+		// same body-validation quirk Complete retries through: a 400
+		// about stream_options is not a grammar verdict
+		wr.StreamOptions = nil
+		text, _, err = c.doStream(ctx, wr)
+	}
 	if err != nil {
 		if se, ok := err.(StatusError); ok {
 			return &GrammarError{URL: c.BaseURL, Reason: fmt.Sprintf("rejected the grammar field (HTTP %d: %s)", se.Code, clamp(se.Body, 200))}
@@ -268,6 +274,10 @@ func (c *Client) VerifyGrammar(ctx context.Context) error {
 	// rejects it would fail every task on its first request)
 	wr = c.wireRequest(Request{Messages: []Message{UserText("Ready.")}, MaxTokens: 1})
 	_, _, err = c.doStream(ctx, wr)
+	if err != nil && isStreamOptionsRejection(err) {
+		wr.StreamOptions = nil
+		_, _, err = c.doStream(ctx, wr)
+	}
 	if err != nil {
 		if se, ok := err.(StatusError); ok {
 			return &GrammarError{URL: c.BaseURL, Reason: fmt.Sprintf("rejected wingtip's grammar (HTTP %d: %s)", se.Code, clamp(se.Body, 200))}

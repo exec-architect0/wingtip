@@ -5,6 +5,7 @@ package ui
 import (
 	"context"
 	"fmt"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -132,6 +133,9 @@ func (g *GTKFrontend) registerCallbacks() {
 // Serve wires the agent, builds the windows and runs the GTK main loop.
 // It returns when the user closes the chat window or ctx ends.
 func (g *GTKFrontend) Serve(ctx context.Context, ag agentAPI) error {
+	// GTK requires every API call on the thread that ran gtk_init; a
+	// purego goroutine migrates between FFI calls unless pinned.
+	runtime.LockOSThread()
 	g.agent = ag
 	g.canceled.Store(false)
 	// The thread that initializes GTK must be the one that runs the
