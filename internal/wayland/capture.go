@@ -6,6 +6,7 @@ import (
 	"image"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/exec-architect0/wingtip/internal/agent"
@@ -70,9 +71,10 @@ func (s *ScreencopyCapturer) Capture(ctx context.Context) (*agent.Frame, error) 
 			failed = true
 			signal(cond)
 		case frameEvBufferDone:
-			if haveInfo {
-				signal(cond)
-			}
+			// buffer_done follows the buffer event — or, on a
+			// compositor that offers no shm formats, nothing at
+			// all. Signal either way: haveInfo decides below.
+			signal(cond)
 		}
 	})
 	defer conn.Unregister(frameID)
@@ -84,13 +86,20 @@ func (s *ScreencopyCapturer) Capture(ctx context.Context) (*agent.Frame, error) 
 	}
 
 	// wait for buffer info (or failure) — interruptible via ctx
-	if err := waitSignal(ctx, cond); err != nil {
+	if err := s.client.waitSignal(ctx, cond); err != nil {
 		_ = conn.Request(frameID, frameDestroy)
 		return nil, err
 	}
 	if failed || !haveInfo {
 		_ = conn.Request(frameID, frameDestroy)
+		if !failed && !haveInfo {
+			return nil, fmt.Errorf("wayland: compositor offers no shm buffer format for screencopy")
+		}
 		return nil, fmt.Errorf("wayland: screencopy failed")
+	}
+	if err := checkBufferGeometry(info.format, info.width, info.height, info.stride); err != nil {
+		_ = conn.Request(frameID, frameDestroy)
+		return nil, err
 	}
 
 	// (re)allocate the pool to fit
@@ -117,10 +126,12 @@ func (s *ScreencopyCapturer) Capture(ctx context.Context) (*agent.Frame, error) 
 	// frame.copy(buffer) → wait ready
 	if err := conn.Request(frameID, frameCopy, ObjectRef(bufID)); err != nil {
 		_ = conn.Request(frameID, frameDestroy)
+		_ = conn.Request(bufID, bufferDestroy) // do not pin the pool server-side
 		return nil, err
 	}
-	if err := waitSignal(ctx, cond); err != nil {
+	if err := s.client.waitSignal(ctx, cond); err != nil {
 		_ = conn.Request(frameID, frameDestroy)
+		_ = conn.Request(bufID, bufferDestroy)
 		return nil, err
 	}
 	_ = conn.Request(frameID, frameDestroy)
@@ -156,14 +167,24 @@ func signal(ch chan struct{}) {
 	}
 }
 
-// waitSignal blocks until ch fires or ctx dies.
-func waitSignal(ctx context.Context, ch chan struct{}) error {
-	select {
-	case <-ch:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
+// checkBufferGeometry rejects impossible buffer parameters from a
+// broken compositor before they can drive a negative or gigantic
+// allocation: wingtip only understands the two 4-byte 8888 formats, the
+// stride must hold a row, and 512 MiB is far beyond any real screen.
+func checkBufferGeometry(format, w, h, stride uint32) error {
+	if format != shmFormatARGB8888 && format != shmFormatXRGB8888 {
+		return fmt.Errorf("wayland: unsupported frame format %d", format)
 	}
+	if w == 0 || h == 0 || w > 65535 || h > 65535 {
+		return fmt.Errorf("wayland: impossible frame size %dx%d", w, h)
+	}
+	if stride < w*4 || stride > w*4+4096 {
+		return fmt.Errorf("wayland: bad stride %d for width %d", stride, w)
+	}
+	if size := uint64(stride) * uint64(h); size > 512<<20 {
+		return fmt.Errorf("wayland: frame buffer too large (%d bytes)", size)
+	}
+	return nil
 }
 
 // argbToRGBA converts a wl_shm ARGB/XRGB8888 row-strided buffer into an
@@ -195,10 +216,19 @@ func argbToRGBA(data []byte, w, h, stride int, yInvert bool) *image.RGBA {
 type ExtCopyCapturer struct {
 	client *Client
 
-	mu           sync.Mutex
-	pool         *ShmPool
-	sess         uint32
-	sessW, sessH uint32
+	mu   sync.Mutex
+	pool *ShmPool
+	sess uint32
+
+	// live buffer constraints, updated by the session handler on the
+	// wire reader goroutine (the compositor re-sends buffer_size +
+	// done whenever they change — e.g. an output resize)
+	liveW, liveH atomic.Uint32
+
+	// stopped is set from the wire reader goroutine by the session
+	// .stopped event; it must not need e.mu (Capture holds it while
+	// waiting on the session's condition channel).
+	stopped atomic.Bool
 }
 
 // NewExtCopyCapturer wires the capturer.
@@ -215,10 +245,16 @@ func (e *ExtCopyCapturer) Capture(ctx context.Context) (*agent.Frame, error) {
 	defer e.mu.Unlock()
 	conn := e.client.conn
 
+	if e.sess != 0 && e.stopped.Load() {
+		// the compositor stopped the old session (output change,
+		// lock screen): destroy the inert object and rebuild below
+		_ = conn.Request(e.sess, sessDestroy)
+		e.sess = 0
+		e.stopped.Store(false)
+	}
 	if e.sess == 0 {
 		sessID := conn.NewID()
 		var (
-			w, h uint32
 			fmts []uint32
 			done bool
 		)
@@ -226,28 +262,70 @@ func (e *ExtCopyCapturer) Capture(ctx context.Context) (*agent.Frame, error) {
 		conn.Register(sessID, "ext_image_copy_capture_session_v1", func(opcode uint16, r *Reader, _ []*os.File) {
 			switch opcode {
 			case sessEvBufferSize:
-				w, h = r.Uint32(), r.Uint32()
+				w, h := r.Uint32(), r.Uint32()
+				e.liveW.Store(w)
+				e.liveH.Store(h)
 			case sessEvShmFormat:
 				fmts = append(fmts, r.Uint32())
 			case sessEvDone:
 				done = true
 				signal(cond)
 			case sessEvStopped:
+				e.stopped.Store(true)
 				signal(cond)
 			}
 		})
-		// create_session(source=wl_seat, options=0)
-		if err := conn.Request(e.client.extCopyID, extCopyCreateSession, ObjectRef(sessID), ObjectRef(e.client.seatID), uint32(0)); err != nil {
+		// the session's source is an ext_image_capture_source_v1 for
+		// the primary output — NOT a wl_seat (a type error every real
+		// compositor rejects)
+		srcID, err := e.client.EnsureCaptureSource()
+		if err != nil {
+			conn.Unregister(sessID)
 			return nil, err
 		}
-		if err := waitSignal(ctx, cond); err != nil {
+		if err := conn.Request(e.client.extCopyID, extCopyCreateSession, ObjectRef(sessID), ObjectRef(srcID), uint32(0)); err != nil {
+			conn.Unregister(sessID)
 			return nil, err
 		}
-		if !done || w == 0 {
+		if err := e.client.waitSignal(ctx, cond); err != nil {
+			// never leak the server-side session (and its handler)
+			_ = conn.Request(sessID, sessDestroy)
+			conn.Unregister(sessID)
+			return nil, err
+		}
+		if !done {
+			_ = conn.Request(sessID, sessDestroy)
+			conn.Unregister(sessID)
 			return nil, fmt.Errorf("wayland: ext-copy session did not provide buffer constraints")
 		}
+		hasXRGB := false
+		for _, f := range fmts {
+			if f == shmFormatXRGB8888 {
+				hasXRGB = true
+			}
+		}
+		if !hasXRGB {
+			_ = conn.Request(sessID, sessDestroy)
+			conn.Unregister(sessID)
+			return nil, fmt.Errorf("wayland: ext-copy session offers no XRGB8888 shm format")
+		}
+		w, h := e.liveW.Load(), e.liveH.Load()
+		if err := checkBufferGeometry(shmFormatXRGB8888, w, h, w*4); err != nil {
+			_ = conn.Request(sessID, sessDestroy)
+			conn.Unregister(sessID)
+			return nil, err
+		}
 		e.sess = sessID
-		e.sessW, e.sessH = w, h
+	}
+
+	// live constraints: the compositor re-sends buffer_size when the
+	// output changes, so read them fresh on every frame attempt
+	w, h := e.liveW.Load(), e.liveH.Load()
+	if w == 0 || h == 0 {
+		return nil, fmt.Errorf("wayland: ext-copy session has no buffer size")
+	}
+	if err := checkBufferGeometry(shmFormatXRGB8888, w, h, w*4); err != nil {
+		return nil, err
 	}
 
 	var (
@@ -268,9 +346,18 @@ func (e *ExtCopyCapturer) Capture(ctx context.Context) (*agent.Frame, error) {
 			signal(cond)
 		}
 	})
-	defer conn.Unregister(frameID)
 
-	w, h := e.sessW, e.sessH
+	// the protocol allows at most ONE live frame per session: every
+	// exit path from here on must destroy it, or the next create_frame
+	// raises duplicate_frame and kills the connection
+	frameAlive := true
+	defer func() {
+		if frameAlive {
+			_ = conn.Request(frameID, frmDestroy)
+		}
+		conn.Unregister(frameID)
+	}()
+
 	stride := 4 * int(w)
 	size := stride * int(h)
 	if e.pool == nil || len(e.pool.Data()) < size {
@@ -287,7 +374,13 @@ func (e *ExtCopyCapturer) Capture(ctx context.Context) (*agent.Frame, error) {
 	if err != nil {
 		return nil, err
 	}
-	conn.Unregister(bufID)
+	bufAlive := true
+	defer func() {
+		if bufAlive {
+			_ = conn.Request(bufID, bufferDestroy) // never pin the pool server-side
+		}
+		conn.Unregister(bufID)
+	}()
 
 	// create_frame → attach_buffer → damage_buffer(full) → capture
 	if err := conn.Request(e.sess, sessCreateFrame, ObjectRef(frameID)); err != nil {
@@ -300,10 +393,11 @@ func (e *ExtCopyCapturer) Capture(ctx context.Context) (*agent.Frame, error) {
 	if err := conn.Request(frameID, frmCapture); err != nil {
 		return nil, err
 	}
-	if err := waitSignal(ctx, cond); err != nil {
+	if err := e.client.waitSignal(ctx, cond); err != nil {
 		return nil, err
 	}
 	_ = conn.Request(frameID, frmDestroy)
+	frameAlive = false
 	if failed {
 		return nil, fmt.Errorf("wayland: ext-copy frame failed")
 	}
@@ -314,6 +408,7 @@ func (e *ExtCopyCapturer) Capture(ctx context.Context) (*agent.Frame, error) {
 	// compositor keeps one wl_buffer object (and its pool reference)
 	// alive per captured frame
 	_ = conn.Request(bufID, bufferDestroy)
+	bufAlive = false
 	img := argbToRGBA(e.pool.Data(), int(w), int(h), stride, false)
 	return &agent.Frame{Image: img, W: int(w), H: int(h), When: time.Now()}, nil
 }

@@ -43,6 +43,12 @@ func NewOverlay(conn *Conn) (*Overlay, error) {
 	if !conn.hasShape {
 		return nil, fmt.Errorf("x11: overlay needs SHAPE (click-through)")
 	}
+	// the tooltip is drawn as BGRx — only 24/32-bit roots (which X11
+	// always scans at 32 bits per pixel) have that layout; anything
+	// else (16-bit truecolor and friends) would garble the render
+	if d := conn.Depth(); d != 24 && d != 32 {
+		return nil, fmt.Errorf("x11: tooltip unsupported on root depth %d", d)
+	}
 	wid, err := xproto.NewWindowId(conn.c)
 	if err != nil {
 		return nil, err
@@ -57,10 +63,13 @@ func NewOverlay(conn *Conn) (*Overlay, error) {
 	if err := o.allocPixmap(1, 1); err != nil {
 		return nil, err
 	}
-	// override-redirect window with the pixmap as background
+	// override-redirect window with the pixmap as background. Depth 0
+	// (CopyFromParent) and visual 0 inherit the root's depth AND visual
+	// — a hardcoded depth 24 with the parent's visual is a BadMatch on
+	// any root that is not exactly depth 24.
 	cw := uint32(xproto.CwBackPixmap | xproto.CwOverrideRedirect | xproto.CwSaveUnder)
 	vals := []uint32{uint32(o.pix), 1, 1} // bit-ascending order
-	if err := xproto.CreateWindowChecked(conn.c, 24, wid, conn.root,
+	if err := xproto.CreateWindowChecked(conn.c, 0 /* CopyFromParent */, wid, conn.root,
 		0, 0, 1, 1, 0, xproto.WindowClassInputOutput, 0, cw, vals).Check(); err != nil {
 		return nil, fmt.Errorf("x11: create overlay window: %w", err)
 	}
@@ -114,8 +123,10 @@ func (o *Overlay) allocPixmap(w, h int) error {
 	if err != nil {
 		return err
 	}
+	// the pixmap depth must match the window's (root) depth — a
+	// mismatched background pixmap is a BadMatch
 	if err := shm.CreatePixmapChecked(o.conn.c, pid, xproto.Drawable(o.conn.root),
-		uint16(w), uint16(h), 24, o.seg, 0).Check(); err != nil {
+		uint16(w), uint16(h), o.conn.Depth(), o.seg, 0).Check(); err != nil {
 		return fmt.Errorf("x11: overlay pixmap: %w", err)
 	}
 	o.pix = pid
@@ -136,8 +147,15 @@ func (o *Overlay) Show(text string, x, y int) error {
 			return err
 		}
 	}
-	// copy RGBA → SHM segment as BGRx
+	// copy RGBA → SHM segment as BGRx. Transparent pixels (outside the
+	// rounded corners) become deterministic zeros — copying them as
+	// 0xff-alpha black once made the corners solid black squares, and
+	// leaving stale bytes painted fragments of the previous tooltip.
 	for i := 0; i+4 <= len(img.Pix) && i+4 <= o.bufLen; i += 4 {
+		if img.Pix[i+3] == 0 {
+			o.buf[i+0], o.buf[i+1], o.buf[i+2], o.buf[i+3] = 0, 0, 0, 0
+			continue
+		}
 		o.buf[i+0] = img.Pix[i+2]
 		o.buf[i+1] = img.Pix[i+1]
 		o.buf[i+2] = img.Pix[i+0]
@@ -146,10 +164,15 @@ func (o *Overlay) Show(text string, x, y int) error {
 	o.w, o.h = w, h
 	o.x, o.y = x, y
 
-	// window background = new pixmap; resize + move; (re)map
+	// window background = new pixmap; resize + move; restack above
+	// whatever was created since the last Show (a plain MapWindow never
+	// raises, so any window born after wingtip would cover the tooltip
+	// forever); (re)map
 	mask := uint16(xproto.ConfigWindowX | xproto.ConfigWindowY |
-		xproto.ConfigWindowWidth | xproto.ConfigWindowHeight)
-	vals := []uint32{uint32(int16(x)), uint32(int16(y)), uint32(w), uint32(h)}
+		xproto.ConfigWindowWidth | xproto.ConfigWindowHeight |
+		xproto.ConfigWindowStackMode)
+	vals := []uint32{uint32(int16(x)), uint32(int16(y)), uint32(w), uint32(h),
+		uint32(xproto.StackModeAbove)}
 	if err := xproto.ConfigureWindowChecked(o.conn.c, o.win, mask, vals).Check(); err != nil {
 		return fmt.Errorf("x11: configure overlay: %w", err)
 	}

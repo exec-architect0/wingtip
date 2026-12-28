@@ -23,16 +23,11 @@ type Conn struct {
 	w, h  uint16
 	depth byte
 	bpp   byte // bits per pixel of the root depth's ZPixmap layout
+	msb   bool // server image byte order is MSBFirst
 
 	// extensions
 	hasSHM   bool
 	hasShape bool
-
-	// shared ids
-	pixmap      xproto.Pixmap
-	gc          xproto.Gcontext
-	shmseg      shm.Seg
-	shmAttached bool
 }
 
 // Connect opens the display ("" = $DISPLAY).
@@ -54,6 +49,7 @@ func Connect(display string) (*Conn, error) {
 		h:     root0.HeightInPixels,
 		depth: root0.RootDepth,
 		bpp:   32,
+		msb:   setup.ImageByteOrder == 1, // 0 LSBFirst, 1 MSBFirst
 	}
 	// the ZPixmap scanline layout depends on the root depth's pixmap
 	// format, not on the depth number itself: almost every depth-24
@@ -82,15 +78,6 @@ func Connect(display string) (*Conn, error) {
 // Close releases the X connection.
 func (x *Conn) Close() {
 	if x.c != nil {
-		if x.shmAttached {
-			_ = shm.DetachChecked(x.c, x.shmseg).Check()
-		}
-		if x.pixmap != xproto.PixmapNone {
-			xproto.FreePixmap(x.c, x.pixmap)
-		}
-		if x.gc != 0 {
-			xproto.FreeGC(x.c, x.gc)
-		}
 		x.c.Close()
 	}
 }
@@ -113,6 +100,11 @@ func (x *Conn) Depth() byte { return x.depth }
 // BitsPerPixel returns the bits-per-pixel of the root depth's ZPixmap
 // layout (what GetImage returns and what capture decodes).
 func (x *Conn) BitsPerPixel() int { return int(x.bpp) }
+
+// imageByteOrderMSB reports whether the server reads image bytes
+// MSB-first (big-endian) — the capture decoder must swap the channel
+// pairs there instead of assuming little-endian BGRx.
+func (x *Conn) imageByteOrderMSB() bool { return x.msb }
 
 // ScreenW returns the screen width in pixels.
 func (x *Conn) ScreenW() int { return int(x.w) }

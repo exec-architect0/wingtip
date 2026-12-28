@@ -5,13 +5,25 @@ import (
 	"image"
 	"os"
 	"sync"
+	"time"
 
 	"github.com/exec-architect0/wingtip/internal/render"
 )
 
+// ovBuf is one of the overlay's two wl_buffers. A buffer may only be
+// rewritten after the compositor sent wl_buffer.release for its previous
+// use, so the tooltip double-buffers: one buffer attached, the other
+// waiting for release.
+type ovBuf struct {
+	id      uint32
+	release chan struct{} // signaled by wl_buffer.release
+	used    bool          // attached at least once
+}
+
 // Overlay is the click-through cursor tooltip on wlr-layer-shell: a
 // top-layer surface with an empty input region, positioned by margins
-// (screen coordinates), updated through a wl_shm buffer.
+// (screen coordinates), updated through a wl_shm pool holding two
+// wl_buffers.
 type Overlay struct {
 	client *Client
 
@@ -19,11 +31,15 @@ type Overlay struct {
 	region  uint32
 	layerS  uint32
 
-	pool    *ShmPool
-	bufID   uint32
-	w, h    int
-	x, y    int
-	visible bool
+	pool     *ShmPool
+	bufs     [2]ovBuf
+	cur      int // index of the buffer currently attached (start: none)
+	w, h     int
+	x, y     int
+	visible  bool
+	unmapped bool // Hide unmaps; the next Show must wait for configure
+
+	configure chan struct{} // one slot per configure event
 
 	// Show/Hide run on the router goroutine while the agent's diff
 	// loop reads Bounds; the wire reader also flips visible on the
@@ -36,7 +52,7 @@ func NewOverlay(c *Client) (*Overlay, error) {
 	if !c.HasLayerShell() {
 		return nil, fmt.Errorf("wayland: wlr-layer-shell not available (tooltip unsupported here)")
 	}
-	o := &Overlay{client: c}
+	o := &Overlay{client: c, cur: 1, configure: make(chan struct{}, 1)}
 	o.surface = c.CreateSurface()
 	o.region = c.CreateRegion()
 	// click-through: empty input region
@@ -50,9 +66,10 @@ func NewOverlay(c *Client) (*Overlay, error) {
 			serial := r.Uint32()
 			_ = r.Uint32() // width
 			_ = r.Uint32() // height
-			// ack + commit the current buffer state (initial commit)
+			// ack + commit the current buffer state
 			_ = c.Conn().Request(o.layerS, layerSurfaceAckConfigure, serial)
 			_ = c.Conn().Request(o.surface, surfaceCommit)
+			signal(o.configure)
 		case layerSurfaceEvClosed:
 			o.mu.Lock()
 			o.visible = false
@@ -64,11 +81,18 @@ func NewOverlay(c *Client) (*Overlay, error) {
 		ObjectRef(o.layerS), ObjectRef(o.surface), ObjectRef(0), uint32(LayerTop), "wingtip"); err != nil {
 		return nil, err
 	}
-	// initial commit so the compositor sends configure
+	// initial commit (no buffer) so the compositor sends configure —
+	// and wait for it: committing a buffer before the first configure
+	// is a protocol error on real compositors
 	if err := c.Conn().Request(o.surface, surfaceCommit); err != nil {
 		return nil, err
 	}
-	return o, nil
+	select {
+	case <-o.configure:
+		return o, nil
+	case <-c.Conn().Dead():
+		return nil, fmt.Errorf("wayland: layer surface never configured: %w", c.Conn().LastError())
+	}
 }
 
 // Show renders text at (x, y) — top-left in screen coordinates (the
@@ -80,30 +104,68 @@ func (o *Overlay) Show(text string, x, y int) error {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 
-	// (re)allocate pool on size changes
-	if o.pool == nil || o.w != w || o.h != h {
-		if o.pool != nil {
-			// the old buffer still pins the old pool
-			// compositor-side; destroy both in order
-			_ = o.client.Conn().Request(o.bufID, bufferDestroy)
-			o.pool.Destroy()
+	if o.unmapped {
+		// after Hide's unmap the layer surface must be re-mapped the
+		// documented way: wait for the compositor's fresh configure
+		// (acked + committed by the handler) before attaching again
+		select {
+		case <-o.configure:
+		case <-o.client.Conn().Dead():
+			return fmt.Errorf("wayland: layer surface never reconfigured: %w", o.client.Conn().LastError())
 		}
-		pool, err := o.client.CreateShmPool(size)
+		o.unmapped = false
+	}
+
+	// (re)allocate pool + both buffers on size changes; every failure
+	// path leaves the overlay in the pristine all-zero state so the
+	// next Show rebuilds cleanly instead of touching dead objects
+	if o.pool == nil || o.w != w || o.h != h {
+		o.destroyBuffers()
+		o.w, o.h = 0, 0
+		pool, err := o.client.CreateShmPool(2 * size)
 		if err != nil {
 			return err
 		}
 		o.pool = pool
+		for i := 0; i < 2; i++ {
+			bufID, err := pool.CreateBuffer(uint32(i*size), uint32(w), uint32(h), uint32(4*w), shmFormatARGB8888)
+			if err != nil {
+				o.destroyBuffers()
+				o.pool.Destroy()
+				o.pool = nil
+				return err
+			}
+			rel := make(chan struct{}, 1)
+			o.bufs[i] = ovBuf{id: bufID, release: rel}
+			o.client.Conn().Register(bufID, "wl_buffer", func(opcode uint16, _ *Reader, _ []*os.File) {
+				if opcode == bufferReleaseEv {
+					signal(rel)
+				}
+			})
+		}
 		o.w, o.h = w, h
-		o.bufID, err = pool.CreateBuffer(0, uint32(w), uint32(h), uint32(4*w), shmFormatARGB8888)
-		if err != nil {
-			return err
+	}
+
+	// pick the buffer that is NOT attached and wait for its release
+	// before rewriting it (bounded: a slow compositor costs a possible
+	// tear, never a hang)
+	next := 1 - o.cur
+	b := &o.bufs[next]
+	if b.used {
+		select {
+		case <-b.release:
+		case <-time.After(150 * time.Millisecond):
+		case <-o.client.Conn().Dead():
+			return fmt.Errorf("wayland: %w", ErrCompositorGone)
 		}
 	}
-	// write RGBA→BGRA into the pool
-	data := o.pool.Data()
-	for i := 0; i+4 <= len(data) && i+4 <= 4*size; i += 4 {
+
+	// write RGBA→BGRA (premultiplied for ARGB8888) into this buffer's
+	// pool region
+	off := next * size
+	data := o.pool.Data()[off : off+size]
+	for i := 0; i+4 <= len(data) && i+4 <= len(img.Pix); i += 4 {
 		a := img.Pix[i+3]
-		// premultiply for ARGB8888
 		data[i+0] = premul(img.Pix[i+2], a)
 		data[i+1] = premul(img.Pix[i+1], a)
 		data[i+2] = premul(img.Pix[i+0], a)
@@ -119,13 +181,15 @@ func (o *Overlay) Show(text string, x, y int) error {
 	_ = o.client.Conn().Request(o.surface, surfaceSetBufferScale, int32(1))
 
 	// attach + damage + commit
-	if err := o.client.Conn().Request(o.surface, surfaceAttach, ObjectRef(o.bufID), int32(0), int32(0)); err != nil {
+	if err := o.client.Conn().Request(o.surface, surfaceAttach, ObjectRef(b.id), int32(0), int32(0)); err != nil {
 		return err
 	}
 	_ = o.client.Conn().Request(o.surface, surfaceDamage, int32(0), int32(0), int32(w), int32(h))
 	if err := o.client.Conn().Request(o.surface, surfaceCommit); err != nil {
 		return err
 	}
+	o.cur = next
+	b.used = true
 	o.x, o.y = x, y
 	o.visible = true
 	return nil
@@ -143,6 +207,7 @@ func (o *Overlay) Hide() error {
 		return err
 	}
 	o.visible = false
+	o.unmapped = true
 	return nil
 }
 
@@ -156,21 +221,42 @@ func (o *Overlay) Bounds() image.Rectangle {
 	return image.Rect(o.x, o.y, o.x+o.w, o.y+o.h)
 }
 
-// Close destroys the overlay.
+// Close destroys the overlay: buffers, pool, layer surface, region and
+// surface — the full object tree, in an order the protocol accepts
+// (buffer before pool, layer surface before surface).
 func (o *Overlay) Close() {
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	o.destroyBuffers()
 	if o.pool != nil {
-		if o.bufID != 0 {
-			_ = o.client.Conn().Request(o.bufID, bufferDestroy)
-		}
 		o.pool.Destroy()
 		o.pool = nil
 	}
 	if o.layerS != 0 {
 		_ = o.client.Conn().Request(o.layerS, layerSurfaceDestroy)
+		o.client.Conn().Unregister(o.layerS)
+		o.layerS = 0
 	}
-	_ = o.client.Conn().Request(o.surface, surfaceCommit)
+	if o.region != 0 {
+		_ = o.client.Conn().Request(o.region, regionDestroy)
+		o.region = 0
+	}
+	if o.surface != 0 {
+		_ = o.client.Conn().Request(o.surface, surfaceDestroy)
+		o.surface = 0
+	}
+}
+
+// destroyBuffers releases both wl_buffers and their handlers; safe to
+// call repeatedly (Close, resize, failure rollback).
+func (o *Overlay) destroyBuffers() {
+	for i := range o.bufs {
+		if o.bufs[i].id != 0 {
+			_ = o.client.Conn().Request(o.bufs[i].id, bufferDestroy)
+			o.client.Conn().Unregister(o.bufs[i].id)
+			o.bufs[i] = ovBuf{}
+		}
+	}
 }
 
 func premul(c uint8, a uint8) uint8 {

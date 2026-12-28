@@ -176,7 +176,9 @@ func BoxAt(x, y, w, h, r int) image.Rectangle {
 }
 
 // MaskRectInThumb converts an overlay rectangle from frame pixel
-// coordinates into thumbnail coordinates (for Gate's mask).
+// coordinates into thumbnail coordinates (for Gate's mask). The grown
+// rect is clipped to the thumbnail: an overlay straddling a screen
+// edge must not mask columns of real screen content beyond the edge.
 func MaskRectInThumb(rect image.Rectangle, frameW, frameH int) image.Rectangle {
 	if rect.Empty() || frameW == 0 || frameH == 0 {
 		return image.Rectangle{}
@@ -186,8 +188,5 @@ func MaskRectInThumb(rect image.Rectangle, frameW, frameH int) image.Rectangle {
 	x1 := (rect.Max.X*ThumbW + frameW - 1) / frameW
 	y1 := (rect.Max.Y*ThumbH + frameH - 1) / frameH
 	m := image.Rect(x0-1, y0-1, x1+1, y1+1) // grow 1px against rounding
-	if m.Intersect(image.Rect(0, 0, ThumbW, ThumbH)).Empty() {
-		return image.Rectangle{}
-	}
-	return m
+	return m.Intersect(image.Rect(0, 0, ThumbW, ThumbH))
 }

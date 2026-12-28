@@ -59,19 +59,68 @@ func (c Classifier) secret(w word) bool {
 		}
 	}
 	for _, base := range c.bases(t) {
-		if c.isSecret(canon(base)) {
+		if c.secretPath(base) {
 			return true
 		}
 		if w.glob {
 			matches, _ := filepath.Glob(base)
 			for _, m := range matches {
-				if c.isSecret(canon(m)) {
+				if c.secretPath(m) {
 					return true
 				}
 			}
 		}
 	}
 	return false
+}
+
+// secretPath reports whether p — or any path it resolves through, one
+// symlink hop at a time — names a credential store. A single
+// EvalSymlinks pass sees only the first and last names of a chain: an
+// alias (~/keys) pointing at a symlinked ~/.ssh hides the secret middle
+// hop, so every hop's name is checked.
+func (c Classifier) secretPath(p string) bool {
+	p = filepath.Clean(p)
+	for hop := 0; hop < 32; hop++ {
+		if c.isSecret(p) {
+			return true
+		}
+		next, resolved := resolveHop(p)
+		if !resolved || next == p {
+			return false
+		}
+		p = next
+	}
+	return false
+}
+
+// resolveHop resolves the leftmost symlink component of p and returns
+// the result with the rest of the path appended; ok is false when no
+// component is a symlink.
+func resolveHop(p string) (next string, ok bool) {
+	var prefix string
+	rest := p
+	if filepath.IsAbs(p) {
+		prefix = "/"
+		rest = strings.TrimPrefix(p, "/")
+	}
+	for rest != "" {
+		var comp string
+		if i := strings.IndexByte(rest, '/'); i >= 0 {
+			comp, rest = rest[:i], rest[i+1:]
+		} else {
+			comp, rest = rest, ""
+		}
+		candidate := filepath.Join(prefix, comp)
+		if target, err := os.Readlink(candidate); err == nil {
+			if !filepath.IsAbs(target) {
+				target = filepath.Join(prefix, target) // relative to the link's directory
+			}
+			return filepath.Join(target, rest), true
+		}
+		prefix = candidate
+	}
+	return p, false
 }
 
 // bases lists where a word could point: itself when absolute, otherwise
@@ -86,20 +135,6 @@ func (c Classifier) bases(t string) []string {
 		bases = append(bases, filepath.Join(cwd, t))
 	}
 	return bases
-}
-
-// canon cleans a path and resolves the symlinks of its existing part, so
-// an alias of a credential directory is recognized as well.
-func canon(p string) string {
-	p = filepath.Clean(p)
-	if real, err := filepath.EvalSymlinks(p); err == nil {
-		return real
-	}
-	dir := filepath.Dir(p)
-	if dir == p {
-		return p
-	}
-	return filepath.Join(canon(dir), filepath.Base(p))
 }
 
 func (c Classifier) isSecret(p string) bool {
@@ -117,12 +152,23 @@ func (c Classifier) isSecret(p string) bool {
 	if p == filepath.Join(c.configDir(), "wingtip.toml") { // holds the api_key
 		return true
 	}
-	// the environment of a process holds its API keys
+	// the environment of a process holds its API keys. Flag every form
+	// that names an environ file: /proc/<pid>/environ, /proc/self/environ
+	// and the thread aliases /proc/<pid>/task/<tid>/environ (which carry
+	// the identical data and once slipped past an exact-shape check).
 	if rest, ok := strings.CutPrefix(p, "/proc/"); ok {
 		parts := strings.Split(rest, "/")
-		if len(parts) == 2 && parts[1] == "environ" &&
-			(parts[0] == "self" || parts[0] == "thread-self" || isDigits(parts[0])) {
-			return true
+		if parts[len(parts)-1] == "environ" {
+			platonic := true
+			for _, part := range parts[:len(parts)-1] {
+				if !isDigits(part) && part != "self" && part != "thread-self" && part != "task" {
+					platonic = false
+					break
+				}
+			}
+			if platonic {
+				return true
+			}
 		}
 	}
 	return false

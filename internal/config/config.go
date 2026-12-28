@@ -170,18 +170,42 @@ func Load() (Config, error) {
 	return c, nil
 }
 
-// Save writes the config with 0600 permissions.
+// Save writes the config with 0600 permissions — atomically: a crash
+// or full disk mid-write must never destroy the file that holds the
+// api_key, so the new content lands in a temp file that is renamed
+// over the target only after a successful encode + fsync.
 func (c Config) Save() error {
 	p := Path()
 	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
 		return err
 	}
-	f, err := os.OpenFile(p, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	tmp, err := os.CreateTemp(filepath.Dir(p), "wingtip.toml.*.tmp")
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	return toml.NewEncoder(f).Encode(c)
+	defer func() {
+		if tmp != nil {
+			_ = tmp.Close()
+			_ = os.Remove(tmp.Name())
+		}
+	}()
+	if err := os.Chmod(tmp.Name(), 0o600); err != nil {
+		return err
+	}
+	if err := toml.NewEncoder(tmp).Encode(c); err != nil {
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp.Name(), p); err != nil {
+		return err
+	}
+	tmp = nil // renamed: nothing to clean up
+	return nil
 }
 
 // Validate checks the mode fields.

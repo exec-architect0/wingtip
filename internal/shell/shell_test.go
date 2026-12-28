@@ -232,6 +232,10 @@ func TestCredentialPathsAsk(t *testing.T) {
 		"grep -c x " + key,
 		"cat /proc/self/environ",
 		"cat /proc/123/environ",
+		// the thread-form alias carries the identical environment
+		// data and once slipped past an exact-shape check
+		"cat /proc/1234/task/1/environ",
+		"cat /proc/self/task/99/environ",
 		"ls | cat " + key,
 		"stat --format=%n ~/.ssh",
 		"cat .ssh/id_rsa",
@@ -257,6 +261,62 @@ func TestCredentialPathsAsk(t *testing.T) {
 		if v, _, err := c.Classify(line); err != nil || v != Auto {
 			t.Errorf("Classify(%q) = %v, %v; want Auto", line, v, err)
 		}
+	}
+}
+
+// TestCredentialPathSymlinkChain pins the hop-by-hop secret check: a
+// credential directory that is ITSELF a symlink must stay secret, and
+// so must an alias pointing at it — only the middle hop names ~/.ssh.
+func TestCredentialPathSymlinkChain(t *testing.T) {
+	home := t.TempDir()
+	c := Classifier{Home: home, ConfigDir: filepath.Join(home, ".config", "wingtip")}
+	// the "keys on another mount" dir, linked INTO the home
+	keys := t.TempDir()
+	if err := os.WriteFile(filepath.Join(keys, "id_rsa"), []byte("key"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(keys, filepath.Join(home, ".ssh")); err != nil {
+		t.Fatal(err)
+	}
+	// and an alias pointing at the symlinked .ssh
+	if err := os.Symlink(filepath.Join(home, ".ssh"), filepath.Join(home, "keys")); err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range []string{
+		"cat ~/.ssh/id_rsa", // literal name (symlink itself)
+		"cat ~/keys/id_rsa", // alias → symlinked secret: only the middle hop matches
+		"cat ~/.s*/id_rsa",  // glob to the symlink
+	} {
+		v, r, err := c.Classify(line)
+		if err != nil {
+			t.Fatalf("Classify(%q): %v", line, err)
+		}
+		if v != Ask || !r.Secrets {
+			t.Errorf("Classify(%q) = %v risk %q, want Ask reads credentials", line, v, r)
+		}
+	}
+}
+
+// TestCommentDoesNotEndScript pins the lex fix: a # comment ends at the
+// newline, the way sh treats it — everything after the comment line is
+// still part of the script and must be classified. (lex once returned
+// at the comment, blinding the gate to every later line.)
+func TestCommentDoesNotEndScript(t *testing.T) {
+	c := Classifier{Home: "/home/test"}
+	v, _, err := c.Classify("ls # just looking\nrm -rf /tmp/x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v == Auto {
+		t.Fatal("a destructive line after a comment must not auto-run")
+	}
+	// the comment itself must not poison a read-only script
+	if v, _, err := c.Classify("ls -la # note\npwd"); err != nil || v != Auto {
+		t.Errorf("read-only lines around a comment: %v, %v; want Auto", v, err)
+	}
+	// text after a comment on the SAME line is still discarded by sh
+	if v, _, err := c.Classify("echo hi # rm -rf /"); err != nil || v != Auto {
+		t.Errorf("inline comment: %v, %v; want Auto (sh discards it)", v, err)
 	}
 }
 

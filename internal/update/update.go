@@ -273,19 +273,24 @@ func (c *Client) Apply(plan *Plan, currentExe string) error {
 	if err := os.Chmod(tmpBin, 0o755); err != nil {
 		return err
 	}
-	// keep the previous binary for rollback
+	// keep the previous binary for rollback as a COPY first: the old
+	// two-rename dance had a crash window in which the install had NO
+	// binary at all. One rename over the live path is atomic on Linux.
 	old := currentExe + ".old"
 	_ = os.Remove(old)
-	if err := os.Rename(currentExe, old); err != nil {
-		return fmt.Errorf("update: rename old: %w", err)
+	if err := copyFile(currentExe, old); err != nil {
+		return fmt.Errorf("update: keeping the old binary for rollback: %w", err)
 	}
 	if err := os.Rename(tmpBin, currentExe); err != nil {
-		// roll back — and say so if even the rollback fails, so
-		// the user is not left without a binary at all
-		if rbErr := os.Rename(old, currentExe); rbErr != nil {
-			return fmt.Errorf("update: swap failed: %w (rollback failed too: %v — the previous binary is still at %s)", err, rbErr, old)
-		}
+		// the live binary is untouched — nothing to roll back
+		_ = os.Remove(old)
 		return fmt.Errorf("update: swap failed: %w", err)
+	}
+	// flush the directory entry too, so the swap itself survives
+	// power loss and not just the file contents
+	if d, err := os.Open(dstDir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
 	}
 	return nil
 }
@@ -402,6 +407,9 @@ func extractBinary(tarPath, binPath, want string) error {
 }
 
 // copyFile duplicates a file with mode preserved.
+// copyFile copies src to dst, flushing it to disk before returning —
+// a binary that lives in the page cache only does not survive power
+// loss.
 func copyFile(src, dst string) error {
 	in, err := os.Open(src)
 	if err != nil {
@@ -412,8 +420,15 @@ func copyFile(src, dst string) error {
 	if err != nil {
 		return err
 	}
-	defer out.Close()
 	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		return err
+	}
+	if err := out.Sync(); err != nil {
+		_ = out.Close()
+		return err
+	}
+	if err := out.Close(); err != nil {
 		return err
 	}
 	si, err := os.Stat(src)
