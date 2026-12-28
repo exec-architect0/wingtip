@@ -195,6 +195,21 @@ func Connect() (*Actor, error) {
 	if err := obj.Call("org.freedesktop.DBus.Peer.Ping", 0).Err; err != nil {
 		return nil, fmt.Errorf("portal: %s unreachable: %w", portalBusName, err)
 	}
+	// a bus-activated portal owns its name a beat BEFORE it exports its
+	// interfaces: a client that proceeds on the ping alone dies on
+	// "No such interface" — exactly what happened to the crash-recovery
+	// path when the restarted core was still coming up. Wait (bounded)
+	// until the RemoteDesktop interface is actually served.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := conn.Object(portalBusName, portalPath).GetProperty(ifaceRemote + ".version"); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			return nil, fmt.Errorf("portal: %s is up but never exported RemoteDesktop", portalBusName)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 	return &Actor{conn: conn, streamW: 1920, streamH: 1080, ownerLost: watchPortalOwner(conn)}, nil
 }
 
