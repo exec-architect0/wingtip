@@ -102,3 +102,21 @@ func (x *Conn) ScreenW() int { return int(x.w) }
 
 // ScreenH returns the screen height in pixels.
 func (x *Conn) ScreenH() int { return int(x.h) }
+
+// QueryPointer returns the real pointer position in screen pixels. The
+// second result is false when the server could not answer.
+func (x *Conn) QueryPointer() (int, int, bool) {
+	reply, err := xproto.QueryPointer(x.c, x.root).Reply()
+	if err != nil || reply == nil {
+		return 0, 0, false
+	}
+	return int(reply.RootX), int(reply.RootY), true
+}
+
+// Geometry returns the real screen size in pixels and the configured
+// scale hint (1.0 when the user did not override it). X11 reports pixels,
+// which is also what the capture and the tooltip work in, so no
+// normalized→logical conversion is needed here.
+func (x *Conn) Geometry() (w, h int) {
+	return int(x.w), int(x.h)
+}

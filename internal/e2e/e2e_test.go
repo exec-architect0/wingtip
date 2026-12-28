@@ -1,7 +1,7 @@
 // Package e2e runs the full wingtip stack end-to-end under a real X11
 // server (CI: Xvfb) with a scripted mock model: agent loops, XShm
 // capture, XTest input, click-through tooltip overlay, screen-diff
-// gating, pre-click diff, shell gate, compaction, and @D completion —
+// gating, pre-click diff, shell gate, compaction, and /D completion —
 // everything the product does, verified together.
 package e2e
 
@@ -60,10 +60,10 @@ func TestFullStackX11(t *testing.T) {
 
 	// scripted model: speak+click, type, ask, shell, done
 	mock := llmtest.New(
-		llmtest.Script{Text: "\"painting the screen\" @C 500 500\n"},
-		llmtest.Script{Text: "\"typing text\" @I \"hello\"\n"},
-		llmtest.Script{Text: "@X \"echo e2e-shell-ok\"\n"},
-		llmtest.Script{Text: "\"all done here\" @D\n"},
+		llmtest.Script{Text: "\"painting the screen\" /C 500 500\n"},
+		llmtest.Script{Text: "\"typing text\" /I \"hello\"\n"},
+		llmtest.Script{Text: "/X \"echo e2e-shell-ok\"\n"},
+		llmtest.Script{Text: "\"all done here\" /D\n"},
 	)
 	mock.Strict = true // scripted turns must be valid under the grammar
 	client := &llm.Client{

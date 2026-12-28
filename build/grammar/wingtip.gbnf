@@ -1,4 +1,4 @@
-# wingtip @-verb protocol: the single static grammar
+# wingtip /-verb protocol: the single static grammar
 #
 # Sent as the "grammar" field of every action request. The model may
 # write one or more short "speech" lines before its action, or omit them
@@ -8,29 +8,31 @@
 # Every assistant response is exactly: (say " ")* final
 # where final is either one action verb (ends the turn, EOS) or a bare
 # speech line ending in "\n" (a speech-only turn: "said something, no
-# action"). A speech-only turn deliberately has no verb of its own: the
-# closing newline is the terminator, so it costs no extra tokens and the
-# model cannot forget it (docs/protocol.md compares this with an explicit
-# say-only verb).
+# action" - the task ends with that answer). A speech-only turn
+# deliberately has no verb of its own: the closing newline is the
+# terminator, so it costs no extra tokens and the model cannot forget it.
 #
 # Coordinates are normalized 0..1000 over the visible screen image.
 # The Go-side parser validates ranges and clamps out-of-range values.
 #
 # Verbs:
-#   @C x y          left click            @M x y      move pointer (hover)
-#   @2 x y          double click          @G x1 y1 x2 y2  press-drag-release
-#   @R x y          right click           @S dx dy    scroll (+/-1000 scale)
-#   @I "text"       type text             @K "combo"  key combo (ctrl+alt+t)
-#   @X "command"    built-in shell (gated)            @T    think (reasoning pass)
-#   @W sec          watch: wait for screen change or timeout
-#   @P sec          pause: plain interruptible sleep
-#   @Q "q" "a" "b" [ "c" [ "d" ]]  multiple-choice card (2-4 options)
-#   @D              done: exit inner task loop, interrupt TTS, speak completion
+#   /C x y          left click            /M x y      move pointer (hover)
+#   /2 x y          double click          /G x1 y1 x2 y2  press-drag-release
+#   /R x y          right click           /S dx dy    scroll (+/-1000 scale)
+#   /I "text"       type text             /K "combo"  key combo (ctrl+alt+t)
+#   /X "command"    built-in shell (gated)            /T    think (reasoning pass)
+#   /V              one-shot peek: send a fresh screenshot now
+#   /W sec          watch: wait for screen change or timeout
+#   /P sec          pause: plain interruptible sleep
+#   /Q "q" "a" "b" [ "c" [ "d" ]]  multiple-choice card (2-4 options)
+#   /D              done: exit inner task loop, interrupt TTS, speak completion
 #
-# Speech text excludes ", newline, carriage return and @ so a speech
-# line can never be confused with an action verb. Argument text (for
-# @I/@K/@X/@Q) excludes only ", newline and carriage return: typing text
-# with @ and apostrophes must work.
+# Speech text is always quoted, so it may contain "/" (a path, a
+# fraction); only the quote, the newline and the carriage return are
+# excluded, because they would end the say rule. A verb is only ever
+# recognized outside quotes, so a slash inside speech can never be read
+# as an action. Argument text (for /I /K /X /Q) excludes the same three
+# characters: typing text with slashes and apostrophes must work.
 # Numbers are capped at four digits: nothing the agent does needs more,
 # and a shorter class is cheaper to enforce while sampling.
 #
@@ -43,22 +45,23 @@ message  ::= (say " ")* final
 final    ::= action | close
 close    ::= say "\n"
 say      ::= "\"" speech "\""
-speech   ::= [^"\n\r@]+
-action   ::= act-c | act-2 | act-r | act-m | act-i | act-k | act-s | act-g | act-x | act-w | act-p | act-q | act-t | act-d
-act-c    ::= "@C " num " " num "\n"
-act-2    ::= "@2 " num " " num "\n"
-act-r    ::= "@R " num " " num "\n"
-act-m    ::= "@M " num " " num "\n"
-act-i    ::= "@I " arg "\n"
-act-k    ::= "@K " arg "\n"
-act-s    ::= "@S " snum " " snum "\n"
-act-g    ::= "@G " num " " num " " num " " num "\n"
-act-x    ::= "@X " arg "\n"
-act-w    ::= "@W " sec "\n"
-act-p    ::= "@P " sec "\n"
-act-q    ::= "@Q " arg " " arg (" " arg)? (" " arg)? "\n"
-act-t    ::= "@T\n"
-act-d    ::= "@D\n"
+speech   ::= [^"\n\r]+
+action   ::= act-c | act-2 | act-r | act-m | act-i | act-k | act-s | act-g | act-x | act-v | act-w | act-p | act-q | act-t | act-d
+act-c    ::= "/C " num " " num "\n"
+act-2    ::= "/2 " num " " num "\n"
+act-r    ::= "/R " num " " num "\n"
+act-m    ::= "/M " num " " num "\n"
+act-i    ::= "/I " arg "\n"
+act-k    ::= "/K " arg "\n"
+act-s    ::= "/S " snum " " snum "\n"
+act-g    ::= "/G " num " " num " " num " " num "\n"
+act-x    ::= "/X " arg "\n"
+act-v    ::= "/V\n"
+act-w    ::= "/W " sec "\n"
+act-p    ::= "/P " sec "\n"
+act-q    ::= "/Q " arg " " arg (" " arg)? (" " arg)? "\n"
+act-t    ::= "/T\n"
+act-d    ::= "/D\n"
 arg      ::= "\"" [^\n"\r]+ "\""
 num      ::= [0-9]{1,4}
 snum     ::= "-" num | num

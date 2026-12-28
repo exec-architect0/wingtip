@@ -15,19 +15,19 @@ import (
 )
 
 func TestStreamText(t *testing.T) {
-	mock := llmtest.New(llmtest.Script{Text: "\"opening firefox\" @C 500 250\n"})
+	mock := llmtest.New(llmtest.Script{Text: "\"opening firefox\" /C 500 250\n"})
 	defer mock.Close()
-	c := &Client{BaseURL: mock.URL(), Model: "qwen25-vl", Grammar: "root ::= @C"}
+	c := &Client{BaseURL: mock.URL(), Model: "qwen25-vl", Grammar: "root ::= /C"}
 	resp, err := c.Complete(context.Background(), Request{Messages: []Message{Sys("s"), UserText("u")}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if resp.Text != "\"opening firefox\" @C 500 250\n" {
+	if resp.Text != "\"opening firefox\" /C 500 250\n" {
 		t.Fatalf("text %q", resp.Text)
 	}
 	// grammar mode: llama fields present
 	rec := mock.Requests()[0]
-	if rec.Grammar != "root ::= @C" {
+	if rec.Grammar != "root ::= /C" {
 		t.Errorf("grammar not sent: %q", rec.Grammar)
 	}
 	if !rec.CachePrompt {
@@ -48,7 +48,7 @@ func TestMockCanaryMatches(t *testing.T) {
 // A llama.cpp-style server enforces the canary and accepts wingtip's own
 // grammar; neither probe consumes a scripted turn.
 func TestVerifyGrammarOK(t *testing.T) {
-	mock := llmtest.New(llmtest.Script{Text: "@D\n"})
+	mock := llmtest.New(llmtest.Script{Text: "/D\n"})
 	defer mock.Close()
 	c := &Client{BaseURL: mock.URL(), Model: "m", Grammar: "root ::= x"}
 	if err := c.VerifyGrammar(context.Background()); err != nil {
@@ -62,7 +62,7 @@ func TestVerifyGrammarOK(t *testing.T) {
 		t.Errorf("probe grammars: %q / %q", reqs[0].Grammar, reqs[1].Grammar)
 	}
 	resp, err := c.Complete(context.Background(), Request{Messages: []Message{UserText("go")}})
-	if err != nil || resp.Text != "@D\n" {
+	if err != nil || resp.Text != "/D\n" {
 		t.Fatalf("first real turn after the probes: %q, %v", resp.Text, err)
 	}
 }
@@ -142,7 +142,7 @@ func TestNonStreamingReply(t *testing.T) {
 		body, _ := io.ReadAll(r.Body)
 		got.Write(body)
 		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprint(w, `{"choices":[{"message":{"content":"@D\n"}}],"usage":{"prompt_tokens":7,"completion_tokens":2}}`)
+		fmt.Fprint(w, `{"choices":[{"message":{"content":"/D\n"}}],"usage":{"prompt_tokens":7,"completion_tokens":2}}`)
 	}))
 	defer srv.Close()
 	c := &Client{BaseURL: srv.URL + "/v1", Model: "m", Grammar: "root ::= x"}
@@ -150,7 +150,7 @@ func TestNonStreamingReply(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if resp.Text != "@D\n" || resp.Usage.PromptTokens != 7 || resp.Usage.CompletionTokens != 2 {
+	if resp.Text != "/D\n" || resp.Usage.PromptTokens != 7 || resp.Usage.CompletionTokens != 2 {
 		t.Fatalf("response: %+v", resp)
 	}
 	if !strings.Contains(got.String(), `"grammar":"root ::= x"`) {
@@ -172,7 +172,7 @@ func TestReasoningSkipsGrammar(t *testing.T) {
 }
 
 func TestImageParts(t *testing.T) {
-	mock := llmtest.New(llmtest.Script{Text: "@T\n"})
+	mock := llmtest.New(llmtest.Script{Text: "/T\n"})
 	defer mock.Close()
 	c := &Client{BaseURL: mock.URL(), Model: "m"}
 	img := []byte{0xff, 0xd8, 0xff, 0x00}

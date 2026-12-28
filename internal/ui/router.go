@@ -1,9 +1,12 @@
-// Package ui implements wingtip's speech/tooltip routing: every model
-// speech line appears in the click-through cursor tooltip immediately,
-// whether TTS is busy or free; when TTS is free the line is spoken aloud
-// and held for the exact audio duration; when busy, new lines show
-// silently with ~700ms latest-wins anti-flicker coalescing (urgent lines
-// bypass coalescing); user barge-in and @D interrupt TTS immediately.
+// Package ui implements wingtip's speech/tooltip routing. Every model
+// speech line appears in the click-through cursor tooltip immediately.
+// When speech is enabled and free, the line is also spoken aloud and held
+// for the exact audio duration; while the voice is busy, routine updates
+// replace each other silently with ~700 ms latest-wins coalescing and are
+// never replayed afterwards (stale routine speech is dropped). Urgent
+// lines (@T, /Q, /D, errors) bypass coalescing immediately. Without a TTS
+// engine every line still hides itself after a readable hold, so the
+// tooltip can never get stuck.
 package ui
 
 import (
@@ -11,6 +14,7 @@ import (
 	"image"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/exec-architect0/wingtip/internal/render"
 )
@@ -43,6 +47,10 @@ type Router struct {
 
 	Coalesce time.Duration // silent-update coalescing (default 700ms)
 
+	// HoldFor scales the tooltip lifetime without speech: the default is
+	// 1.5 s + 40 ms per rune, capped at 2.5 s.
+	HoldFor func(line string) time.Duration
+
 	mu          sync.Mutex
 	ctx         context.Context
 	speakCancel func()
@@ -51,8 +59,10 @@ type Router struct {
 	line    string      // currently displayed line
 	pending string      // coalesced pending line
 	guard   *time.Timer // coalescing guard
+	hold    *time.Timer // tooltip lifetime without speech
 	t       *ttsDone    // completion signal for the active utterance
 	hidden  bool
+	ducked  bool // stage-1 barge-in: routine speech is suspended
 }
 
 type ttsDone chan struct{}
@@ -69,21 +79,31 @@ func NewRouter(ctx context.Context, tts TTS, overlay Overlay, cursor CursorSourc
 		ctx:      ctx,
 		hidden:   true,
 	}
+	r.HoldFor = func(line string) time.Duration {
+		d := 1500*time.Millisecond + time.Duration(utf8.RuneCountInString(line))*40*time.Millisecond
+		if d > 2500*time.Millisecond {
+			d = 2500 * time.Millisecond
+		}
+		return d
+	}
 	return r
 }
 
 // Say routes one routine model speech line.
 func (r *Router) Say(line string) { r.route(line, false) }
 
-// SayUrgent routes an urgent line (bypasses coalescing: @T, @Q, @D,
+// SayUrgent routes an urgent line (bypasses coalescing: /T, /Q, /D,
 // errors) — shown immediately.
 func (r *Router) SayUrgent(line string) { r.route(line, true) }
 
 // InterruptAndSay stops any active TTS, then speaks this line and holds
-// the tooltip for its audio duration (@D completion, barge-in replies).
+// the tooltip for its audio duration (/D completion, barge-in replies).
 func (r *Router) InterruptAndSay(line string) {
+	r.mu.Lock()
 	r.stopSpeakingLocked()
-	r.route(line, false)
+	r.ducked = false
+	r.routeLocked(line, true)
+	r.mu.Unlock()
 }
 
 // StopSpeaking cancels TTS and hides the tooltip.
@@ -93,7 +113,45 @@ func (r *Router) StopSpeaking() {
 	r.stopSpeakingLocked()
 }
 
+// Duck suspends routine speech for stage 1 of barge-in: the active
+// utterance is cut and new routine lines are shown silently until Unduck.
+func (r *Router) Duck() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.ducked {
+		return
+	}
+	r.ducked = true
+	r.stopSpeechOnlyLocked()
+}
+
+// Unduck resumes routine speech.
+func (r *Router) Unduck() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.ducked = false
+}
+
 func (r *Router) stopSpeakingLocked() {
+	r.stopSpeechOnlyLocked()
+	r.pending = ""
+	if r.guard != nil {
+		r.guard.Stop()
+		r.guard = nil
+	}
+	if r.hold != nil {
+		r.hold.Stop()
+		r.hold = nil
+	}
+	if !r.hidden {
+		_ = r.Overlay.Hide()
+		r.hidden = true
+	}
+}
+
+// stopSpeechOnlyLocked cancels the active utterance without touching the
+// tooltip (a duck keeps the current line on screen).
+func (r *Router) stopSpeechOnlyLocked() {
 	if r.speakCancel != nil {
 		r.speakCancel()
 		r.speakCancel = nil
@@ -106,42 +164,46 @@ func (r *Router) stopSpeakingLocked() {
 		r.t = nil
 	}
 	r.busy = false
-	r.pending = ""
-	if r.guard != nil {
-		r.guard.Stop()
-		r.guard = nil
-	}
-	if !r.hidden {
-		_ = r.Overlay.Hide()
-		r.hidden = true
-	}
 }
 
 func (r *Router) route(line string, urgent bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.routeLocked(line, urgent)
+}
 
+func (r *Router) routeLocked(line string, urgent bool) {
+	r.cancelHoldLocked()
 	if urgent || r.Coalesce == 0 {
 		r.showLocked(line)
+		if r.ducked || r.busy || r.TTS == nil {
+			r.armHoldLocked(line)
+			return
+		}
+		r.speakLocked(line)
 		return
 	}
 
-	if r.busy {
-		// TTS is speaking: show the new line silently (do not cut the
-		// active sentence), coalescing rapid updates.
+	if r.busy || r.ducked {
+		// the voice is busy (or suspended for barge-in): show the new line
+		// silently and coalesce rapid updates; routine speech is never
+		// replayed afterwards, so the stale lines are simply dropped
 		if r.guard != nil {
-			// within the guard window: latest-wins, rendered on expiry
 			r.pending = line
 			return
 		}
 		r.showLocked(line)
-		r.pending = ""
+		r.armHoldLocked(line)
 		r.armGuardLocked()
 		return
 	}
 
-	// TTS free: speak aloud and hold the tooltip for the audio duration.
 	r.showLocked(line)
+	if r.TTS == nil {
+		// tooltip-only mode: the line reads itself out, then hides
+		r.armHoldLocked(line)
+		return
+	}
 	r.speakLocked(line)
 }
 
@@ -162,7 +224,7 @@ func (r *Router) showLocked(line string) {
 
 // speakLocked starts an utterance; the tooltip hides when the audio ends.
 func (r *Router) speakLocked(line string) {
-	if r.TTS == nil || r.ctx == nil {
+	if r.TTS == nil || r.ctx == nil || r.ducked {
 		return
 	}
 	r.busy = true
@@ -178,8 +240,10 @@ func (r *Router) speakLocked(line string) {
 	}()
 }
 
-// afterSpeech runs when audio ends: hide the tooltip; if a coalesced
-// pending line exists, show/speak it.
+// afterSpeech runs when audio ends: hide the tooltip. A line that arrived
+// while the voice was busy was already shown silently and is not spoken
+// afterwards: routine speech that is late is stale, and replaying it
+// would keep the tooltip talking long after the model moved on.
 func (r *Router) afterSpeech() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -190,12 +254,11 @@ func (r *Router) afterSpeech() {
 	r.busy = false
 	r.speakCancel = nil
 	r.t = nil
-	if r.pending != "" {
-		line := r.pending
-		r.pending = ""
-		// the pending line was already displayed silently; speak it now
-		// and hold for its audio duration
-		r.speakLocked(line)
+	r.pending = ""
+	r.cancelHoldLocked()
+	if r.guard != nil {
+		r.guard.Stop()
+		r.guard = nil
 	}
 }
 
@@ -210,11 +273,45 @@ func (r *Router) armGuardLocked() {
 			line := r.pending
 			r.pending = ""
 			r.showLocked(line)
+			r.armHoldLocked(line)
 			r.armGuardLocked()
 		} else {
 			r.pending = ""
 		}
 	})
+}
+
+// armHoldLocked hides the tooltip after the readable hold, unless a newer
+// line replaced it or speech took over meanwhile.
+func (r *Router) armHoldLocked(line string) {
+	r.cancelHoldLocked()
+	if r.Overlay == nil {
+		return
+	}
+	d := 1500 * time.Millisecond
+	if r.HoldFor != nil {
+		d = r.HoldFor(line)
+	}
+	if d <= 0 {
+		return
+	}
+	r.hold = time.AfterFunc(d, func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		r.hold = nil
+		if r.busy || r.line != line || r.hidden {
+			return
+		}
+		_ = r.Overlay.Hide()
+		r.hidden = true
+	})
+}
+
+func (r *Router) cancelHoldLocked() {
+	if r.hold != nil {
+		r.hold.Stop()
+		r.hold = nil
+	}
 }
 
 // Displayed returns the currently displayed line (tests, doctor).
@@ -229,4 +326,11 @@ func (r *Router) Busy() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.busy
+}
+
+// Hidden reports whether the tooltip is currently off screen.
+func (r *Router) Hidden() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.hidden
 }

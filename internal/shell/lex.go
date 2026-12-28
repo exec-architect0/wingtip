@@ -52,8 +52,20 @@ func lex(s string) (script, error) {
 		switch {
 		case c == ' ' || c == '\t':
 			i++
-		case c == '#': // a comment starts only at a word boundary
-			return sc, nil
+		case c == '#':
+			// a comment starts a word, never the middle of one: "a#b" is
+			// a word, "a #b" is a comment
+			if i == 0 || strings.IndexByte(meta, s[i-1]) >= 0 {
+				flush() // a comment ends the line, not the words before it
+				return sc, nil
+			}
+			w, next, err := readWord(s, i)
+			if err != nil {
+				return sc, err
+			}
+			i = next
+			cur.words = append(cur.words, w)
+			continue
 		case c == '\n' || c == ';':
 			flush()
 			i++
@@ -223,6 +235,12 @@ func readWord(s string, i int) (word, int, error) {
 				return w, i, errSyntax
 			}
 		case '$', '`':
+			// a dollar with nothing to expand is literal text in sh
+			if c == '$' && (i+1 >= len(s) || !dollarStarts(s[i+1])) {
+				b = append(b, c)
+				i++
+				break
+			}
 			w.dollar = true
 			b = append(b, c)
 			i++
@@ -248,4 +266,14 @@ func readWord(s string, i int) (word, int, error) {
 	}
 	w.text = string(b)
 	return w, i, nil
+}
+
+// dollarStarts reports whether the character after a "$" begins an
+// expansion (a name, a brace, a parenthesis or a special parameter).
+func dollarStarts(c byte) bool {
+	switch {
+	case c == '{', c == '(', c == '?', c == '#', c == '$', c == '!', c == '@', c == '*', c == '-', c == '\'':
+		return true
+	}
+	return c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_'
 }

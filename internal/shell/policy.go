@@ -72,6 +72,7 @@ func (r optRules) split(args []string) ([]string, bool) {
 
 func (r optRules) longOK(name string) bool {
 	for _, l := range r.long {
+		l = strings.TrimPrefix(l, "--") // name arrives without the dashes
 		if strings.HasSuffix(l, "=") {
 			if strings.HasPrefix(name, l) {
 				return true

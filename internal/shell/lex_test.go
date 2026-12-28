@@ -34,7 +34,7 @@ func TestLexCommandsAndWords(t *testing.T) {
 		{`echo 'a > b' | "grep" -c "x;y"`, [][]string{{"echo", "a > b"}, {"grep", "-c", "x;y"}}},
 		{`echo a\;b`, [][]string{{"echo", "a;b"}}},
 		{"ls\\\n -l", [][]string{{"ls", "-l"}}},
-		{"echo a#b # a comment", [][]string{{"echo", "a#b"}}},
+		{"echo a#b # a comment", [][]string{{"echo", "a#b"}}}, // the comment ends the line
 		{"# only a comment", nil},
 		{`echo ""`, [][]string{{"echo", ""}}},
 		{`echo "say \"hi\""`, [][]string{{"echo", `say "hi"`}}},
@@ -117,7 +117,7 @@ func TestLexWordExpansions(t *testing.T) {
 		{"$'\\x41'", want{dollar: true}},
 		{`"$HOME"`, want{dollar: true}},
 		{"\"`ls`\"", want{dollar: true}}, // a backtick is live inside double quotes
-		{"main$", want{}}, // a $ that expands nothing is a literal
+		{"main$", want{}},                // a $ that expands nothing is a literal
 		{`\$HOME`, want{}},
 		{`'$HOME'`, want{}},
 		{"*.go", want{glob: true}},
@@ -148,7 +148,8 @@ func TestLexQuoteRemoval(t *testing.T) {
 		`"a\"b"`:         `a"b`,
 		`"a\\b"`:         `a\b`,
 		`"a\qb"`:         `a\qb`,
-		"a\\b":           `a\b`,
+		"a\\b":           "ab",  // sh removes the backslash
+		"a\\\\b":         `a\b`, // two backslashes leave one
 		`"x\<newline>y"`: "xy",
 	}
 	for in, want := range cases {

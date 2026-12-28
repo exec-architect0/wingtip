@@ -265,3 +265,105 @@ func contains(list []string, s string) bool {
 	}
 	return false
 }
+
+// Without a TTS engine the tooltip must hide itself: a routine line is
+// held for a readable moment scaled to its length, not forever.
+func TestTooltipOnly_HidesAfterReadableHold(t *testing.T) {
+	r, ov := newTestRouter(nil)
+	r.Say("opening firefox and searching")
+	if ov.last() != "opening firefox and searching" {
+		t.Fatalf("tooltip %q", ov.last())
+	}
+	if r.Busy() {
+		t.Fatal("no TTS engine means the router is never busy")
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && ov.hiddenCount() == 0 {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if ov.hiddenCount() != 1 {
+		t.Fatalf("tooltip hid %d times, want exactly one readable hold", ov.hiddenCount())
+	}
+}
+
+// The hold is scaled to the line: a long line stays longer than a short
+// one, and it never exceeds the 2.5 s ceiling.
+func TestHoldForScalesWithLength(t *testing.T) {
+	r, _ := newTestRouter(nil)
+	short := r.HoldFor("ok")
+	long := r.HoldFor(strings.Repeat("word ", 40))
+	if short >= long {
+		t.Fatalf("a longer line must be held longer: %v vs %v", short, long)
+	}
+	if long > 2500*time.Millisecond {
+		t.Fatalf("hold %v exceeds the 2.5s ceiling", long)
+	}
+	if short < 1500*time.Millisecond {
+		t.Fatalf("hold %v is shorter than the 1.5s floor", short)
+	}
+}
+
+// Routine updates that arrive while the voice is busy are shown silently
+// and are never spoken afterwards.
+func TestBusyRoutineUpdate_IsNeverReplayed(t *testing.T) {
+	tts := &fakeTTS{blockFor: 250 * time.Millisecond}
+	r, ov := newTestRouter(tts)
+	r.Say("first")
+	time.Sleep(40 * time.Millisecond)
+	r.Say("second")
+	time.Sleep(40 * time.Millisecond)
+	r.Say("third")
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) && tts.cancelCount() == 0 && r.Busy() {
+		time.Sleep(20 * time.Millisecond)
+	}
+	time.Sleep(300 * time.Millisecond) // long after the first utterance ended
+	spoken := tts.spoken()
+	if len(spoken) != 1 || spoken[0] != "first" {
+		t.Fatalf("only the first line may be spoken, got %v", spoken)
+	}
+	_ = ov
+}
+
+// Urgent lines bypass coalescing even when a routine update is already
+// pending in the guard window.
+func TestUrgentBypassesPendingRoutineLine(t *testing.T) {
+	tts := &fakeTTS{blockFor: 200 * time.Millisecond}
+	r, ov := newTestRouter(tts)
+	r.Say("routine one")
+	r.Say("routine two") // inside the guard window: coalesced
+	r.SayUrgent("[thinking]")
+	if ov.last() != "[thinking]" {
+		t.Fatalf("urgent line must be shown immediately, got %q", ov.last())
+	}
+}
+
+// Duck suspends routine speech for stage 1 of barge-in and cuts the
+// active utterance; Unduck restores it.
+func TestDuckCutsSpeechAndHoldsRoutineLines(t *testing.T) {
+	tts := &fakeTTS{blockFor: 400 * time.Millisecond}
+	r, _ := newTestRouter(tts)
+	r.Say("a long sentence")
+	time.Sleep(40 * time.Millisecond)
+	r.Duck()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && tts.cancelCount() == 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if tts.cancelCount() == 0 {
+		t.Fatal("duck must cancel the active utterance")
+	}
+	r.Say("routine while ducked")
+	if len(tts.spoken()) != 1 {
+		t.Fatalf("routine speech must stay silent while ducked, got %v", tts.spoken())
+	}
+	r.Unduck()
+	r.Say("after undock")
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && len(tts.spoken()) < 2 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if len(tts.spoken()) != 2 {
+		t.Fatalf("speech must resume after undock, got %v", tts.spoken())
+	}
+}

@@ -23,7 +23,7 @@ func TestSystemPromptIncludesIndexes(t *testing.T) {
 		t.Fatalf("%+v", skills)
 	}
 	p := SystemPrompt(skills, notes, nil, "Be terse.")
-	for _, want := range []string{"firefox-search", "Be terse.", "@C x y", "@D", "@W sec", "0..1000"} {
+	for _, want := range []string{"firefox-search", "Be terse.", "/C x y", "/D", "/W sec", "0..1000"} {
 		if !strings.Contains(p, want) {
 			t.Errorf("prompt missing %q", want)
 		}
@@ -32,7 +32,7 @@ func TestSystemPromptIncludesIndexes(t *testing.T) {
 
 func TestRecordOutcomePersists(t *testing.T) {
 	dir := t.TempDir()
-	if err := RecordOutcome(Dirs{State: dir}, "open firefox and search", "DONE: @C"); err != nil {
+	if err := RecordOutcome(Dirs{State: dir}, "open firefox and search", "DONE: /C"); err != nil {
 		t.Fatal(err)
 	}
 	ms := ListMemories(Dirs{State: dir})

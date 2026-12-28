@@ -291,13 +291,10 @@ func getBody(ctx context.Context, url string) ([]byte, int, error) {
 // binary is reused unless refresh is set. It returns the binary path and
 // the build tag.
 func DownloadServer(ctx context.Context, pin string, refresh bool) (string, string, error) {
-	bin := filepath.Join(binDir(), "llama-server")
-	if !refresh && fileExists(bin) {
-		build := ServerBuild()
-		if build == "" {
-			build = "cached"
+	if !refresh {
+		if bin, build, ok := cachedServer(); ok {
+			return bin, build, nil
 		}
-		return bin, build, nil
 	}
 	build, err := resolveBuild(ctx, serverRepo, pin)
 	if err != nil {
@@ -312,13 +309,40 @@ func DownloadServer(ctx context.Context, pin string, refresh bool) (string, stri
 		return "", "", fmt.Errorf("llama-server download failed: %w", err)
 	}
 	defer os.Remove(tmp)
-	if err := extractTarGzSingle(tmp, bin, "llama-server"); err != nil {
+	// The release binary is dynamically linked against the libggml and
+	// libllama that ship in the same archive, so the whole build is
+	// unpacked into one directory and run from there with
+	// LD_LIBRARY_PATH pointing at it. Extracting only the executable
+	// leaves the loader unable to find its libraries, which is exactly
+	// what "llama-server exited with status 127" meant.
+	dir := binDir()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", "", err
 	}
-	if err := os.WriteFile(bin+".build", []byte(build+"\n"), 0o644); err != nil {
+	if err := extractTarGzAll(tmp, dir); err != nil {
+		return "", "", err
+	}
+	bin := filepath.Join(dir, "llama-server")
+	if !fileExists(bin) {
+		return "", "", fmt.Errorf("llama-server not found in the %s archive", build)
+	}
+	if err := os.WriteFile(filepath.Join(binDir(), "llama-server.build"), []byte(build+"\n"), 0o644); err != nil {
 		return "", "", err
 	}
 	return bin, build, nil
+}
+
+// cachedServer returns the unpacked build directory when it is still
+// there (the binary alone is not enough: it needs its libraries).
+func cachedServer() (string, string, bool) {
+	build := ServerBuild()
+	if build == "" {
+		build = "cached"
+	}
+	if bin := filepath.Join(binDir(), "llama-server"); fileExists(bin) {
+		return bin, build, true
+	}
+	return "", "", false
 }
 
 // ModelFiles are the resolved local model files.
@@ -655,6 +679,66 @@ func clampS(s string) string {
 func fileExists(p string) bool {
 	st, err := os.Stat(p)
 	return err == nil && st.Mode().IsRegular()
+}
+
+// extractTarGzAll unpacks a whole release archive into dst, keeping the
+// executable bits and refusing paths that escape dst.
+func extractTarGzAll(archive, dst string) error {
+	f, err := os.Open(archive)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	gz, err := gzip.NewReader(f)
+	if err != nil {
+		return err
+	}
+	tr := tar.NewReader(gz)
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		name := filepath.Clean(hdr.Name)
+		if name == ".." || strings.HasPrefix(name, ".."+string(filepath.Separator)) || filepath.IsAbs(name) {
+			return fmt.Errorf("archive path escapes the destination: %s", hdr.Name)
+		}
+		// a release archive wraps its files in one top-level directory
+		// (llama-<build>/...); the build is unpacked flat so the binary
+		// sits beside the libraries it links against
+		if dir := filepath.Dir(name); dir != "." {
+			name = filepath.Base(name)
+		}
+		target := filepath.Join(dst, name)
+		switch hdr.Typeflag {
+		case tar.TypeDir:
+			if err := os.MkdirAll(target, 0o755); err != nil {
+				return err
+			}
+		case tar.TypeReg:
+			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+				return err
+			}
+			mode := os.FileMode(hdr.Mode) & 0o777
+			if mode == 0 {
+				mode = 0o644
+			}
+			out, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, mode)
+			if err != nil {
+				return err
+			}
+			if _, err := io.Copy(out, tr); err != nil {
+				out.Close()
+				return err
+			}
+			if err := out.Close(); err != nil {
+				return err
+			}
+		}
+	}
 }
 
 // extractTarGzSingle extracts the regular file called name (by base name,

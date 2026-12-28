@@ -52,8 +52,16 @@ jobs:
         with: { go-version: '1.27' }
       - name: install X11 + D-Bus tooling
         run: sudo apt-get update && sudo apt-get install -y xvfb dbus-x11
+      # xvfb-run's display handshake is flaky on a shared runner: start the
+      # server ourselves, with access control off, and wait for the socket
       - name: full-stack e2e (Xvfb real X server + mock model)
-        run: xvfb-run -a go test -count=1 -timeout 120s -v ./internal/e2e/ ./internal/x11/
+        run: |
+          Xvfb :99 -screen 0 1280x1024x24 -ac -nolisten tcp >/tmp/xvfb.log 2>&1 &
+          for i in $(seq 1 50); do
+            [ -S /tmp/.X11-unix/X99 ] && break
+            sleep 0.2
+          done
+          DISPLAY=:99 go test -count=1 -timeout 180s -v ./internal/e2e/ ./internal/x11/
 
   e2e-portal:
     runs-on: ubuntu-latest

@@ -25,6 +25,11 @@ const (
 
 	// UnchangedMarker is the transcript marker sent instead of an image.
 	UnchangedMarker = "[screen unchanged]"
+
+	// TextOnlyMarker is the transcript marker for a turn that carries
+	// text only: the previous /X turn put its output in the transcript,
+	// so the same frame is not sent again.
+	TextOnlyMarker = "[no screenshot: the previous turn returned text only]"
 )
 
 // Thumbnail computes a 160x100 grayscale box-average of an RGBA frame.

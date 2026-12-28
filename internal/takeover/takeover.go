@@ -6,11 +6,14 @@
 package takeover
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -86,7 +89,13 @@ func New(pattern string) *Monitor {
 		if err != nil {
 			continue
 		}
+		name := deviceName(f)
 		f.Close()
+		// the virtual device wingtip injects through is not the user:
+		// watching it would pause the agent on its own actions
+		if IsSelfDevice(name) {
+			continue
+		}
 		readable = append(readable, d)
 	}
 	if len(readable) == 0 {
@@ -300,6 +309,142 @@ func (u *Uinput) MoveAbs(x, y int) error {
 	return u.emit(evSyn, 0, 0)
 }
 
+// Button presses or releases one button without moving the pointer.
+func (u *Uinput) Button(btn uint16, down bool) error {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	v := int32(0)
+	if down {
+		v = 1
+	}
+	_ = u.emit(evKey, btn, v)
+	return u.emit(evSyn, 0, 0)
+}
+
+// ClickAt moves to (x, y) and clicks with the given button.
+func (u *Uinput) ClickAt(x, y int, btn uint16) error {
+	u.mu.Lock()
+	_ = u.emit(evAbs, absX, int32(clamp1000(x)))
+	_ = u.emit(evAbs, absY, int32(clamp1000(y)))
+	_ = u.emit(evSyn, 0, 0)
+	_ = u.emit(evKey, btn, 1)
+	_ = u.emit(evSyn, 0, 0)
+	_ = u.emit(evKey, btn, 0)
+	u.mu.Unlock()
+	return u.emit(evSyn, 0, 0)
+}
+
+// DoubleClick clicks twice with a short gap, the way a toolkit expects.
+func (u *Uinput) DoubleClick(x, y int) error {
+	if err := u.ClickAt(x, y, btnLeft); err != nil {
+		return err
+	}
+	time.Sleep(40 * time.Millisecond)
+	return u.ClickAt(x, y, btnLeft)
+}
+
+// RightClick presses the right button at (x, y).
+func (u *Uinput) RightClick(x, y int) error { return u.ClickAt(x, y, btnRight) }
+
+// Drag presses at (x1, y1), moves in steps and releases at (x2, y2).
+func (u *Uinput) Drag(x1, y1, x2, y2 int) error {
+	u.mu.Lock()
+	_ = u.emit(evAbs, absX, int32(clamp1000(x1)))
+	_ = u.emit(evAbs, absY, int32(clamp1000(y1)))
+	_ = u.emit(evSyn, 0, 0)
+	_ = u.emit(evKey, btnLeft, 1)
+	_ = u.emit(evSyn, 0, 0)
+	u.mu.Unlock()
+	const steps = 8
+	for i := 1; i <= steps; i++ {
+		x := x1 + (x2-x1)*i/steps
+		y := y1 + (y2-y1)*i/steps
+		u.mu.Lock()
+		_ = u.emit(evAbs, absX, int32(clamp1000(x)))
+		_ = u.emit(evAbs, absY, int32(clamp1000(y)))
+		_ = u.emit(evSyn, 0, 0)
+		u.mu.Unlock()
+		time.Sleep(12 * time.Millisecond)
+	}
+	u.mu.Lock()
+	_ = u.emit(evKey, btnLeft, 0)
+	u.mu.Unlock()
+	return u.emit(evSyn, 0, 0)
+}
+
+// KeyCombo presses a real key combination ("ctrl+alt+t"): every key goes
+// down in order and comes up in reverse, so the toolkit sees one chord.
+func (u *Uinput) KeyCombo(combo string) error {
+	codes, err := comboCodes(combo)
+	if err != nil {
+		return err
+	}
+	u.mu.Lock()
+	for _, c := range codes {
+		_ = u.emit(evKey, c, 1)
+	}
+	_ = u.emit(evSyn, 0, 0)
+	for i := len(codes) - 1; i >= 0; i-- {
+		_ = u.emit(evKey, codes[i], 0)
+	}
+	u.mu.Unlock()
+	return u.emit(evSyn, 0, 0)
+}
+
+// comboCodes parses "ctrl+alt+t" into evdev key codes.
+func comboCodes(combo string) ([]uint16, error) {
+	parts := strings.Split(strings.ToLower(combo), "+")
+	var out []uint16
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		code, ok := keyName(p)
+		if !ok {
+			return nil, fmt.Errorf("uinput: unknown key %q in %q", p, combo)
+		}
+		out = append(out, code)
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("uinput: empty key combo %q", combo)
+	}
+	return out, nil
+}
+
+// keyName maps a key name to its evdev code.
+func keyName(name string) (uint16, bool) {
+	if len(name) == 1 {
+		if r := rune(name[0]); r >= 'a' && r <= 'z' {
+			return uint16(30 + int(r-'a')), true
+		}
+		if r := rune(name[0]); r >= '0' && r <= '9' {
+			if r == '0' {
+				return 11, true
+			}
+			return uint16(1 + int(r-'0')), true
+		}
+	}
+	named := map[string]uint16{
+		"enter": 28, "return": 28, "tab": 15, "space": 57, "esc": 1, "escape": 1,
+		"backspace": 14, "delete": 111, "insert": 110, "home": 102, "end": 107,
+		"pageup": 104, "pagedown": 109, "up": 103, "down": 108, "left": 105, "right": 106,
+		"ctrl": 29, "control": 29, "alt": 56, "shift": 42, "meta": 125, "super": 125, "win": 125,
+		"minus": 12, "equal": 13, "comma": 51, "period": 52, "slash": 53, "backslash": 43,
+		"grave": 41, "apostrophe": 40, "semicolon": 39, "leftbrace": 26, "rightbrace": 27,
+	}
+	if c, ok := named[name]; ok {
+		return c, true
+	}
+	if strings.HasPrefix(name, "f") && len(name) <= 3 {
+		n, err := strconv.Atoi(name[1:])
+		if err == nil && n >= 1 && n <= 12 {
+			return uint16(58 + n), true // KEY_F1 = 59
+		}
+	}
+	return 0, false
+}
+
 // Click presses and releases the left button at (x, y).
 func (u *Uinput) Click(x, y int) error {
 	u.mu.Lock()
@@ -412,4 +557,30 @@ func runeToKeyCode(r rune) (uint16, bool, bool) {
 		return sp.code, sp.shift, true
 	}
 	return 0, false, false
+}
+
+// SelfDeviceName is the name wingtip gives the virtual uinput device it
+// injects input through.
+const SelfDeviceName = "wingtip virtual pointer"
+
+// IsSelfDevice reports whether an input device name belongs to wingtip
+// itself (the uinput device, or anything that names it).
+func IsSelfDevice(name string) bool {
+	return name == SelfDeviceName || strings.Contains(strings.ToLower(name), "wingtip virtual")
+}
+
+// deviceName reads a device's name with EVIOCGNAME, so the monitor can
+// skip the virtual device wingtip creates itself.
+func deviceName(f *os.File) string {
+	buf := make([]byte, 256)
+	// _IOC(_IOC_READ, 'E', 0x06, len) = 0x80000000 | len<<16 | 0x45<<8 | 0x06
+	const eviocgname = 0x80000000 | 256<<16 | 0x45<<8 | 0x06
+	_, _, errno := unix.Syscall(unix.SYS_IOCTL, f.Fd(), eviocgname, uintptr(unsafe.Pointer(&buf[0])))
+	if errno != 0 {
+		return ""
+	}
+	if i := bytes.IndexByte(buf, 0); i >= 0 {
+		buf = buf[:i]
+	}
+	return string(buf)
 }

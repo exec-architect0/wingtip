@@ -3,7 +3,9 @@ package main
 import (
 	"context"
 	"fmt"
+	"image"
 	"os"
+	"sync"
 
 	"github.com/exec-architect0/wingtip/internal/agent"
 	"github.com/exec-architect0/wingtip/internal/bus"
@@ -18,7 +20,8 @@ import (
 )
 
 // runWayland wires the Wayland session: capture via screencopy /
-// ext-image-copy-capture, input via the RemoteDesktop portal (uinput
+// ext-image-copy-capture (and the portal ScreenCast + PipeWire client in
+// the desktop build), input via the RemoteDesktop portal (uinput
 // fallback), tooltip via layer-shell, takeover via evdev.
 func runWayland(ctx context.Context, c config.Config, client *llm.Client) error {
 	wl, err := wayland.ConnectClient("")
@@ -64,7 +67,13 @@ func runWayland(ctx context.Context, c config.Config, client *llm.Client) error 
 			tts = p
 		}
 	}
-	router := ui.NewRouter(ctx, tts, overlay, waylandCursor(wl, overlay))
+
+	// a Wayland client cannot ask for the global pointer position, so the
+	// tooltip follows the last position wingtip injected (and the real
+	// stream size, never a hardcoded 1920x1080)
+	track := newPointerTracker(streamSize[0], streamSize[1])
+	actor = &trackingActor{Actor: actor, tracker: track}
+	router := ui.NewRouter(ctx, tts, overlay, track.cursor())
 
 	tui := &termUI{}
 	runner := shell.Runner{
@@ -78,18 +87,32 @@ func runWayland(ctx context.Context, c config.Config, client *llm.Client) error 
 		Actor:         actor,
 		Speaker:       router,
 		Asker:         tui,
-		Shell:         shellSheller{&runner},
+		Shell:         shell.Sheller{Runner: &runner},
 		SysPrompt:     func() string { return sys },
 		Bus:           bus.New(),
 		ContextWindow: c.EffectiveContext(),
-		Logger:        slogLogger{},
+		OverlayRect: func() image.Rectangle {
+			if overlay == nil {
+				return image.Rectangle{}
+			}
+			return overlay.Bounds()
+		},
+		Logger: slogLogger{},
 	})
 	registerOutcomeRecorder(ag, dirs)
-	_ = streamSize
 
 	if c.Voice.Enabled {
 		if err := startVoice(ctx, c, ag); err != nil {
 			fmt.Fprintf(os.Stderr, "voice disabled: %v\n", err)
+		}
+	}
+
+	// hardware takeover: evdev is the only source on Wayland (there is no
+	// global pointer to poll), and it is ignored for wingtip's own device
+	if !c.Agent.NoTakeover {
+		if m := takeover.New("/dev/input/event*"); m != nil {
+			go m.Run(ctx)
+			go relayTakeover(m.Events(), ag)
 		}
 	}
 	return serveLoop(ctx, ag, tui)
@@ -118,25 +141,84 @@ func waylandInput(wl *wayland.Client) (agent.Actor, [2]int, error) {
 }
 
 // uinputActor adapts the uinput device to agent.Actor (normalized coords).
+// Every method injects the real event sequence: a double click is two
+// clicks, a right click uses BTN_RIGHT, a drag presses, moves and
+// releases, and a key combo presses the whole chord.
 type uinputActor struct{ u *takeover.Uinput }
 
 func (a uinputActor) Click(x, y int) error          { return a.u.Click(x, y) }
-func (a uinputActor) DoubleClick(x, y int) error    { return a.u.Click(x, y) }
-func (a uinputActor) RightClick(x, y int) error     { return a.u.Click(x, y) }
+func (a uinputActor) DoubleClick(x, y int) error    { return a.u.DoubleClick(x, y) }
+func (a uinputActor) RightClick(x, y int) error     { return a.u.RightClick(x, y) }
 func (a uinputActor) Move(x, y int) error           { return a.u.MoveAbs(x, y) }
-func (a uinputActor) Drag(x1, y1, x2, y2 int) error { return a.u.MoveAbs(x1, y1) }
+func (a uinputActor) Drag(x1, y1, x2, y2 int) error { return a.u.Drag(x1, y1, x2, y2) }
 func (a uinputActor) Scroll(dx, dy int) error       { return a.u.Scroll(dx, dy) }
 func (a uinputActor) Type(text string) error        { return a.u.Type(text) }
-func (a uinputActor) Key(combo string) error        { return a.u.Type(combo) }
+func (a uinputActor) Key(combo string) error        { return a.u.KeyCombo(combo) }
 
-// waylandCursor approximates the cursor from the overlay position.
-func waylandCursor(wl *wayland.Client, overlay ui.Overlay) ui.CursorSource {
-	return func() (int, int, int, int) {
-		if overlay != nil {
-			if b := overlay.Bounds(); !b.Empty() {
-				return b.Min.X, b.Min.Y, 1920, 1080
-			}
-		}
-		return 960, 540, 1920, 1080
+// pointerTracker remembers where wingtip last injected the pointer in
+// normalized coordinates, and the real stream size to map them onto.
+type pointerTracker struct {
+	mu   sync.Mutex
+	x, y int
+	w, h int
+	seen bool
+}
+
+func newPointerTracker(w, h int) *pointerTracker {
+	if w <= 0 || h <= 0 {
+		w, h = 1, 1
 	}
+	return &pointerTracker{w: w, h: h}
+}
+
+func (p *pointerTracker) note(x, y int) {
+	p.mu.Lock()
+	p.x, p.y, p.seen = x, y, true
+	p.mu.Unlock()
+}
+
+// cursor returns the tooltip cursor source: the last injected position
+// in stream pixels, with the screen center as the fallback.
+func (p *pointerTracker) cursor() ui.CursorSource {
+	return func() (int, int, int, int) {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		w, h := p.w, p.h
+		if !p.seen {
+			return w / 2, h / 2, w, h
+		}
+		return p.x * w / 1000, p.y * h / 1000, w, h
+	}
+}
+
+// trackingActor records every injected pointer position before handing it
+// to the real backend.
+type trackingActor struct {
+	agent.Actor
+	tracker *pointerTracker
+}
+
+func (a *trackingActor) Click(x, y int) error {
+	a.tracker.note(x, y)
+	return a.Actor.Click(x, y)
+}
+
+func (a *trackingActor) DoubleClick(x, y int) error {
+	a.tracker.note(x, y)
+	return a.Actor.DoubleClick(x, y)
+}
+
+func (a *trackingActor) RightClick(x, y int) error {
+	a.tracker.note(x, y)
+	return a.Actor.RightClick(x, y)
+}
+
+func (a *trackingActor) Move(x, y int) error {
+	a.tracker.note(x, y)
+	return a.Actor.Move(x, y)
+}
+
+func (a *trackingActor) Drag(x1, y1, x2, y2 int) error {
+	a.tracker.note(x2, y2)
+	return a.Actor.Drag(x1, y1, x2, y2)
 }

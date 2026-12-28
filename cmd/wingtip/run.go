@@ -75,7 +75,7 @@ func runX11(ctx context.Context, c config.Config, client *llm.Client) error {
 		overlay = nil // tooltip unavailable: degrade gracefully
 	}
 
-	ag, _, tui := buildAgent(ctx, c, client, capturer, actor, overlay)
+	ag, _, tui := buildAgent(ctx, c, client, capturer, actor, overlay, x11CursorOf(conn))
 	if ag == nil {
 		return fmt.Errorf("agent wiring failed")
 	}
@@ -92,7 +92,7 @@ func runX11(ctx context.Context, c config.Config, client *llm.Client) error {
 // buildAgent assembles the engine deps, the speech router and the
 // terminal front end.
 func buildAgent(ctx context.Context, c config.Config, client *llm.Client,
-	capturer agent.Capturer, actor agent.Actor, overlay ui.Overlay) (*agent.Agent, *ui.Router, *termUI) {
+	capturer agent.Capturer, actor agent.Actor, overlay ui.Overlay, cursor ui.CursorSource) (*agent.Agent, *ui.Router, *termUI) {
 
 	dirs := memory.DefaultDirs()
 	skills, notes, personality := memory.Load(dirs)
@@ -110,7 +110,7 @@ func buildAgent(ctx context.Context, c config.Config, client *llm.Client,
 	if overlay != nil {
 		ov = overlay
 	}
-	router := ui.NewRouter(ctx, tts, ov, x11CursorOf(overlay))
+	router := ui.NewRouter(ctx, tts, ov, cursor)
 	router.DX = c.UI.TooltipDX
 	router.DY = c.UI.TooltipDY
 
@@ -126,7 +126,7 @@ func buildAgent(ctx context.Context, c config.Config, client *llm.Client,
 		Actor:         actor,
 		Speaker:       router,
 		Asker:         tui,
-		Shell:         shellSheller{&runner},
+		Shell:         shell.Sheller{Runner: &runner},
 		SysPrompt:     func() string { return sys },
 		Bus:           bus.New(),
 		ContextWindow: c.EffectiveContext(),
@@ -149,17 +149,18 @@ func buildAgent(ctx context.Context, c config.Config, client *llm.Client,
 	return ag, router, tui
 }
 
-// x11CursorOf approximates the cursor position from the overlay (its
-// top-left region is where wingtip last acted) with a screen-center
-// fallback.
-func x11CursorOf(overlay ui.Overlay) ui.CursorSource {
+// x11CursorOf reports the real pointer position and the real screen size
+// (X11 pixels, which is what the capture and the tooltip use). The center
+// of the screen is only the fallback for the instant before the server
+// answers its first QueryPointer.
+func x11CursorOf(conn *x11.Conn) ui.CursorSource {
 	return func() (int, int, int, int) {
-		if overlay != nil {
-			if b := overlay.Bounds(); !b.Empty() {
-				return b.Min.X, b.Min.Y, 1920, 1080
-			}
+		w, h := conn.Geometry()
+		x, y, ok := conn.QueryPointer()
+		if !ok {
+			return w / 2, h / 2, w, h
 		}
-		return 960, 540, 1920, 1080
+		return x, y, w, h
 	}
 }
 

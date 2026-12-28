@@ -103,12 +103,12 @@ type Speaker interface {
 	StopSpeaking()
 }
 
-// Asker renders an @Q choice card.
+// Asker renders a /Q choice card.
 type Asker interface {
 	Ask(ctx context.Context, question string, options []string) (int, bool)
 }
 
-// Sheller runs a gated @X command.
+// Sheller runs a gated /X command.
 type Sheller interface {
 	Run(ctx context.Context, command string) (output string, ran bool)
 }
@@ -127,9 +127,13 @@ type Agent struct {
 	interruptCh chan string
 	stopCh      chan struct{}
 
-	// holdMu guards holdCh, the soft-pause gate of stage-1 barge-in.
-	holdMu sync.Mutex
-	holdCh chan struct{} // closed while no hold is active
+	// holdMu guards holdCh, the soft-pause gate of stage-1 barge-in, and
+	// holdGen. holdGen changes on every interrupt or stop, so a hold that
+	// is released in the same instant as an interrupt can never let the
+	// cancelled turn act.
+	holdMu  sync.Mutex
+	holdCh  chan struct{} // closed while no hold is active
+	holdGen uint64
 }
 
 type submit struct {
@@ -154,6 +158,13 @@ type taskState struct {
 	// lastTurnExecuted: the previous turn executed an input action (for
 	// the unchanged-after-action anti-loop streak).
 	lastTurnExecuted bool
+	// forceImage sends a screenshot on the next turn even when the screen
+	// did not change (/V asked to look right now).
+	forceImage bool
+	// skipImage sends no screenshot on the next turn: a /X turn returned
+	// its output as text, so re-sending the same frame would only burn
+	// tokens and break the prompt cache.
+	skipImage bool
 }
 
 // New creates the agent.
@@ -219,6 +230,7 @@ func (a *Agent) Resume() {
 // task instead, so a spoken correction that lands just after a task
 // finished is never dropped.
 func (a *Agent) Interrupt(message string) {
+	a.bumpHoldGen()
 	select {
 	case a.interruptCh <- message:
 	default:
@@ -250,6 +262,14 @@ func (a *Agent) ReleaseHold() {
 	}
 }
 
+// holdGeneration reads the counter that changes on every interrupt or
+// stop.
+func (a *Agent) holdGeneration() uint64 {
+	a.holdMu.Lock()
+	defer a.holdMu.Unlock()
+	return a.holdGen
+}
+
 // waitIfHeld blocks while a Hold is active. It returns false when ctx
 // ends first.
 func (a *Agent) waitIfHeld(ctx context.Context) bool {
@@ -258,7 +278,10 @@ func (a *Agent) waitIfHeld(ctx context.Context) bool {
 	a.holdMu.Unlock()
 	select {
 	case <-ch:
-		return true
+		// a release and a cancellation can land together; the
+		// cancelled turn must never act on the strength of the
+		// release alone
+		return ctx.Err() == nil
 	case <-ctx.Done():
 		return false
 	}
@@ -266,10 +289,19 @@ func (a *Agent) waitIfHeld(ctx context.Context) bool {
 
 // StopTask ends the running task (the agent keeps listening).
 func (a *Agent) StopTask() {
+	a.bumpHoldGen()
 	select {
 	case a.stopCh <- struct{}{}:
 	default:
 	}
+}
+
+// bumpHoldGen invalidates every dispatch that is waiting for a hold: the
+// release that follows an interrupt must not let the cancelled turn act.
+func (a *Agent) bumpHoldGen() {
+	a.holdMu.Lock()
+	a.holdGen++
+	a.holdMu.Unlock()
 }
 
 // Run is the outer loop: it listens forever (never exits when a task
@@ -523,10 +555,17 @@ func (a *Agent) innerLoop(taskCtx context.Context, t *taskState) (out result) {
 			}
 		}
 		var parts []llm.Part
-		if changed || t.lastImage == nil {
+		switch {
+		case t.skipImage:
+			// the previous /X turn already put its output in the
+			// transcript: no frame is sent for this turn
+			parts = append(parts, llm.Part{Text: diff.TextOnlyMarker})
+			t.skipImage = false
+		case changed || t.lastImage == nil || t.forceImage:
 			parts = append(parts, llm.Part{Image: &llm.ImageRef{Data: encodeFrame(frame.Image), Mime: "image/jpeg"}})
 			t.lastImage = frame
-		} else {
+			t.forceImage = false
+		default:
 			parts = append(parts, llm.Part{Text: diff.UnchangedMarker})
 		}
 		t.lastThumb = thumb
@@ -554,7 +593,7 @@ func (a *Agent) innerLoop(taskCtx context.Context, t *taskState) (out result) {
 		if perr != nil {
 			a.deps.Logger.Printf("protocol: unparseable response: %v", perr)
 			t.appendAssistant(llm.Assistant(resp.Text))
-			t.appendUser(llm.UserText("[protocol error: your response was not a valid action; reply with exactly one @verb]"))
+			t.appendUser(llm.UserText("[protocol error: your response was not a valid action; reply with exactly one /verb]"))
 			t.noAction++
 			if t.noAction >= 3 {
 				t.noAction = 0
@@ -564,7 +603,7 @@ func (a *Agent) innerLoop(taskCtx context.Context, t *taskState) (out result) {
 		}
 		t.appendAssistant(llm.Assistant(resp.Text))
 
-		// 5. speech — @D turns defer their speech to the interrupting
+		// 5. speech - /D turns defer their speech to the interrupting
 		// completion speak inside dispatch
 		if m.Action == nil || m.Action.Kind != protocol.KDone {
 			for _, s := range m.Speech {
@@ -574,15 +613,15 @@ func (a *Agent) innerLoop(taskCtx context.Context, t *taskState) (out result) {
 
 		// 6. dispatch the action
 		if m.Action == nil {
-			t.noAction++
-			if t.noAction >= 3 {
-				t.noAction = 0
-				a.autoThink(loopCtx, t, "you have only spoken for 3 turns; act or finish")
+			// Speech with no verb is the answer: the task ends
+			// here, with no further screenshots.
+			summary := strings.Join(m.Speech, " ")
+			if summary == "" {
+				summary = "Done."
 			}
-			if loopCtx.Err() != nil {
-				return result{kind: rStopped}
-			}
-			continue
+			t.appendUser(llm.UserText("[task complete: text answer]"))
+			a.deps.Bus.Publish(bus.TaskDone{Summary: summary})
+			return result{kind: rDone}
 		}
 		t.noAction = 0
 		if a.dispatch(loopCtx, t, m.Action, m.Speech) {
@@ -650,8 +689,11 @@ func (a *Agent) retryOrFail(retries *int, what, msg string, t *taskState) bool {
 // dispatch executes one action; returns true when the task is done.
 func (a *Agent) dispatch(ctx context.Context, t *taskState, act *protocol.Action, speech []string) bool {
 	// stage-1 barge-in gate: nothing reaches the desktop while the voice
-	// front-end is checking whether a human started talking
-	if !a.waitIfHeld(ctx) {
+	// front-end is checking whether a human started talking. The hold
+	// ends either because speech ended (the turn proceeds) or because
+	// the turn itself was interrupted (the action must not run).
+	gen := a.holdGeneration()
+	if !a.waitIfHeld(ctx) || ctx.Err() != nil || a.holdGeneration() != gen {
 		return false
 	}
 	t.lastTurnExecuted = false
@@ -702,6 +744,13 @@ func (a *Agent) dispatch(ctx context.Context, t *taskState, act *protocol.Action
 		return false
 	case protocol.KShell:
 		a.shell(ctx, t, act)
+		return false
+	case protocol.KPeek:
+		// one-shot look: the next turn carries a fresh screenshot
+		// even when the screen did not change
+		t.forceImage = true
+		t.appendUser(llm.UserText("[one-shot look: a fresh screenshot follows]"))
+		broadcast(true)
 		return false
 	case protocol.KThink:
 		a.think(ctx, t, "explicit reasoning request")
@@ -781,7 +830,7 @@ func (a *Agent) settle(ctx context.Context, t *taskState, before *Frame) {
 	}
 }
 
-// watch implements @W: wait until the screen changes or the timeout;
+// watch implements /W: wait until the screen changes or the timeout;
 // wakes immediately on interrupt (loopCtx cancellation).
 func (a *Agent) maskRect(f *Frame) image.Rectangle {
 	if a.deps.OverlayRect == nil {
@@ -818,7 +867,7 @@ func (a *Agent) watch(ctx context.Context, t *taskState, act *protocol.Action) {
 	}
 }
 
-// plainPause implements @P: plain interruptible sleep.
+// plainPause implements /P: plain interruptible sleep.
 func (a *Agent) plainPause(ctx context.Context, act *protocol.Action) {
 	select {
 	case <-ctx.Done():
@@ -826,7 +875,7 @@ func (a *Agent) plainPause(ctx context.Context, act *protocol.Action) {
 	}
 }
 
-// ask implements the @Q choice card.
+// ask implements the /Q choice card.
 func (a *Agent) ask(ctx context.Context, t *taskState, act *protocol.Action) {
 	idx, ok := a.deps.Asker.Ask(ctx, act.Question, act.Options)
 	if !ok || idx < 0 || idx >= len(act.Options) {
@@ -836,7 +885,7 @@ func (a *Agent) ask(ctx context.Context, t *taskState, act *protocol.Action) {
 	t.appendUser(llm.UserText(fmt.Sprintf("[user chose option %d: %s]", idx+1, act.Options[idx])))
 }
 
-// shell implements the @X gated command.
+// shell implements the /X gated command.
 func (a *Agent) shell(ctx context.Context, t *taskState, act *protocol.Action) {
 	a.deps.Speaker.SayUrgent("[shell] " + act.Text)
 	out, ran := a.deps.Shell.Run(ctx, act.Text)
@@ -847,9 +896,11 @@ func (a *Agent) shell(ctx context.Context, t *taskState, act *protocol.Action) {
 		note = fmt.Sprintf("[shell not run: %s]\n%s", act.Text, out)
 	}
 	t.appendUser(llm.UserText(note))
+	// the command answered in text: the next turn is text-only
+	t.skipImage = true
 }
 
-// think implements @T: a separate reasoning-on request whose content is
+// think implements /T: a separate reasoning-on request whose content is
 // retained in context even if the screen shifted meanwhile (the pre-click
 // diff still protects stale clicks).
 func (a *Agent) think(ctx context.Context, t *taskState, why string) {
@@ -863,7 +914,7 @@ func (a *Agent) think(ctx context.Context, t *taskState, why string) {
 	t.appendUser(llm.UserText("[retained reasoning]: " + strings.TrimSpace(resp.Text)))
 }
 
-// autoThink triggers the @T reasoning pass after anti-loop detection.
+// autoThink triggers the /T reasoning pass after anti-loop detection.
 func (a *Agent) autoThink(ctx context.Context, t *taskState, why string) {
 	a.think(ctx, t, "loop guard: "+why)
 }
@@ -871,7 +922,7 @@ func (a *Agent) autoThink(ctx context.Context, t *taskState, why string) {
 func buildReasoningPrompt(t *taskState, why string) []llm.Message {
 	var msgs []llm.Message
 	msgs = append(msgs, llm.Sys(
-		"You are the reasoning channel of a desktop agent. Analyze the situation and output a SHORT plan (under 120 words): what to try differently, which exact @verb action to take next, and what to verify. Plain text only, no @verbs."))
+		"You are the reasoning channel of a desktop agent. Analyze the situation and output a SHORT plan (under 120 words): what to try differently, which exact /verb action to take next, and what to verify. Plain text only, no /verbs."))
 	recent := t.transcript
 	if len(recent) > 6 {
 		recent = recent[len(recent)-6:]

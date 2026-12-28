@@ -1,10 +1,10 @@
-// Package protocol implements the wingtip @-verb action language and its
+// Package protocol implements the wingtip /-verb action language and its
 // strict parser. The wire form is exactly what build/grammar/wingtip.gbnf
 // allows a llama.cpp server to produce:
 //
 //	("speech ")* final
 //
-// where final is one @-verb or a bare speech line closed by a newline.
+// where final is one /-verb or a bare speech line closed by a newline.
 // There is no lenient second parser: every action request is grammar
 // constrained on the server, so anything that does not parse is a broken
 // turn and is reported as such.
@@ -17,7 +17,7 @@ import (
 	"strings"
 )
 
-// Kind enumerates the @-verbs.
+// Kind enumerates the /-verbs.
 type Kind int
 
 const (
@@ -34,44 +34,47 @@ const (
 	KPause
 	KAsk
 	KThink
+	KPeek
 	KDone
 )
 
 func (k Kind) String() string {
 	switch k {
 	case KClick:
-		return "@C"
+		return "/C"
 	case KDblClick:
-		return "@2"
+		return "/2"
 	case KRightClick:
-		return "@R"
+		return "/R"
 	case KMove:
-		return "@M"
+		return "/M"
 	case KDrag:
-		return "@G"
+		return "/G"
 	case KScroll:
-		return "@S"
+		return "/S"
 	case KType:
-		return "@I"
+		return "/I"
 	case KKey:
-		return "@K"
+		return "/K"
 	case KShell:
-		return "@X"
+		return "/X"
 	case KWatch:
-		return "@W"
+		return "/W"
 	case KPause:
-		return "@P"
+		return "/P"
 	case KAsk:
-		return "@Q"
+		return "/Q"
 	case KThink:
-		return "@T"
+		return "/T"
+	case KPeek:
+		return "/V"
 	case KDone:
-		return "@D"
+		return "/D"
 	}
 	return "?"
 }
 
-// Action is one parsed @-verb with normalized coordinates (0..1000).
+// Action is one parsed /-verb with normalized coordinates (0..1000).
 type Action struct {
 	Kind Kind
 	// Coordinates for click/double/right/move and drag source+target.
@@ -201,8 +204,9 @@ func clamp(s string, n int) string {
 }
 
 // readSay reads one `"speech"` at the front of s; ok=false if s does not
-// start a say line. The speech text may not contain quotes, newlines or @
-// (matching the grammar class [^"\n@]+).
+// start a say line. The speech text may not contain quotes or newlines
+// (the grammar class [^"\n\r]+); a "/" is allowed because speech is
+// always quoted, so a slash inside it can never start a verb.
 func readSay(s string) (rest, line string, ok bool) {
 	if !strings.HasPrefix(s, "\"") {
 		return s, "", false
@@ -213,7 +217,7 @@ func readSay(s string) (rest, line string, ok bool) {
 	}
 	line = s[1 : 1+end]
 	rest = s[1+end+1:]
-	if strings.ContainsAny(line, "\n\r@") {
+	if strings.ContainsAny(line, "\n\r") {
 		return s, "", false
 	}
 	if line == "" {
@@ -222,16 +226,16 @@ func readSay(s string) (rest, line string, ok bool) {
 	return rest, line, true
 }
 
-// parseAction parses exactly one @-verb from the front of s.
+// parseAction parses exactly one /-verb from the front of s.
 func parseAction(s string) (*Action, string, error) {
-	if !strings.HasPrefix(s, "@") {
-		return nil, "", fmt.Errorf("expected an @verb, found %q", clamp(s, 30))
+	if !strings.HasPrefix(s, "/") {
+		return nil, "", fmt.Errorf("expected a /verb, found %q", clamp(s, 30))
 	}
 	verb := verb2(s)
 	var err error
 	var act *Action
 	switch verb {
-	case "@C", "@2", "@R", "@M":
+	case "/C", "/2", "/R", "/M":
 		var x, y int
 		x, y, s, err = twoNums(s[2:])
 		if err != nil {
@@ -239,55 +243,55 @@ func parseAction(s string) (*Action, string, error) {
 		}
 		act = &Action{X: x, Y: y}
 		switch verb {
-		case "@C":
+		case "/C":
 			act.Kind = KClick
-		case "@2":
+		case "/2":
 			act.Kind = KDblClick
-		case "@R":
+		case "/R":
 			act.Kind = KRightClick
-		case "@M":
+		case "/M":
 			act.Kind = KMove
 		}
-	case "@G":
+	case "/G":
 		var x, y, x2, y2 int
 		x, y, x2, y2, s, err = fourNums(s[2:])
 		if err != nil {
 			return nil, "", err
 		}
 		act = &Action{Kind: KDrag, X: x, Y: y, X2: x2, Y2: y2}
-	case "@S":
+	case "/S":
 		var dx, dy int
 		dx, dy, s, err = twoSDeltas(s[2:])
 		if err != nil {
 			return nil, "", err
 		}
 		act = &Action{Kind: KScroll, DX: dx, DY: dy}
-	case "@I", "@K", "@X":
+	case "/I", "/K", "/X":
 		var arg string
 		arg, s, err = readArg(s[2:])
 		if err != nil {
 			return nil, "", err
 		}
 		switch verb {
-		case "@I":
+		case "/I":
 			act = &Action{Kind: KType, Text: arg}
-		case "@K":
+		case "/K":
 			act = &Action{Kind: KKey, Text: arg}
-		case "@X":
+		case "/X":
 			act = &Action{Kind: KShell, Text: arg}
 		}
-	case "@W", "@P":
+	case "/W", "/P":
 		var sec int
 		sec, s, err = oneSec(s[2:])
 		if err != nil {
 			return nil, "", err
 		}
-		if verb == "@W" {
+		if verb == "/W" {
 			act = &Action{Kind: KWatch, Seconds: sec}
 		} else {
 			act = &Action{Kind: KPause, Seconds: sec}
 		}
-	case "@Q":
+	case "/Q":
 		var q string
 		var opts []string
 		q, opts, s, err = readAsk(s[2:])
@@ -295,10 +299,13 @@ func parseAction(s string) (*Action, string, error) {
 			return nil, "", err
 		}
 		act = &Action{Kind: KAsk, Question: q, Options: opts}
-	case "@T":
+	case "/T":
 		act = &Action{Kind: KThink}
 		s = s[2:]
-	case "@D":
+	case "/V":
+		act = &Action{Kind: KPeek}
+		s = s[2:]
+	case "/D":
 		act = &Action{Kind: KDone}
 		s = s[2:]
 	default:
@@ -407,7 +414,7 @@ func readAsk(s string) (q string, opts []string, rest string, err error) {
 		opts = append(opts, o)
 	}
 	if len(opts) < 2 || len(opts) > 4 {
-		return "", nil, "", fmt.Errorf("@Q needs 2..4 options, got %d", len(opts))
+		return "", nil, "", fmt.Errorf("/Q needs 2..4 options, got %d", len(opts))
 	}
 	return q, opts, strings.TrimLeft(s, " \t"), nil
 }
@@ -453,7 +460,7 @@ func (a *Action) Wire() string {
 			fmt.Fprintf(&b, " \"%s\"", sanitize(o))
 		}
 		return b.String()
-	case KThink, KDone:
+	case KThink, KPeek, KDone:
 		return a.Kind.String()
 	}
 	return "?"

@@ -21,23 +21,23 @@ func TestParseCanonical(t *testing.T) {
 		opts     []string
 		noAction bool
 	}{
-		{in: "\"opening chrome\" @C 500 250\n", speech: []string{"opening chrome"}, kind: KClick, x: 500, y: 250},
-		{in: "@C 0 0\n", kind: KClick},
-		{in: "@2 1000 1000\n", kind: KDblClick, x: 1000, y: 1000},
-		{in: "\"hi\" @R 1 2\n", speech: []string{"hi"}, kind: KRightClick, x: 1, y: 2},
-		{in: "@M 50 60\n", kind: KMove, x: 50, y: 60},
-		{in: "@G 10 20 30 40\n", kind: KDrag, x: 10, y: 20, x2: 30, y2: 40},
-		{in: "@S 0 100\n", kind: KScroll, dy: 100},
-		{in: "@S -300 0\n", kind: KScroll, dx: -300},
-		{in: "@I \"hello world @foo it's fine\"\n", kind: KType, text: "hello world @foo it's fine"},
-		{in: "\"typing\" @K \"ctrl+alt+t\"\n", speech: []string{"typing"}, kind: KKey, text: "ctrl+alt+t"},
-		{in: "@X \"df -h\"\n", kind: KShell, text: "df -h"},
-		{in: "@W 5\n", kind: KWatch, sec: 5},
-		{in: "@P 2\n", kind: KPause, sec: 2},
-		{in: "@T\n", kind: KThink},
-		{in: "@D\n", kind: KDone},
-		{in: "\"all done\" @D\n", speech: []string{"all done"}, kind: KDone},
-		{in: "\"a\" \"b\" @C 5 5\n", speech: []string{"a", "b"}, kind: KClick, x: 5, y: 5},
+		{in: "\"opening chrome\" /C 500 250\n", speech: []string{"opening chrome"}, kind: KClick, x: 500, y: 250},
+		{in: "/C 0 0\n", kind: KClick},
+		{in: "/2 1000 1000\n", kind: KDblClick, x: 1000, y: 1000},
+		{in: "\"hi\" /R 1 2\n", speech: []string{"hi"}, kind: KRightClick, x: 1, y: 2},
+		{in: "/M 50 60\n", kind: KMove, x: 50, y: 60},
+		{in: "/G 10 20 30 40\n", kind: KDrag, x: 10, y: 20, x2: 30, y2: 40},
+		{in: "/S 0 100\n", kind: KScroll, dy: 100},
+		{in: "/S -300 0\n", kind: KScroll, dx: -300},
+		{in: "/I \"hello world @foo it's fine\"\n", kind: KType, text: "hello world @foo it's fine"},
+		{in: "\"typing\" /K \"ctrl+alt+t\"\n", speech: []string{"typing"}, kind: KKey, text: "ctrl+alt+t"},
+		{in: "/X \"df -h\"\n", kind: KShell, text: "df -h"},
+		{in: "/W 5\n", kind: KWatch, sec: 5},
+		{in: "/P 2\n", kind: KPause, sec: 2},
+		{in: "/T\n", kind: KThink},
+		{in: "/D\n", kind: KDone},
+		{in: "\"all done\" /D\n", speech: []string{"all done"}, kind: KDone},
+		{in: "\"a\" \"b\" /C 5 5\n", speech: []string{"a", "b"}, kind: KClick, x: 5, y: 5},
 		{in: "\"just talking\"\n", speech: []string{"just talking"}, noAction: true},
 	}
 	for _, c := range cases {
@@ -85,11 +85,11 @@ func TestParseCanonical(t *testing.T) {
 // grammar-constrained server can never produce it, and the parser must not
 // paper over a broken turn.
 func TestParseRejectsNewlineAfterSpeech(t *testing.T) {
-	if _, err := Parse("\"opening chrome\"\n@C 512 300\n"); err == nil {
+	if _, err := Parse("\"opening chrome\"\n/C 512 300\n"); err == nil {
 		t.Fatal("a newline between speech and verb must not parse")
 	}
 	// CRLF line endings and trailing whitespace are tolerated
-	m, err := Parse("\"opening chrome\" @C 512 300\r\n")
+	m, err := Parse("\"opening chrome\" /C 512 300\r\n")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -106,7 +106,7 @@ func TestParseRejectsNewlineAfterSpeech(t *testing.T) {
 }
 
 func TestParseQ(t *testing.T) {
-	m, err := Parse("@Q \"Which site?\" \"Reddit\" \"Hacker News\"\n")
+	m, err := Parse("/Q \"Which site?\" \"Reddit\" \"Hacker News\"\n")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -114,7 +114,7 @@ func TestParseQ(t *testing.T) {
 		t.Fatalf("%+v", m.Action)
 	}
 	for n := 3; n <= 4; n++ {
-		in := "@Q \"q?\""
+		in := "/Q \"q?\""
 		for i := 0; i < n; i++ {
 			in += fmt.Sprintf(" \"opt %d\"", i)
 		}
@@ -128,8 +128,8 @@ func TestParseQ(t *testing.T) {
 	}
 	// the grammar allows 2..4 options; more (or fewer) is a broken turn
 	for _, in := range []string{
-		"@Q \"q?\" \"a\"\n",
-		"@Q \"q?\" \"a\" \"b\" \"c\" \"d\" \"e\"\n",
+		"/Q \"q?\" \"a\"\n",
+		"/Q \"q?\" \"a\" \"b\" \"c\" \"d\" \"e\"\n",
 	} {
 		if _, err := Parse(in); err == nil {
 			t.Errorf("Parse(%q): expected error", in)
@@ -138,21 +138,21 @@ func TestParseQ(t *testing.T) {
 }
 
 func TestParseClamps(t *testing.T) {
-	m, err := Parse("@C 2000 9999\n")
+	m, err := Parse("/C 2000 9999\n")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if m.Action.X != 1000 || m.Action.Y != 1000 {
 		t.Fatalf("clamp: %+v", m.Action)
 	}
-	m, err = Parse("@W 99999\n")
+	m, err = Parse("/W 99999\n")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if m.Action.Seconds != MaxSeconds {
 		t.Fatalf("sec clamp: %d", m.Action.Seconds)
 	}
-	m, err = Parse("@S -2000 0\n")
+	m, err = Parse("/S -2000 0\n")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -164,13 +164,13 @@ func TestParseClamps(t *testing.T) {
 func TestParseErrors(t *testing.T) {
 	bad := []string{
 		"",
-		"@C 100\n@R 5 5\n",
+		"/C 100\n/R 5 5\n",
 		"@Z 1 2\n",
-		"@C 5\n",
-		"@I \"unterminated\n",
-		"\"speech with @verb\" @C 1 1\n",
-		"@Q \"only one\" \"opt\"\n@C 1 1\n",
-		"@C 5 5 trailing junk\n",
+		"/C 5\n",
+		"/I \"unterminated\n",
+		"\"speech with \"nested\" quotes\" /C 1 1\n",
+		"/Q \"only one\" \"opt\"\n/C 1 1\n",
+		"/C 5 5 trailing junk\n",
 	}
 	for _, s := range bad {
 		if _, err := Parse(s); err == nil {
@@ -184,11 +184,11 @@ func TestParseErrors(t *testing.T) {
 // endpoint that does is refused before it ever gets a task.
 func TestParseRejectsProse(t *testing.T) {
 	for _, in := range []string{
-		"I'll open Firefox for you.\n\n```@C 100 200\n```\nDone!",
-		"\"Opening Chrome.\" @C 55 66\n(ignore this)",
+		"I'll open Firefox for you.\n\n```/C 100 200\n```\nDone!",
+		"\"Opening Chrome.\" /C 55 66\n(ignore this)",
 		"\"I'm still looking at the page.\"",
-		"@W 3 (waiting for the page to load)",
-		"Sure! @C 1 2",
+		"/W 3 (waiting for the page to load)",
+		"Sure! /C 1 2",
 	} {
 		if _, err := Parse(in); err == nil {
 			t.Errorf("Parse(%q): expected error", in)
@@ -198,12 +198,12 @@ func TestParseRejectsProse(t *testing.T) {
 
 func TestCanonical(t *testing.T) {
 	cases := [][2]string{
-		{"\"opening chrome\" @C 500 250\n", "\"opening chrome\" @C 500 250\n"},
-		{"@T\n", "@T\n"},
-		{"@Q \"which?\" \"a\" \"b\"\n", "@Q \"which?\" \"a\" \"b\"\n"},
+		{"\"opening chrome\" /C 500 250\n", "\"opening chrome\" /C 500 250\n"},
+		{"/T\n", "/T\n"},
+		{"/Q \"which?\" \"a\" \"b\"\n", "/Q \"which?\" \"a\" \"b\"\n"},
 		{"\"just talking\"\n", "\"just talking\"\n"},
 		{"\"a\" \"b\"\n", "\"a\" \"b\"\n"},
-		{"\"a\" \"b\" @D\n", "\"a\" \"b\" @D\n"},
+		{"\"a\" \"b\" /D\n", "\"a\" \"b\" /D\n"},
 	}
 	for _, c := range cases {
 		m, err := Parse(c[0])
@@ -221,22 +221,22 @@ func TestCanonical(t *testing.T) {
 	// text that cannot appear inside a quoted argument is rewritten so the
 	// echoed turn stays parseable
 	m := Message{Action: &Action{Kind: KType, Text: "a\"b\nc"}}
-	if got, want := m.Canonical(), "@I \"a'b c\"\n"; got != want {
+	if got, want := m.Canonical(), "/I \"a'b c\"\n"; got != want {
 		t.Errorf("Canonical escapes: got %q, want %q", got, want)
 	}
 }
 
 func TestCanonicalRoundTrip(t *testing.T) {
 	for _, in := range []string{
-		"\"opening chrome\" @C 500 250\n",
-		"@S -300 100\n",
-		"@G 10 20 30 40\n",
-		"@I \"text with 'quotes' inside\"\n",
-		"@Q \"which?\" \"a\" \"b\"\n",
-		"@T\n",
-		"@D\n",
-		"@W 12\n",
-		"\"line\" @X \"ls -la\"\n",
+		"\"opening chrome\" /C 500 250\n",
+		"/S -300 100\n",
+		"/G 10 20 30 40\n",
+		"/I \"text with 'quotes' inside\"\n",
+		"/Q \"which?\" \"a\" \"b\"\n",
+		"/T\n",
+		"/D\n",
+		"/W 12\n",
+		"\"line\" /X \"ls -la\"\n",
 	} {
 		m, err := Parse(in)
 		if err != nil {
@@ -273,7 +273,7 @@ func TestGrammarEmbedded(t *testing.T) {
 	if !strings.Contains(g, "root     ::= message") {
 		t.Fatal("grammar missing root rule")
 	}
-	for _, verb := range []string{"act-c", "act-2", "act-r", "act-m", "act-i", "act-k", "act-s", "act-g", "act-x", "act-w", "act-p", "act-q", "act-t", "act-d"} {
+	for _, verb := range []string{"act-c", "act-2", "act-r", "act-m", "act-i", "act-k", "act-s", "act-g", "act-x", "act-v", "act-w", "act-p", "act-q", "act-t", "act-d"} {
 		if !strings.Contains(g, verb+"    ::=") {
 			t.Errorf("grammar missing rule %s", verb)
 		}
@@ -281,10 +281,10 @@ func TestGrammarEmbedded(t *testing.T) {
 	// the parser and the grammar agree on the limits
 	for _, rule := range []string{
 		`close    ::= say "\n"`,
-		`act-q    ::= "@Q " arg " " arg (" " arg)? (" " arg)? "\n"`,
+		`act-q    ::= "/Q " arg " " arg (" " arg)? (" " arg)? "\n"`,
 		`num      ::= [0-9]{1,4}`,
 		`sec      ::= [0-9]{1,4}`,
-		`speech   ::= [^"\n\r@]+`,
+		`speech   ::= [^"\n\r]+`,
 	} {
 		if !strings.Contains(g, rule) {
 			t.Errorf("grammar missing rule %q", rule)
@@ -305,7 +305,7 @@ func TestGrammarEmbedded(t *testing.T) {
 			t.Errorf("grammar uses a // comment, which llama.cpp rejects: %q", line)
 		case strings.HasPrefix(trimmed, "|"):
 			t.Errorf("rule wraps onto a second line, which llama.cpp rejects: %q", line)
-		case strings.Contains(trimmed, "\"@") && !strings.HasSuffix(trimmed, "\"\n\""):
+		case strings.Contains(trimmed, "\"/") && !strings.HasSuffix(trimmed, "\\n\""):
 			t.Errorf("action rule must end the turn with a newline literal: %q", line)
 		}
 	}

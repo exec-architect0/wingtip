@@ -313,3 +313,19 @@ func (l *limited) Write(p []byte) (int, error) {
 	l.n -= len(p)
 	return l.w.Write(p)
 }
+
+// Sheller adapts Runner to the agent's Sheller interface (the error is
+// folded into the output the model reads).
+type Sheller struct{ Runner *Runner }
+
+// Run gates and executes one command line.
+func (s Sheller) Run(ctx context.Context, command string) (string, bool) {
+	if s.Runner == nil {
+		return "denied: no shell runner wired up", false
+	}
+	out, ran, err := s.Runner.Run(ctx, command)
+	if err != nil {
+		return fmt.Sprintf("%s\n[shell error: %v]", out, err), false
+	}
+	return out, ran
+}

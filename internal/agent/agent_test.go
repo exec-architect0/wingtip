@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/exec-architect0/wingtip/internal/bus"
+	"github.com/exec-architect0/wingtip/internal/diff"
 	"github.com/exec-architect0/wingtip/internal/llm"
 )
 
@@ -46,7 +47,7 @@ func (f *fakeModel) Complete(ctx context.Context, req llm.Request) (llm.Response
 	if req.Reasoning {
 		for _, m := range req.Messages {
 			if strings.Contains(m.Text(), "Compress the task history") {
-				return llm.Response{Text: "GOAL: the objective\nDONE: @C 1 1\nSTATE: something on screen\nOPEN: next steps"}, nil
+				return llm.Response{Text: "GOAL: the objective\nDONE: /C 1 1\nSTATE: something on screen\nOPEN: next steps"}, nil
 			}
 		}
 		return llm.Response{Text: "Try a different target and verify the result."}, nil
@@ -58,7 +59,7 @@ func (f *fakeModel) Complete(ctx context.Context, req llm.Request) (llm.Response
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if len(f.scripts) == 0 {
-		return llm.Response{Text: "@D\n"}, nil
+		return llm.Response{Text: "/D\n"}, nil
 	}
 	resp := f.scripts[0]
 	f.scripts = f.scripts[1:]
@@ -132,14 +133,14 @@ func (f *fakeActor) rec(s string, xs ...int) {
 	f.calls = append(f.calls, s+args)
 }
 
-func (f *fakeActor) Click(x, y int) error          { f.rec("@C", x, y); return nil }
-func (f *fakeActor) DoubleClick(x, y int) error    { f.rec("@2", x, y); return nil }
-func (f *fakeActor) RightClick(x, y int) error     { f.rec("@R", x, y); return nil }
-func (f *fakeActor) Move(x, y int) error           { f.rec("@M", x, y); return nil }
-func (f *fakeActor) Drag(x1, y1, x2, y2 int) error { f.rec("@G", x1, y1, x2, y2); return nil }
-func (f *fakeActor) Scroll(dx, dy int) error       { f.rec("@S", dx, dy); return nil }
-func (f *fakeActor) Type(text string) error        { f.rec("@I " + text); return nil }
-func (f *fakeActor) Key(combo string) error        { f.rec("@K " + combo); return nil }
+func (f *fakeActor) Click(x, y int) error          { f.rec("/C", x, y); return nil }
+func (f *fakeActor) DoubleClick(x, y int) error    { f.rec("/2", x, y); return nil }
+func (f *fakeActor) RightClick(x, y int) error     { f.rec("/R", x, y); return nil }
+func (f *fakeActor) Move(x, y int) error           { f.rec("/M", x, y); return nil }
+func (f *fakeActor) Drag(x1, y1, x2, y2 int) error { f.rec("/G", x1, y1, x2, y2); return nil }
+func (f *fakeActor) Scroll(dx, dy int) error       { f.rec("/S", dx, dy); return nil }
+func (f *fakeActor) Type(text string) error        { f.rec("/I " + text); return nil }
+func (f *fakeActor) Key(combo string) error        { f.rec("/K " + combo); return nil }
 
 func (f *fakeActor) strings() []string {
 	f.mu.Lock()
@@ -289,9 +290,9 @@ func countImages(req llm.Request) int {
 
 func TestHappyPath(t *testing.T) {
 	h := newHarness(t,
-		"\"opening the app\" @C 500 500\n",
-		"\"typing now\" @I \"hello world\"\n",
-		"\"all done\" @D\n",
+		"\"opening the app\" /C 500 500\n",
+		"\"typing now\" /I \"hello world\"\n",
+		"\"all done\" /D\n",
 	)
 	stop := runAgent(t, h)
 	defer stop()
@@ -300,7 +301,7 @@ func TestHappyPath(t *testing.T) {
 	waitEvent(t, h.events, "task.done")
 
 	calls := h.actor.strings()
-	if len(calls) != 2 || calls[0] != "@C 500 500" || calls[1] != "@I hello world" {
+	if len(calls) != 2 || calls[0] != "/C 500 500" || calls[1] != "/I hello world" {
 		t.Fatalf("actor calls: %v", calls)
 	}
 	said, _, intr := h.speak.snap()
@@ -319,7 +320,7 @@ func TestHappyPath(t *testing.T) {
 }
 
 func TestUnchangedFrameNotResent(t *testing.T) {
-	h := newHarness(t, "@C 100 100\n", "@S 0 100\n", "@D\n")
+	h := newHarness(t, "/C 100 100\n", "/S 0 100\n", "/D\n")
 	stop := runAgent(t, h)
 	defer stop()
 	h.agent.Submit("scroll test")
@@ -344,7 +345,7 @@ func TestPreClickDiffCancelsStaleClick(t *testing.T) {
 			}
 		}
 	})
-	h := newHarness(t, "@C 500 500\n", "@C 500 500\n", "@D\n")
+	h := newHarness(t, "/C 500 500\n", "/C 500 500\n", "/D\n")
 	h.cap.set(frameA)
 	h.cap.push(frameA) // turn-1 capture
 	h.cap.push(frameB) // pre-click fresh capture (target changed → cancel)
@@ -360,7 +361,7 @@ func TestPreClickDiffCancelsStaleClick(t *testing.T) {
 
 	clicks := 0
 	for _, c := range h.actor.strings() {
-		if c == "@C 500 500" {
+		if c == "/C 500 500" {
 			clicks++
 		}
 	}
@@ -383,7 +384,7 @@ func TestPreClickDiffCancelsStaleClick(t *testing.T) {
 }
 
 func TestBargeInAbortsStreamAndInjectsMessage(t *testing.T) {
-	h := newHarness(t, "@D\n")
+	h := newHarness(t, "/D\n")
 	h.model.blocking = true
 	stop := runAgent(t, h)
 	defer stop()
@@ -401,16 +402,16 @@ func TestBargeInAbortsStreamAndInjectsMessage(t *testing.T) {
 }
 
 func TestWatchInterruptsImmediately(t *testing.T) {
-	h := newHarness(t, "@W 30\n", "@D\n")
+	h := newHarness(t, "/W 30\n", "/D\n")
 	stop := runAgent(t, h)
 	defer stop()
 	h.agent.Submit("wait for change")
-	time.Sleep(300 * time.Millisecond) // let @W start
+	time.Sleep(300 * time.Millisecond) // let /W start
 	start := time.Now()
 	h.agent.Interrupt("nevermind")
 	waitEvent(t, h.events, "task.done")
 	if time.Since(start) > 3*time.Second {
-		t.Fatal("@W did not wake immediately on interrupt")
+		t.Fatal("/W did not wake immediately on interrupt")
 	}
 	if !strings.Contains(requestTexts(h.model.requestAt(1)), "[watch interrupted by user]") {
 		t.Fatalf("watch interrupt note missing: %q", requestTexts(h.model.requestAt(1)))
@@ -418,7 +419,7 @@ func TestWatchInterruptsImmediately(t *testing.T) {
 }
 
 func TestWatchTimesOut(t *testing.T) {
-	h := newHarness(t, "@W 1\n", "@D\n")
+	h := newHarness(t, "/W 1\n", "/D\n")
 	stop := runAgent(t, h)
 	defer stop()
 	h.agent.Submit("wait briefly")
@@ -429,7 +430,7 @@ func TestWatchTimesOut(t *testing.T) {
 }
 
 func TestCompactionFiresOnce(t *testing.T) {
-	h := newHarness(t, "@C 1 1\n", "@D\n")
+	h := newHarness(t, "/C 1 1\n", "/D\n")
 	h.agent.deps.ContextWindow = 10 // tiny: threshold crossed immediately
 	stop := runAgent(t, h)
 	defer stop()
@@ -452,7 +453,7 @@ func TestCompactionFiresOnce(t *testing.T) {
 // fallback. A long transcript on a server that reports usage must
 // compact even when the estimate says the window is nearly empty.
 func TestCompactionUsesServerPromptTokens(t *testing.T) {
-	h := newHarness(t, "@C 1 1\n", "@D\n")
+	h := newHarness(t, "/C 1 1\n", "/D\n")
 	h.agent.deps.ContextWindow = 8192
 	h.model.promptTokens = 7000 // 85% of the window
 	stop := runAgent(t, h)
@@ -469,7 +470,7 @@ func TestCompactionUsesServerPromptTokens(t *testing.T) {
 // The same transcript on a server that reports no usage stays under the
 // threshold: the estimate is far below the window.
 func TestNoCompactionWithoutUsage(t *testing.T) {
-	h := newHarness(t, "@C 1 1\n", "@D\n")
+	h := newHarness(t, "/C 1 1\n", "/D\n")
 	h.agent.deps.ContextWindow = 8192
 	stop := runAgent(t, h)
 	defer stop()
@@ -486,7 +487,7 @@ func TestNoCompactionWithoutUsage(t *testing.T) {
 func TestPromptTokens(t *testing.T) {
 	tr := &taskState{transcript: []llm.Message{
 		llm.UserText(strings.Repeat("x", 4000)),
-		llm.Assistant("@D\n"),
+		llm.Assistant("/D\n"),
 		llm.UserText("appended after the counted request"),
 	}}
 	estimate := llm.EstimateTokens(tr.transcript)
@@ -508,9 +509,9 @@ func TestPromptTokens(t *testing.T) {
 func TestUnparseableTurnIsNotRescued(t *testing.T) {
 	h := newHarness(t,
 		"Sure, I'll click there for you.",
-		"```@C 500 500```",
-		"@C 500 500 trailing commentary",
-		"@D\n",
+		"```/C 500 500```",
+		"/C 500 500 trailing commentary",
+		"/D\n",
 	)
 	stop := runAgent(t, h)
 	defer stop()
@@ -546,7 +547,7 @@ func waitForRequests(t *testing.T, h *harness, n int) {
 // finished turn is not dispatched; a false alarm releases it and the
 // turn simply proceeds.
 func TestHoldBlocksDispatchUntilReleased(t *testing.T) {
-	h := newHarness(t, "@C 1 1\n", "@D\n")
+	h := newHarness(t, "/C 1 1\n", "/D\n")
 	h.agent.Hold()
 	stop := runAgent(t, h)
 	defer stop()
@@ -558,7 +559,7 @@ func TestHoldBlocksDispatchUntilReleased(t *testing.T) {
 	}
 	h.agent.ReleaseHold()
 	waitEvent(t, h.events, "task.done")
-	if calls := h.actor.strings(); len(calls) != 1 || calls[0] != "@C 1 1" {
+	if calls := h.actor.strings(); len(calls) != 1 || calls[0] != "/C 1 1" {
 		t.Fatalf("the held turn must run exactly once after release, got %v", calls)
 	}
 }
@@ -566,7 +567,7 @@ func TestHoldBlocksDispatchUntilReleased(t *testing.T) {
 // Stage 2 of barge-in during a hold: the confirmed speech cancels the
 // held turn instead of running it.
 func TestHoldThenInterruptCancelsHeldTurn(t *testing.T) {
-	h := newHarness(t, "@C 1 1\n", "@D\n")
+	h := newHarness(t, "/C 1 1\n", "/D\n")
 	h.agent.Hold()
 	stop := runAgent(t, h)
 	defer stop()
@@ -590,7 +591,7 @@ func TestHoldThenInterruptCancelsHeldTurn(t *testing.T) {
 // both reach the model: the signal watcher used to keep only the last
 // one.
 func TestInterruptsBeforeRestartAreKept(t *testing.T) {
-	h := newHarness(t, "@D\n")
+	h := newHarness(t, "/D\n")
 	h.model.blocking = true
 	stop := runAgent(t, h)
 	defer stop()
@@ -604,7 +605,7 @@ func TestInterruptsBeforeRestartAreKept(t *testing.T) {
 // A stop that arrives while nothing runs is stale by the time the next
 // task starts; it used to end that task at once.
 func TestStopWhileIdleSparesTheNextTask(t *testing.T) {
-	h := newHarness(t, "@D\n")
+	h := newHarness(t, "/D\n")
 	stop := runAgent(t, h)
 	defer stop()
 	h.agent.StopTask()
@@ -615,7 +616,7 @@ func TestStopWhileIdleSparesTheNextTask(t *testing.T) {
 // Words that arrive while a task is being stopped are not dropped with
 // it: they start the next task.
 func TestMessageDuringStopStartsNextTask(t *testing.T) {
-	h := newHarness(t, "@D\n")
+	h := newHarness(t, "/D\n")
 	h.model.blocking = true
 	stop := runAgent(t, h)
 	defer stop()
@@ -630,7 +631,7 @@ func TestMessageDuringStopStartsNextTask(t *testing.T) {
 // A message that arrives while the task is paused resumes it and
 // belongs to it.
 func TestMessageWhilePausedResumes(t *testing.T) {
-	h := newHarness(t, "@D\n")
+	h := newHarness(t, "/D\n")
 	h.model.blocking = true
 	stop := runAgent(t, h)
 	defer stop()
@@ -671,7 +672,7 @@ func waitRequestWith(t *testing.T, h *harness, subs ...string) string {
 // A spoken correction that lands after the task finished starts a new
 // task instead of being dropped.
 func TestInterruptWhileIdleSubmits(t *testing.T) {
-	h := newHarness(t, "@D\n")
+	h := newHarness(t, "/D\n")
 	stop := runAgent(t, h)
 	defer stop()
 	h.agent.Interrupt("now open the other app")
@@ -686,7 +687,7 @@ func TestInterruptWhileIdleSubmits(t *testing.T) {
 }
 
 func TestAskCardAnswered(t *testing.T) {
-	h := newHarness(t, "@Q \"which site?\" \"reddit\" \"hn\"\n", "@D\n")
+	h := newHarness(t, "/Q \"which site?\" \"reddit\" \"hn\"\n", "/D\n")
 	h.agent.deps.Asker = &fakeAsker{choice: 1, ok: true}
 	stop := runAgent(t, h)
 	defer stop()
@@ -698,7 +699,7 @@ func TestAskCardAnswered(t *testing.T) {
 }
 
 func TestShellOutputAppended(t *testing.T) {
-	h := newHarness(t, "@X \"df -h\"\n", "@D\n")
+	h := newHarness(t, "/X \"df -h\"\n", "/D\n")
 	h.agent.deps.Shell = &fakeShell{out: "42G total", ran: true}
 	stop := runAgent(t, h)
 	defer stop()
@@ -711,7 +712,7 @@ func TestShellOutputAppended(t *testing.T) {
 }
 
 func TestPauseAndResume(t *testing.T) {
-	h := newHarness(t, "@D\n")
+	h := newHarness(t, "/D\n")
 	h.model.blocking = true
 	stop := runAgent(t, h)
 	defer stop()
@@ -725,7 +726,7 @@ func TestPauseAndResume(t *testing.T) {
 }
 
 func TestAntiLoopTriggersReasoning(t *testing.T) {
-	h := newHarness(t, "@C 100 100\n", "@C 100 100\n", "@C 100 100\n", "@D\n")
+	h := newHarness(t, "/C 100 100\n", "/C 100 100\n", "/C 100 100\n", "/D\n")
 	stop := runAgent(t, h)
 	defer stop()
 	h.agent.Submit("loop task")
@@ -742,7 +743,7 @@ func TestAntiLoopTriggersReasoning(t *testing.T) {
 }
 
 func TestSteeringSubmissionMidTask(t *testing.T) {
-	h := newHarness(t, "@D\n")
+	h := newHarness(t, "/D\n")
 	h.model.blocking = true
 	stop := runAgent(t, h)
 	defer stop()
@@ -768,13 +769,83 @@ func TestModelFailureFailsTaskAfterRetries(t *testing.T) {
 }
 
 func TestDoneSpeechIsInterrupting(t *testing.T) {
-	h := newHarness(t, "\"finished everything\" @D\n")
+	h := newHarness(t, "\"finished everything\" /D\n")
 	stop := runAgent(t, h)
 	defer stop()
 	h.agent.Submit("quick task")
 	waitEvent(t, h.events, "task.done")
 	_, _, intr := h.speak.snap()
 	if len(intr) != 1 || !strings.Contains(intr[0], "finished everything") {
-		t.Fatalf("@D must interrupt TTS and speak the completion line: %v", intr)
+		t.Fatalf("/D must interrupt TTS and speak the completion line: %v", intr)
 	}
+}
+
+// A reply with speech and no verb is the answer: the task ends at once,
+// with no further screenshots and no task loop.
+func TestTextOnlyReplyEndsTheTask(t *testing.T) {
+	h := newHarness(t, "\"the answer is 42\"\n", "/D\n")
+	stop := runAgent(t, h)
+	defer stop()
+	h.agent.Submit("what is the answer")
+	ev := waitEvent(t, h.events, "task.done")
+	if td, ok := ev.(bus.TaskDone); !ok || td.Summary != "the answer is 42" {
+		t.Fatalf("task.done summary = %+v", ev)
+	}
+	if n := len(h.cap.snapshotCalls()); n > 1 {
+		t.Fatalf("a text answer must not loop over screenshots, captures = %d", n)
+	}
+	if calls := h.actor.strings(); len(calls) != 0 {
+		t.Fatalf("a text answer must act on nothing, got %v", calls)
+	}
+}
+
+// /X returns its output as text: the next turn carries no screenshot.
+func TestShellOutputIsTextOnlyNextTurn(t *testing.T) {
+	h := newHarness(t, "/X \"df -h\"\n", "/D\n")
+	stop := runAgent(t, h)
+	defer stop()
+	h.agent.Submit("how much disk is free")
+	waitEvent(t, h.events, "task.done")
+	if len(h.model.snapshot()) < 2 {
+		t.Fatal("the shell turn must be followed by a model turn")
+	}
+	second := h.model.requestAt(1)
+	if turnHasImage(second.Messages[len(second.Messages)-1]) {
+		t.Fatal("the turn after /X must not carry a screenshot")
+	}
+	if !strings.Contains(requestTexts(second), diff.TextOnlyMarker) {
+		t.Fatalf("the turn after /X must carry the text-only marker: %q", requestTexts(second))
+	}
+}
+
+// /V is a one-shot look: the next turn carries a fresh screenshot even
+// when the screen did not change.
+func TestPeekForcesAFreshScreenshot(t *testing.T) {
+	h := newHarness(t, "/V\n", "/D\n")
+	stop := runAgent(t, h)
+	defer stop()
+	h.agent.Submit("look again")
+	waitEvent(t, h.events, "task.done")
+	if len(h.model.snapshot()) < 2 {
+		t.Fatal("the peek turn must be followed by a model turn")
+	}
+	second := h.model.requestAt(1)
+	if !turnHasImage(second.Messages[len(second.Messages)-1]) {
+		t.Fatal("the turn after /V must carry a screenshot")
+	}
+}
+
+func turnHasImage(m llm.Message) bool {
+	for _, p := range m.Parts {
+		if p.Image != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func (f *fakeCapture) snapshotCalls() []int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return []int{f.calls}
 }
