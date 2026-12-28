@@ -184,8 +184,11 @@ func Doctor(sess Session, probe func(string) string) []Check {
 			"sudo usermod -aG input $USER && sudo chmod 0660 /dev/uinput  # then re-login")
 	}
 
-	// portals
-	if probe("portal") == "yes" {
+	// portals. DefaultProbe cannot reach the bus itself, so "maybe"
+	// (portal backends installed under /usr/share/xdg-desktop-portal)
+	// still counts as present — reporting "not found" on machines
+	// where the portal is installed was exactly backwards
+	if v := probe("portal"); v == "yes" || v == "maybe" {
 		add("xdg-desktop-portal", "available (ScreenCast/RemoteDesktop)", true, "")
 	} else if sess.Type == SessionWayland {
 		add("xdg-desktop-portal", "not found", false,

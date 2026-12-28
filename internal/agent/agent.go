@@ -640,7 +640,7 @@ func (a *Agent) innerLoop(taskCtx context.Context, t *taskState) (out result) {
 				summary = "Done."
 			}
 			t.appendUser(llm.UserText("[task complete: text answer]"))
-			a.deps.Bus.Publish(bus.TaskDone{Summary: summary})
+			a.deps.Bus.Publish(bus.TaskDone{Objective: t.objective, Summary: summary})
 			return result{kind: rDone}
 		}
 		t.noAction = 0
@@ -786,7 +786,7 @@ func (a *Agent) dispatch(ctx context.Context, t *taskState, act *protocol.Action
 		}
 		a.deps.Speaker.InterruptAndSay(completion)
 		t.appendUser(llm.UserText("[task complete]"))
-		a.deps.Bus.Publish(bus.TaskDone{Summary: completion})
+		a.deps.Bus.Publish(bus.TaskDone{Objective: t.objective, Summary: completion})
 		broadcast(true)
 		return true
 	}
@@ -860,7 +860,10 @@ func (a *Agent) maskRect(f *Frame) image.Rectangle {
 }
 
 func (a *Agent) watch(ctx context.Context, t *taskState, act *protocol.Action) {
-	deadline := time.After(time.Duration(act.Seconds) * time.Second)
+	// a bare time.After would pin the timer (up to an hour, MaxSeconds)
+	// long after the watch ended early
+	deadline := time.NewTimer(time.Duration(act.Seconds) * time.Second)
+	defer deadline.Stop()
 	base := t.lastThumb
 	tick := time.NewTicker(a.deps.WatchPoll)
 	defer tick.Stop()
@@ -869,7 +872,7 @@ func (a *Agent) watch(ctx context.Context, t *taskState, act *protocol.Action) {
 		case <-ctx.Done():
 			t.appendUser(llm.UserText("[watch interrupted by user]"))
 			return
-		case <-deadline:
+		case <-deadline.C:
 			t.appendUser(llm.UserText(fmt.Sprintf("[watch: %ds timeout, screen still unchanged]", act.Seconds)))
 			return
 		case <-tick.C:
@@ -889,9 +892,11 @@ func (a *Agent) watch(ctx context.Context, t *taskState, act *protocol.Action) {
 
 // plainPause implements /P: plain interruptible sleep.
 func (a *Agent) plainPause(ctx context.Context, act *protocol.Action) {
+	timer := time.NewTimer(time.Duration(act.Seconds) * time.Second)
+	defer timer.Stop()
 	select {
 	case <-ctx.Done():
-	case <-time.After(time.Duration(act.Seconds) * time.Second):
+	case <-timer.C:
 	}
 }
 

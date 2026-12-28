@@ -25,7 +25,10 @@ type StepDone struct {
 func (StepDone) Kind() string { return "task.step" }
 
 // TaskDone signals a finished task.
-type TaskDone struct{ Summary string }
+type TaskDone struct {
+	Objective string
+	Summary   string
+}
 
 func (TaskDone) Kind() string { return "task.done" }
 

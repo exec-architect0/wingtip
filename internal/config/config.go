@@ -196,8 +196,16 @@ func (c *Config) Validate() error {
 		if m.Repo == "" && m.ModelURL == "" {
 			return fmt.Errorf("managed mode needs repo or model_url")
 		}
-		if m.Repo != "" && m.Filename == "" {
-			return fmt.Errorf("managed mode needs a filename in the repo")
+		// both spec shapes name an archive the downloader caches under
+		// `filename`; without it nothing is ever downloaded and the server
+		// starts with -m "" and dies with a confusing health-check error
+		if m.Filename == "" {
+			return fmt.Errorf("managed mode needs a filename (the cached name for the model download)")
+		}
+		if m.MMProjURL != "" && m.MMProj == "" {
+			// the projector would be silently skipped: the model would run
+			// text-only when the user paid for vision
+			return fmt.Errorf("managed mode needs mmproj when mmproj_url is set (the cached name for the projector)")
 		}
 	case ModeAPI:
 		if c.Inference.BaseURL == "" {

@@ -173,13 +173,18 @@ func x11CursorOf(conn *x11.Conn) ui.CursorSource {
 	}
 }
 
-// registerOutcomeRecorder persists task summaries.
+// registerOutcomeRecorder persists task summaries with the objective
+// they belong to (the memory's GOAL line used to duplicate the summary).
 func registerOutcomeRecorder(ag *agent.Agent, dirs memory.Dirs) {
 	events, cancel := ag.Bus().Subscribe()
 	go func() {
 		for e := range events {
 			if td, ok := e.(bus.TaskDone); ok {
-				_ = memory.RecordOutcome(dirs, td.Summary, td.Summary)
+				objective := td.Objective
+				if objective == "" {
+					objective = td.Summary // older publishers carry no objective
+				}
+				_ = memory.RecordOutcome(dirs, objective, td.Summary)
 			}
 		}
 		_ = cancel
@@ -242,7 +247,11 @@ func (t *termUI) answer(line string) bool {
 // prompt prints a question and waits for one line, the end of the task or
 // the timeout, whichever comes first.
 func (t *termUI) prompt(ctx context.Context, text string, timeout time.Duration) (string, bool) {
-	ch := make(chan string, 1)
+	// unbuffered: a typed line only counts as delivered when the prompt
+	// actually receives it. With a buffer, a line landing in the channel
+	// at the same instant the prompt picks its timeout branch was
+	// swallowed — and the caller was told it had been consumed.
+	ch := make(chan string)
 	t.mu.Lock()
 	t.waiting = ch
 	t.mu.Unlock()

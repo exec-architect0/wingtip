@@ -272,8 +272,18 @@ func (r Runner) exec(ctx context.Context, line string) (string, bool, error) {
 	if path == "" {
 		path = "/usr/local/bin:/usr/bin:/bin"
 	}
-	// the child gets nothing else of wingtip's environment
-	cmd.Env = []string{"PATH=" + path, "HOME=" + os.Getenv("HOME"), "TERM=dumb", "LANG=C.UTF-8"}
+	// the child gets nothing else of wingtip's environment — except the
+	// session plumbing the advertised read-only tools genuinely need:
+	// `systemctl --user`, `loginctl`, `journalctl` and `notify-send` all
+	// fail with "failed to connect to bus" without these two (both are
+	// session identifiers, not credentials)
+	env := []string{"PATH=" + path, "HOME=" + os.Getenv("HOME"), "TERM=dumb", "LANG=C.UTF-8"}
+	for _, k := range []string{"XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"} {
+		if v := os.Getenv(k); v != "" {
+			env = append(env, k+"="+v)
+		}
+	}
+	cmd.Env = env
 	var buf bytes.Buffer
 	rw := limited{w: &buf, n: max}
 	cmd.Stdout = &rw
