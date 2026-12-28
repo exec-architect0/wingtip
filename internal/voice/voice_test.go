@@ -3,6 +3,8 @@ package voice
 import (
 	"context"
 	"math"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -133,10 +135,53 @@ func TestBargeInShortNoiseNoConfirm(t *testing.T) {
 	}
 }
 
-func TestParseSherpaText(t *testing.T) {
-	got := parseSherpaText("Num frames: 100\nResult 0: text: hello world\n")
-	if strings.TrimSpace(got) != "hello world" {
+func TestParseSherpaJSON(t *testing.T) {
+	// the exact shape the sherpa-onnx-offline CLI prints to stdout
+	out := `{"lang": "en", "lang_probs": [], "emotion": "", "event": "", "text": "hello world", "timestamps": [0.1, 0.2], "tokens": []}`
+	got, err := parseSherpaJSON(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "hello world" {
 		t.Fatalf("%q", got)
+	}
+	if _, err := parseSherpaJSON("not json at all"); err == nil {
+		t.Fatal("garbage output must error")
+	}
+}
+
+func TestModelSampleRate(t *testing.T) {
+	dir := t.TempDir()
+	// the amy voice's .onnx.json carries its real 22050 Hz rate
+	model := filepath.Join(dir, "voice.onnx")
+	if err := os.WriteFile(model+".json", []byte(`{"audio":{"sample_rate":22050},"espeak":{"voice":"en-us"}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := ModelSampleRate(model); got != 22050 {
+		t.Fatalf("sample rate = %d, want 22050", got)
+	}
+	// missing config falls back rather than failing
+	if got := ModelSampleRate(filepath.Join(dir, "absent.onnx")); got != 22050 {
+		t.Fatalf("fallback rate = %d, want 22050", got)
+	}
+}
+
+func TestPlayerTemplatesCarryRate(t *testing.T) {
+	for _, tmpl := range playerTemplates {
+		if !strings.Contains(tmpl, "{rate}") {
+			t.Fatalf("template %q lacks a {rate} placeholder", tmpl)
+		}
+		if cmd := strings.ReplaceAll(tmpl, "{rate}", "22050"); strings.Contains(cmd, "{") {
+			t.Fatalf("rate substitution left a placeholder in %q", cmd)
+		}
+	}
+}
+
+func TestRecorderTemplatesAreRaw16k(t *testing.T) {
+	for _, tmpl := range recorderTemplates {
+		if !strings.Contains(tmpl, "16000") {
+			t.Fatalf("template %q does not record at 16 kHz", tmpl)
+		}
 	}
 }
 

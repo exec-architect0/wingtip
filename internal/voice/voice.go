@@ -8,11 +8,14 @@ package voice
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -221,10 +224,24 @@ func cacheDir() string {
 	if err != nil {
 		return "/tmp/wingtip"
 	}
-	return d
+	return d + "/wingtip"
 }
 
-// Transcribe writes the WAV and invokes the CLI.
+// Files returns the model files Transcribe needs; all must exist after
+// `wingtip voice init`.
+func (s *SherpaSTT) Files() []string {
+	return []string{
+		filepath.Join(s.ModelDir, "encoder.int8.onnx"),
+		filepath.Join(s.ModelDir, "decoder.int8.onnx"),
+		filepath.Join(s.ModelDir, "joiner.int8.onnx"),
+		filepath.Join(s.ModelDir, s.Tokens),
+	}
+}
+
+// Transcribe writes the WAV and invokes the CLI. The wav file is a
+// positional argument; the parakeet model is a NeMo transducer, so the
+// encoder/decoder/joiner trio plus --model-type=nemo_transducer are
+// required (see the sherpa-onnx offline CLI usage).
 func (s *SherpaSTT) Transcribe(ctx context.Context, pcm []int16) (string, error) {
 	if len(pcm) == 0 {
 		return "", nil
@@ -235,10 +252,13 @@ func (s *SherpaSTT) Transcribe(ctx context.Context, pcm []int16) (string, error)
 	}
 	defer cleanup()
 	args := []string{
-		"--model", s.ModelDir + "/model.int8.onnx",
-		"--tokens", s.ModelDir + "/" + s.Tokens,
-		"--num-threads", "2",
-		"--file", wav,
+		"--encoder=" + filepath.Join(s.ModelDir, "encoder.int8.onnx"),
+		"--decoder=" + filepath.Join(s.ModelDir, "decoder.int8.onnx"),
+		"--joiner=" + filepath.Join(s.ModelDir, "joiner.int8.onnx"),
+		"--tokens=" + filepath.Join(s.ModelDir, s.Tokens),
+		"--model-type=nemo_transducer",
+		"--num-threads=2",
+		wav,
 	}
 	cmd := exec.CommandContext(ctx, s.Binary, args...)
 	var out, errb strings.Builder
@@ -247,42 +267,79 @@ func (s *SherpaSTT) Transcribe(ctx context.Context, pcm []int16) (string, error)
 	if err := cmd.Run(); err != nil {
 		return "", fmt.Errorf("sherpa-onnx: %w: %s", err, errb.String())
 	}
-	return parseSherpaText(out.String()), nil
+	return parseSherpaJSON(out.String())
 }
 
-// parseSherpaText extracts the transcription from the CLI output.
-func parseSherpaText(out string) string {
-	for _, line := range strings.Split(out, "\n") {
-		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "Result") || strings.Contains(line, "text:") {
-			if i := strings.Index(line, "text:"); i >= 0 {
-				return strings.TrimSpace(line[i+len("text:"):])
-			}
-		}
+// parseSherpaJSON extracts the transcript from the JSON object the CLI
+// prints to stdout — all logging goes to stderr, so stdout holds only
+// something like {"lang":"en",...,"text":"hello world","timestamps":[]}.
+func parseSherpaJSON(out string) (string, error) {
+	var res struct {
+		Text string `json:"text"`
 	}
-	return strings.TrimSpace(out)
+	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &res); err != nil {
+		return "", fmt.Errorf("sherpa-onnx: unexpected output: %.160s", out)
+	}
+	return res.Text, nil
 }
 
-// PiperTTS speaks through the piper CLI (blocking playback via the
-// system player: pw-play/paplay/aplay auto-detected).
+// PiperTTS speaks through the piper CLI: `--output-raw` streams raw
+// PCM16 samples at the voice's own sample rate, which is piped straight
+// into a raw-capable system player (pw-play/paplay/aplay/ffplay).
 type PiperTTS struct {
-	// Binary is the piper executable.
+	// Binary is the piper executable (PATH or the `wingtip voice init`
+	// download).
 	Binary string
 	// Model is the piper voice .onnx path.
 	Model string
-	// Player is the playback command template ("" = auto-detect).
+	// Config is the --config override; "" uses Model + ".onnx.json" (what
+	// piper itself auto-discovers).
+	Config string
+	// Player is the raw-PCM playback template ("" = auto-detect).
 	Player string
 }
 
-// NewPiperTTS uses the standard install location.
+// PiperBinary resolves the piper executable: PATH first, then the copy
+// `wingtip voice init` downloads into the voice cache.
+func PiperBinary() string {
+	if _, err := exec.LookPath("piper"); err == nil {
+		return "piper"
+	}
+	cached := filepath.Join(voiceDir(), "piper", "piper")
+	if _, err := os.Stat(cached); err == nil {
+		return cached
+	}
+	return ""
+}
+
+// NewPiperTTS uses the standard install locations.
 func NewPiperTTS() *PiperTTS {
 	return &PiperTTS{
-		Binary: "piper",
+		Binary: PiperBinary(),
 		Model:  voiceDir() + "/piper/en_US-amy-medium.onnx",
 	}
 }
 
-// Speak synthesizes and plays; blocks for the audio duration.
+// ModelSampleRate reads audio.sample_rate from the voice's .onnx.json
+// (the same file piper loads); the well-known 22050 is the fallback when
+// the file is missing or unreadable.
+func ModelSampleRate(model string) int {
+	b, err := os.ReadFile(model + ".json")
+	if err == nil {
+		var cfg struct {
+			Audio struct {
+				SampleRate int `json:"sample_rate"`
+			} `json:"audio"`
+		}
+		if json.Unmarshal(b, &cfg) == nil && cfg.Audio.SampleRate > 0 {
+			return cfg.Audio.SampleRate
+		}
+	}
+	return 22050
+}
+
+// Speak synthesizes and plays; blocks for the audio duration. piper
+// reads text lines from stdin and streams raw PCM16 to stdout.
 func (p *PiperTTS) Speak(ctx context.Context, text string) error {
 	if strings.TrimSpace(text) == "" {
 		return nil
@@ -291,8 +348,15 @@ func (p *PiperTTS) Speak(ctx context.Context, text string) error {
 	if player == "" {
 		player = DetectPlayer()
 	}
-	// piper reads SSML-ish text lines from stdin and writes WAV to stdout
-	cmd := exec.CommandContext(ctx, p.Binary, "--model", p.Model, "--length-scale", "1.0")
+	player = strings.ReplaceAll(player, "{rate}", strconv.Itoa(ModelSampleRate(p.Model)))
+
+	args := []string{"--model", p.Model, "--output-raw"}
+	if p.Config != "" {
+		args = append(args, "--config", p.Config)
+	}
+	args = append(args, "--length-scale", "1.0")
+
+	cmd := exec.CommandContext(ctx, p.Binary, args...)
 	cmd.Stdin = strings.NewReader(text + "\n")
 	wavOut, err := cmd.StdoutPipe()
 	if err != nil {
@@ -301,8 +365,8 @@ func (p *PiperTTS) Speak(ctx context.Context, text string) error {
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("piper: %w", err)
 	}
-	// pipe wavOut into the player
-	play := exec.CommandContext(ctx, "sh", "-c", player+" --rate 16000 --format s16 --channels 1")
+	// pipe the raw samples into the player
+	play := exec.CommandContext(ctx, "sh", "-c", player)
 	play.Stdin = wavOut
 	if err := play.Start(); err != nil {
 		_ = cmd.Process.Kill()
@@ -316,9 +380,19 @@ func (p *PiperTTS) Speak(ctx context.Context, text string) error {
 	return errP
 }
 
-// DetectPlayer finds an available playback command line.
+// playerTemplates are raw-PCM16 playback command lines in preference
+// order; {rate} is replaced with the stream's sample rate. Each one
+// reads s16le mono samples from stdin.
+var playerTemplates = []string{
+	"pw-play --rate {rate} --format s16 --channels 1 -",
+	"paplay --raw --format=s16le --rate={rate} --channels=1",
+	"aplay -q -r {rate} -f S16_LE -c 1 -",
+	"ffplay -nodisp -autoexit -loglevel quiet -f s16le -ar {rate} -ac 1 -",
+}
+
+// DetectPlayer finds an available raw playback command template.
 func DetectPlayer() string {
-	for _, c := range []string{"pw-play", "paplay", "aplay", "ffplay -nodisp -autoexit -loglevel quiet"} {
+	for _, c := range playerTemplates {
 		if _, err := exec.LookPath(strings.Fields(c)[0]); err == nil {
 			return c
 		}
@@ -326,11 +400,19 @@ func DetectPlayer() string {
 	return "cat > /dev/null"
 }
 
-// DetectRecorder finds an available mic capture command.
+// recorderTemplates are mic capture command lines producing raw PCM16
+// mono 16k on stdout, in preference order.
+var recorderTemplates = []string{
+	"pw-record --rate 16000 --format s16 --channels 1 -",
+	"parec --format=s16le --rate=16000 --channels=1",
+	"arecord -q -r 16000 -f S16_LE -c 1 -",
+}
+
+// DetectRecorder finds an available mic capture command line.
 func DetectRecorder() string {
-	for _, c := range []string{"pw-record", "parec", "arecord"} {
+	for _, c := range recorderTemplates {
 		if _, err := exec.LookPath(strings.Fields(c)[0]); err == nil {
-			return c + " --rate 16000 --format s16 --channels 1 -"
+			return c
 		}
 	}
 	return ""

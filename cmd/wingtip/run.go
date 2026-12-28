@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"image"
 	"os"
-	"os/exec"
 	"strconv"
 	"strings"
 	"sync"
@@ -320,9 +319,9 @@ func (t *termUI) serve(ctx context.Context, ag *agent.Agent) error {
 func newTTSEngine(c config.Config) (ui.TTS, error) {
 	switch c.Voice.TTS {
 	case "", "piper":
-		p := voice.NewPiperTTS()
-		if _, err := exec.LookPath("piper"); err != nil {
-			return nil, fmt.Errorf("piper not installed; run `wingtip voice init`")
+		p := voice.NewPiperTTS() // resolves PATH first, then the init download
+		if p.Binary == "" {
+			return nil, fmt.Errorf("piper not found; run `wingtip voice init`")
 		}
 		if _, err := os.Stat(p.Model); err != nil {
 			return nil, fmt.Errorf("piper voice missing: %s", p.Model)
@@ -340,8 +339,10 @@ func startVoice(ctx context.Context, c config.Config, ag *agent.Agent) error {
 		return err
 	}
 	stt := voice.NewSherpaSTT()
-	if _, err := os.Stat(stt.ModelDir); err != nil {
-		return fmt.Errorf("sherpa model missing; run `wingtip voice init`")
+	for _, f := range stt.Files() {
+		if _, err := os.Stat(f); err != nil {
+			return fmt.Errorf("sherpa model missing (%s); run `wingtip voice init`", f)
+		}
 	}
 	bar := voice.NewBargeIn(stt, func(text string) {
 		fmt.Printf("mic> %s\n", text)

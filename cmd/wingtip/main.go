@@ -21,6 +21,7 @@ import (
 	"github.com/exec-architect0/wingtip/internal/platform"
 	"github.com/exec-architect0/wingtip/internal/update"
 	"github.com/exec-architect0/wingtip/internal/version"
+	"github.com/exec-architect0/wingtip/internal/voice"
 )
 
 func main() {
@@ -119,7 +120,7 @@ func cmdDoctor(args []string) error {
 	sess := platform.Detect(nil)
 	probe := platform.DefaultProbe()
 	// voice engines
-	if _, err := exec.LookPath("piper"); err == nil {
+	if voice.PiperBinary() != "" {
 		probe = appendProbe(probe, "tts_engine", "piper")
 	}
 	if _, err := exec.LookPath("sherpa-onnx-offline"); err == nil {
