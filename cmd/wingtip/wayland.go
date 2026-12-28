@@ -146,15 +146,26 @@ func waylandInput(wl *wayland.Client) (agent.Actor, [2]int, error) {
 	if p, err := portal.Connect(); err == nil {
 		devices, err := p.StartSession()
 		if err != nil {
-			// fall through to uinput
-			_ = err
+			// fall through to uinput — but hand the portal
+			// connection back first: it must not leak for the
+			// lifetime of the process
+			p.Close()
 		} else if devices&(portal.DevicePointer) != 0 {
 			// the stream's logical size — what the portal maps absolute
 			// pointer motion onto — from the session's ScreenCast stream
-			// when it agreed to one, never a hardcoded 1920x1080
-			w, h := 1920, 1080
+			// when it agreed to one, else the compositor's own output
+			// geometry (never a hardcoded 1920x1080)
+			w, h, ok := 0, 0, false
 			if ss := p.Streams(); len(ss) > 0 && ss[0].W > 0 && ss[0].H > 0 {
-				w, h = ss[0].W, ss[0].H
+				w, h, ok = ss[0].W, ss[0].H, true
+			} else if ow, oh, oOK := wl.OutputSize(); oOK {
+				w, h, ok = ow, oh, true
+			}
+			if !ok {
+				// RemoteDesktop-only session on a compositor that
+				// reports no output mode: the one canvas every
+				// desktop has
+				w, h = 1920, 1080
 			}
 			p.SetStreamSize(w, h)
 			return p, [2]int{w, h}, nil
@@ -163,7 +174,15 @@ func waylandInput(wl *wayland.Client) (agent.Actor, [2]int, error) {
 		}
 	}
 	if u, err := takeover.OpenUinput(); err == nil {
-		return uinputActor{u}, [2]int{1000, 1000}, nil
+		// uinput injects in a 0..1000 normalized space; the tooltip
+		// tracker still needs real screen pixels, so it is seeded from
+		// the compositor's output geometry (the old 1000x1000 made the
+		// tooltip drift on every screen that is not square)
+		w, h := 1920, 1080
+		if ow, oh, ok := wl.OutputSize(); ok {
+			w, h = ow, oh
+		}
+		return uinputActor{u}, [2]int{w, h}, nil
 	}
 	return nil, [2]int{}, fmt.Errorf("no Wayland input backend: portal RemoteDesktop unavailable and /dev/uinput not writable (see `wingtip doctor`)")
 }

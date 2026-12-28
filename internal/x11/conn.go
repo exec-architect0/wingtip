@@ -22,6 +22,7 @@ type Conn struct {
 	root  xproto.Window
 	w, h  uint16
 	depth byte
+	bpp   byte // bits per pixel of the root depth's ZPixmap layout
 
 	// extensions
 	hasSHM   bool
@@ -52,6 +53,18 @@ func Connect(display string) (*Conn, error) {
 		w:     root0.WidthInPixels,
 		h:     root0.HeightInPixels,
 		depth: root0.RootDepth,
+		bpp:   32,
+	}
+	// the ZPixmap scanline layout depends on the root depth's pixmap
+	// format, not on the depth number itself: almost every depth-24
+	// server still scans 32 bits per pixel, but true 24-bit servers
+	// pack 3 bytes — decoding with the wrong stride silently garbles
+	// every captured frame
+	for _, f := range setup.PixmapFormats {
+		if f.Depth == root0.RootDepth {
+			conn.bpp = f.BitsPerPixel
+			break
+		}
 	}
 	if err := xtest.Init(c); err != nil {
 		c.Close()
@@ -96,6 +109,10 @@ func (x *Conn) Root() xproto.Window { return x.root }
 
 // Depth returns the root depth.
 func (x *Conn) Depth() byte { return x.depth }
+
+// BitsPerPixel returns the bits-per-pixel of the root depth's ZPixmap
+// layout (what GetImage returns and what capture decodes).
+func (x *Conn) BitsPerPixel() int { return int(x.bpp) }
 
 // ScreenW returns the screen width in pixels.
 func (x *Conn) ScreenW() int { return int(x.w) }

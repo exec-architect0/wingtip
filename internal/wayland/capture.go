@@ -130,6 +130,10 @@ func (s *ScreencopyCapturer) Capture(ctx context.Context) (*agent.Frame, error) 
 	if !ready {
 		return nil, fmt.Errorf("wayland: screencopy not ready")
 	}
+	// the frame is consumed; destroy the buffer too, or the
+	// compositor keeps one wl_buffer object (and its pool reference)
+	// alive per captured frame
+	_ = conn.Request(bufID, bufferDestroy)
 
 	img := argbToRGBA(s.pool.Data(), int(info.width), int(info.height), int(info.stride), yInvert)
 	return &agent.Frame{Image: img, W: int(info.width), H: int(info.height), When: time.Now()}, nil
@@ -306,6 +310,10 @@ func (e *ExtCopyCapturer) Capture(ctx context.Context) (*agent.Frame, error) {
 	if !ready {
 		return nil, fmt.Errorf("wayland: ext-copy frame not ready")
 	}
+	// the frame is consumed; destroy the buffer too, or the
+	// compositor keeps one wl_buffer object (and its pool reference)
+	// alive per captured frame
+	_ = conn.Request(bufID, bufferDestroy)
 	img := argbToRGBA(e.pool.Data(), int(w), int(h), stride, false)
 	return &agent.Frame{Image: img, W: int(w), H: int(h), When: time.Now()}, nil
 }

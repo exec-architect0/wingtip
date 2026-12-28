@@ -59,14 +59,27 @@ func (cap *Capturer) Capture(ctx context.Context) (*agent.Frame, error) {
 		return nil, err
 	}
 	w, h := cap.conn.Size()
-	// X ZPixmap 32bpp is BGRx little-endian: swap into RGBA.
 	img := image.NewRGBA(image.Rect(0, 0, w, h))
-	for i := 0; i+4 <= len(data) && i/4 < len(img.Pix); i += 4 {
-		p := i / 4 * 4
-		img.Pix[p+0] = data[i+2] // R
-		img.Pix[p+1] = data[i+1] // G
-		img.Pix[p+2] = data[i+0] // B
-		img.Pix[p+3] = 0xff
+	// X ZPixmap little-endian: 32bpp is BGRx, a true 24-bit server
+	// packs BGR triples — decode per the root depth's advertised
+	// bits per pixel instead of assuming 4 bytes per pixel
+	switch cap.conn.BitsPerPixel() {
+	case 32:
+		for i, p := 0, 0; i+4 <= len(data) && p+4 <= len(img.Pix); i, p = i+4, p+4 {
+			img.Pix[p+0] = data[i+2] // R
+			img.Pix[p+1] = data[i+1] // G
+			img.Pix[p+2] = data[i+0] // B
+			img.Pix[p+3] = 0xff
+		}
+	case 24:
+		for i, p := 0, 0; i+3 <= len(data) && p+4 <= len(img.Pix); i, p = i+3, p+4 {
+			img.Pix[p+0] = data[i+2] // R
+			img.Pix[p+1] = data[i+1] // G
+			img.Pix[p+2] = data[i+0] // B
+			img.Pix[p+3] = 0xff
+		}
+	default:
+		return nil, fmt.Errorf("x11: unsupported root pixmap format: depth %d at %d bits/pixel", cap.conn.Depth(), cap.conn.BitsPerPixel())
 	}
 	return &agent.Frame{Image: img, W: w, H: h, When: time.Now()}, nil
 }
@@ -95,7 +108,7 @@ func (cap *Capturer) detachLocked() {
 // captureSHM attaches (or resizes) the shared segment and grabs the frame.
 func (cap *Capturer) captureSHM() ([]byte, error) {
 	w, h := cap.conn.Size()
-	size := int(w) * int(h) * 4
+	size := int(w) * int(h) * cap.conn.BitsPerPixel() / 8
 	if !cap.shmAttached || cap.shmLen < size {
 		cap.detachLocked()
 		seg, err := shm.NewSegId(cap.conn.c)

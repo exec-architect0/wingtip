@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"image"
 	"os"
+	"sync"
 
 	"github.com/exec-architect0/wingtip/internal/render"
 )
@@ -23,6 +24,11 @@ type Overlay struct {
 	w, h    int
 	x, y    int
 	visible bool
+
+	// Show/Hide run on the router goroutine while the agent's diff
+	// loop reads Bounds; the wire reader also flips visible on the
+	// closed event — every field access takes the lock
+	mu sync.Mutex
 }
 
 // NewOverlay builds the layer-shell tooltip.
@@ -48,7 +54,9 @@ func NewOverlay(c *Client) (*Overlay, error) {
 			_ = c.Conn().Request(o.layerS, layerSurfaceAckConfigure, serial)
 			_ = c.Conn().Request(o.surface, surfaceCommit)
 		case layerSurfaceEvClosed:
+			o.mu.Lock()
 			o.visible = false
+			o.mu.Unlock()
 		}
 	})
 	// get_layer_surface(surface, output=nil, layer=Top, "wingtip")
@@ -69,9 +77,15 @@ func (o *Overlay) Show(text string, x, y int) error {
 	img, w, h := render.DrawTooltip(text, render.DefaultStyle())
 	size := w * h * 4
 
+	o.mu.Lock()
+	defer o.mu.Unlock()
+
 	// (re)allocate pool on size changes
 	if o.pool == nil || o.w != w || o.h != h {
 		if o.pool != nil {
+			// the old buffer still pins the old pool
+			// compositor-side; destroy both in order
+			_ = o.client.Conn().Request(o.bufID, bufferDestroy)
 			o.pool.Destroy()
 		}
 		pool, err := o.client.CreateShmPool(size)
@@ -119,6 +133,8 @@ func (o *Overlay) Show(text string, x, y int) error {
 
 // Hide unmaps the surface (detach a null buffer).
 func (o *Overlay) Hide() error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
 	if !o.visible {
 		return nil
 	}
@@ -132,6 +148,8 @@ func (o *Overlay) Hide() error {
 
 // Bounds returns the overlay rectangle for diff masking.
 func (o *Overlay) Bounds() image.Rectangle {
+	o.mu.Lock()
+	defer o.mu.Unlock()
 	if !o.visible {
 		return image.Rectangle{}
 	}
@@ -140,7 +158,12 @@ func (o *Overlay) Bounds() image.Rectangle {
 
 // Close destroys the overlay.
 func (o *Overlay) Close() {
+	o.mu.Lock()
+	defer o.mu.Unlock()
 	if o.pool != nil {
+		if o.bufID != 0 {
+			_ = o.client.Conn().Request(o.bufID, bufferDestroy)
+		}
 		o.pool.Destroy()
 		o.pool = nil
 	}

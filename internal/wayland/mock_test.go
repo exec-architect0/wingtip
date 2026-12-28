@@ -12,23 +12,61 @@ import (
 	"time"
 )
 
+type mockGlobal struct {
+	name  uint32
+	iface string
+	ver   uint32
+}
+
 // mockCompositor is a minimal protocol-faithful Wayland compositor used
 // to verify wingtip's client end-to-end: registry globals, binding,
 // wl_shm pools (fd via SCM_RIGHTS), buffer creation, and the complete
 // wlr-screencopy frame flow (buffer event → copy → ready, pixels
-// delivered through shared memory).
+// delivered through shared memory). The ext-copy variant additionally
+// serves ext-image-copy-capture (create_session → create_frame →
+// attach/damage/capture → ready).
 type mockCompositor struct {
 	sockPath string
 	listener *net.UnixListener
+	globals  []mockGlobal
 
 	mu      sync.Mutex
 	binds   map[uint32]string // client object id -> interface
 	log     []string          // "iface:opcode" of every request
 	poolFDs []int             // fds received via create_pool
+	conns   []*net.UnixConn   // live client connections (for Drop)
 	closed  bool
 }
 
+var defaultMockGlobals = []mockGlobal{
+	{1, "wl_shm", 1},
+	{2, "wl_compositor", 4},
+	{3, "wl_seat", 7},
+	{4, "wl_output", 3},
+	{5, "zwlr_screencopy_manager_v1", 3},
+	{6, "zwlr_layer_shell_v1", 4},
+}
+
+var extCopyMockGlobals = []mockGlobal{
+	{1, "wl_shm", 1},
+	{2, "wl_compositor", 4},
+	{3, "wl_seat", 7},
+	{4, "wl_output", 3},
+	{7, "ext_image_copy_capture_manager_v1", 1},
+}
+
 func startMockCompositor(t *testing.T) *mockCompositor {
+	return startMockCompositorGlobals(t, defaultMockGlobals)
+}
+
+// startMockCompositorExt serves ext-image-copy-capture instead of
+// wlr-screencopy (a compositor that only has the stable capture
+// protocol, e.g. KDE Plasma 6.2+).
+func startMockCompositorExt(t *testing.T) *mockCompositor {
+	return startMockCompositorGlobals(t, extCopyMockGlobals)
+}
+
+func startMockCompositorGlobals(t *testing.T, globals []mockGlobal) *mockCompositor {
 	t.Helper()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "wayland-0")
@@ -36,7 +74,7 @@ func startMockCompositor(t *testing.T) *mockCompositor {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := &mockCompositor{sockPath: path, listener: l, binds: map[uint32]string{}}
+	m := &mockCompositor{sockPath: path, listener: l, binds: map[uint32]string{}, globals: globals}
 	t.Cleanup(func() {
 		m.mu.Lock()
 		m.closed = true
@@ -56,8 +94,22 @@ func (m *mockCompositor) accept() {
 		if err != nil {
 			return
 		}
+		m.mu.Lock()
+		m.conns = append(m.conns, c)
+		m.mu.Unlock()
 		go m.serveConn(c)
 	}
+}
+
+// Drop hangs up on every client connection the way a crashed or
+// restarted compositor would.
+func (m *mockCompositor) Drop() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, c := range m.conns {
+		_ = c.Close()
+	}
+	m.conns = nil
 }
 
 func (m *mockCompositor) record(iface string, opcode uint16) {
@@ -182,9 +234,15 @@ func (m *mockCompositor) handle(c *net.UnixConn, obj uint32, opcode uint16, body
 			m.mu.Lock()
 			m.binds[id] = name
 			m.mu.Unlock()
-			if name == "wl_shm" {
+			switch name {
+			case "wl_shm":
 				m.sendEvent(c, id, shmEvFormat, []uint32{shmFormatARGB8888})
 				m.sendEvent(c, id, shmEvFormat, []uint32{shmFormatXRGB8888})
+			case "wl_output":
+				// a real compositor announces its current
+				// mode and scale right after the bind
+				m.sendEvent(c, id, outputEvMode, []uint32{modeFlagCurrent, 3840, 2160, 60000})
+				m.sendEvent(c, id, outputEvScale, []uint32{2})
 			}
 			return 0
 		}
@@ -224,10 +282,61 @@ func (m *mockCompositor) handle(c *net.UnixConn, obj uint32, opcode uint16, body
 			m.serveScreencopyFrame(c, frameID)
 			return 0
 		}
+	case "ext_image_copy_capture_manager_v1":
+		m.record(iface, opcode)
+		if opcode == extCopyCreateSession {
+			sessID := r.Uint32()
+			_ = r.Uint32() // source (the bound wl_seat)
+			_ = r.Uint32() // options
+			m.mu.Lock()
+			m.binds[sessID] = "ext_image_copy_capture_session_v1"
+			m.mu.Unlock()
+			// session constraints: 8x6 XRGB8888, then done
+			m.sendEvent(c, sessID, sessEvBufferSize, []uint32{8, 6})
+			m.sendEvent(c, sessID, sessEvShmFormat, []uint32{shmFormatXRGB8888})
+			m.sendEvent(c, sessID, sessEvDone, nil)
+			return 0
+		}
+	case "ext_image_copy_capture_session_v1":
+		m.record(iface, opcode)
+		if opcode == sessCreateFrame {
+			frameID := r.Uint32()
+			m.mu.Lock()
+			m.binds[frameID] = "ext_image_copy_capture_frame_v1"
+			m.mu.Unlock()
+			return 0
+		}
+		if opcode == sessDestroy {
+			m.mu.Lock()
+			delete(m.binds, obj)
+			m.mu.Unlock()
+			return 0
+		}
+	case "ext_image_copy_capture_frame_v1":
+		m.record(iface, opcode)
+		switch opcode {
+		case frmDestroy:
+			m.mu.Lock()
+			delete(m.binds, obj)
+			m.mu.Unlock()
+		case frmCapture:
+			m.serveExtCopyFrame(c, obj)
+		}
+		return 0
 	case "zwlr_screencopy_frame_v1":
 		m.record(iface, opcode)
 		if opcode == frameCopy {
 			m.serveCopyDone(c, obj)
+			return 0
+		}
+	case "wl_buffer":
+		// destroy (opcode 0) — recorded so tests can prove the
+		// buffer is released after each frame
+		m.record(iface, opcode)
+		if opcode == bufferDestroy {
+			m.mu.Lock()
+			delete(m.binds, obj)
+			m.mu.Unlock()
 			return 0
 		}
 	case "wl_compositor":
@@ -274,6 +383,39 @@ func (m *mockCompositor) serveScreencopyFrame(c *net.UnixConn, frameID uint32) {
 	m.sendEvent(c, frameID, frameEvBufferDone, nil)
 }
 
+// serveExtCopyFrame delivers the captured pixels through the pool the
+// client attached, then reports the frame ready (the stable capture
+// protocol's frame flow: pixels → transform → ready).
+func (m *mockCompositor) serveExtCopyFrame(c *net.UnixConn, frameID uint32) {
+	const w, h = 8, 6
+	stride := 4 * w
+	go func() {
+		time.Sleep(40 * time.Millisecond)
+		m.mu.Lock()
+		var poolFD int
+		if len(m.poolFDs) > 0 {
+			poolFD = m.poolFDs[len(m.poolFDs)-1]
+		}
+		m.mu.Unlock()
+		if poolFD >= 0 {
+			buf := make([]byte, stride*h)
+			for row := 0; row < h; row++ {
+				for x := 0; x < w; x++ {
+					buf[row*stride+x*4+0] = 0                  // B
+					buf[row*stride+x*4+1] = byte(200 - row*10) // G
+					buf[row*stride+x*4+2] = 30                 // R
+					buf[row*stride+x*4+3] = 90                 // X unused
+				}
+			}
+			f := os.NewFile(uintptr(poolFD), "pool")
+			_, _ = f.Write(buf)
+			_ = f.Close()
+		}
+		m.sendEvent(c, frameID, frmEvTransform, []uint32{0})
+		m.sendEvent(c, frameID, frmEvReady, nil)
+	}()
+}
+
 func (m *mockCompositor) serveCopyDone(c *net.UnixConn, frameID uint32) {
 	const w, h = 8, 6
 	stride := 4 * w
@@ -306,19 +448,7 @@ func (m *mockCompositor) serveCopyDone(c *net.UnixConn, frameID uint32) {
 }
 
 func (m *mockCompositor) sendGlobals(c net.Conn, regID uint32) {
-	type g struct {
-		name  uint32
-		iface string
-		ver   uint32
-	}
-	for _, gg := range []g{
-		{1, "wl_shm", 1},
-		{2, "wl_compositor", 4},
-		{3, "wl_seat", 7},
-		{4, "wl_output", 1},
-		{5, "zwlr_screencopy_manager_v1", 3},
-		{6, "zwlr_layer_shell_v1", 4},
-	} {
+	for _, gg := range m.globals {
 		var body bytes.Buffer
 		binary.Write(&body, binary.LittleEndian, gg.name)
 		bn := append([]byte(gg.iface), 0)

@@ -51,15 +51,15 @@ const (
 	frameEvBufferDone        = 6
 )
 
-// ext-image-copy-capture-v1.
+// ext-image-copy-capture-v1. Session requests: create_frame(0),
+// destroy(1). Frame requests: destroy(0), attach_buffer(1),
+// damage_buffer(2), capture(3) — the buffer requests belong to the FRAME
+// object (binding them on the session is a protocol error).
 const (
 	extCopyCreateSession  = 0
 	extCopyDestroyManager = 2
 	sessCreateFrame       = 0
 	sessDestroy           = 1
-	sessAttachBuffer      = 2
-	sessDamageBuffer      = 3
-	sessCapture           = 4
 	sessEvBufferSize      = 0
 	sessEvShmFormat       = 1
 	sessEvDone            = 4
@@ -118,6 +118,21 @@ type Global struct {
 	Version   uint32
 }
 
+// wl_output events (geometry is not needed — only mode and scale are).
+const (
+	outputEvMode  = 1
+	outputEvScale = 3
+)
+
+// WL_OUTPUT_MODE_CURRENT flag of the mode event.
+const modeFlagCurrent = 1
+
+// outputInfo tracks one output's advertised mode and scale.
+type outputInfo struct {
+	modeW, modeH int // current mode, in physical pixels
+	scale        int // compositor scale factor (>= 1)
+}
+
 // Client is the high-level wingtip Wayland client.
 type Client struct {
 	conn *Conn
@@ -130,6 +145,7 @@ type Client struct {
 	compositorID uint32
 	seatID       uint32
 	outputIDs    []uint32
+	outputs      []outputInfo
 	screencopyID uint32
 	extCopyID    uint32
 	layerShellID uint32
@@ -174,7 +190,16 @@ func (c *Client) init() error {
 	if err := c.conn.Request(1, displayGetRegistry, ObjectRef(regID)); err != nil {
 		return err
 	}
+	if err := c.roundTrip(); err != nil {
+		return err
+	}
+	return c.bindCore()
+}
 
+// roundTrip syncs with the compositor and waits for the callback, so all
+// events triggered by previously issued requests have been delivered
+// when it returns.
+func (c *Client) roundTrip() error {
 	cbID := c.conn.NewID()
 	done := make(chan struct{})
 	c.conn.Register(cbID, "wl_callback", func(opcode uint16, _ *Reader, _ []*os.File) {
@@ -190,7 +215,7 @@ func (c *Client) init() error {
 		return err
 	}
 	<-done
-	return c.bindCore()
+	return nil
 }
 
 // bind binds one interface and returns the new object id.
@@ -246,7 +271,8 @@ func (c *Client) bindCore() error {
 		}
 		*b.dst = id
 	}
-	// outputs (any)
+	// outputs (any): bound at v2 so the scale event arrives (v1
+	// compositors simply never send it and the scale stays 1)
 	c.mu.Lock()
 	var outputs []Global
 	for _, g := range c.globals {
@@ -256,11 +282,34 @@ func (c *Client) bindCore() error {
 	}
 	c.mu.Unlock()
 	for _, g := range outputs {
-		id, err := c.bind(g, 1)
+		id, err := c.bind(g, 2)
 		if err != nil {
 			return err
 		}
 		c.outputIDs = append(c.outputIDs, id)
+		c.outputs = append(c.outputs, outputInfo{scale: 1})
+		idx := len(c.outputs) - 1
+		c.conn.Register(id, "wl_output", func(opcode uint16, r *Reader, _ []*os.File) {
+			switch opcode {
+			case outputEvMode:
+				flags := r.Uint32()
+				w, h := int(r.Int32()), int(r.Int32())
+				_ = r.Uint32() // refresh
+				if flags&modeFlagCurrent != 0 {
+					c.mu.Lock()
+					c.outputs[idx].modeW, c.outputs[idx].modeH = w, h
+					c.mu.Unlock()
+				}
+			case outputEvScale:
+				s := int(r.Int32())
+				c.mu.Lock()
+				if s < 1 {
+					s = 1
+				}
+				c.outputs[idx].scale = s
+				c.mu.Unlock()
+			}
+		})
 	}
 	// optional protocols
 	if g, ok := c.find("zwlr_screencopy_manager_v1"); ok {
@@ -288,7 +337,33 @@ func (c *Client) bindCore() error {
 	if c.screencopyID == 0 && c.extCopyID == 0 {
 		return fmt.Errorf("wayland: no capture protocol (need wlr-screencopy or ext-image-copy-capture)")
 	}
-	return nil
+	// the output binds above trigger geometry/mode/scale events; one
+	// more round trip makes OutputSize reliable as soon as
+	// ConnectClient returns
+	return c.roundTrip()
+}
+
+// OutputSize returns the logical size of the first output with a known
+// mode — the current mode divided by the compositor scale factor (so a
+// 3840x2160 panel at 200% reports 1920x1080). Callers that have no
+// capture session use it instead of inventing a screen size.
+// Fractional scaling (150%+) is approximated by the integer scale; the
+// xdg-output protocol would be needed for the exact logical size.
+func (c *Client) OutputSize() (int, int, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, o := range c.outputs {
+		if o.modeW > 0 && o.modeH > 0 {
+			s := o.scale
+			if s < 1 {
+				s = 1
+			}
+			w := (o.modeW + s - 1) / s
+			h := (o.modeH + s - 1) / s
+			return w, h, true
+		}
+	}
+	return 0, 0, false
 }
 
 // HasScreencopy reports wlr-screencopy availability.

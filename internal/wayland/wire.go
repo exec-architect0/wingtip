@@ -233,11 +233,13 @@ func (c *Conn) onDisplayEvent(opcode uint16, r *Reader, fds []*os.File) {
 }
 
 // ReadEvent reads and dispatches one event (blocking; Close unblocks).
+// io.EOF is returned to the caller when the compositor closes the
+// socket — mapping it to nil would make RunLoop spin at full CPU.
 func (c *Conn) ReadEvent() error {
 	hdr := make([]byte, 8)
 	if _, err := io.ReadFull(c.sock, hdr); err != nil {
 		if err == io.EOF {
-			return nil
+			return io.EOF
 		}
 		return err
 	}
@@ -263,17 +265,15 @@ func (c *Conn) ReadEvent() error {
 
 // RunLoop reads events until closed. Deadlines are never used mid-frame
 // (a timeout between header and body would corrupt the stream); Close()
-// closes the socket, which unblocks the reader.
+// closes the socket, which unblocks the reader. A compositor disconnect
+// (io.EOF) ends the loop cleanly instead of busy-spinning on it.
 func (c *Conn) RunLoop() error {
 	for {
 		if isClosed(c) {
 			return nil
 		}
 		if err := c.ReadEvent(); err != nil {
-			if isClosed(c) {
-				return nil
-			}
-			if err == nil {
+			if isClosed(c) || err == io.EOF {
 				return nil
 			}
 			return err

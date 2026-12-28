@@ -3,6 +3,7 @@ package x11
 import (
 	"fmt"
 	"image"
+	"sync"
 
 	"github.com/jezek/xgb/shape"
 	"github.com/jezek/xgb/shm"
@@ -19,6 +20,8 @@ type Overlay struct {
 	conn   *Conn
 	win    xproto.Window
 	pix    xproto.Pixmap
+	pixW   int
+	pixH   int
 	seg    shm.Seg
 	shmID  int
 	buf    []byte
@@ -26,6 +29,10 @@ type Overlay struct {
 
 	x, y, w, h int
 	visible    bool
+
+	// Show/Hide run on the router goroutine while the agent's diff loop
+	// reads Bounds concurrently — every field access takes the lock
+	mu sync.Mutex
 }
 
 // NewOverlay creates the tooltip window (initially unmapped).
@@ -65,7 +72,7 @@ func NewOverlay(conn *Conn) (*Overlay, error) {
 }
 
 func (o *Overlay) allocPixmap(w, h int) error {
-	// realloc the SHM segment when growing
+	// realloc the SHM segment only when growing…
 	size := w * h * 4
 	if size > o.bufLen {
 		if o.shmID != 0 {
@@ -94,19 +101,25 @@ func (o *Overlay) allocPixmap(w, h int) error {
 		o.shmID = id
 		o.buf = buf
 		o.bufLen = size
-		if o.pix != 0 && o.pix != xproto.PixmapNone {
-			xproto.FreePixmap(o.conn.c, o.pix)
-		}
-		pid, err := xproto.NewPixmapId(o.conn.c)
-		if err != nil {
-			return err
-		}
-		if err := shm.CreatePixmapChecked(o.conn.c, pid, xproto.Drawable(o.conn.root),
-			uint16(w), uint16(h), 24, o.seg, 0).Check(); err != nil {
-			return fmt.Errorf("x11: overlay pixmap: %w", err)
-		}
-		o.pix = pid
 	}
+	// …but the server-side pixmap must be recreated at EVERY size change:
+	// its scanline pitch is fixed at creation, and reusing a pixmap whose
+	// pitch matches an older, wider tooltip shears every row after the
+	// first (the pool is large enough — the layout is what changed)
+	if o.pix != 0 && o.pix != xproto.PixmapNone {
+		xproto.FreePixmap(o.conn.c, o.pix)
+		o.pix = xproto.PixmapNone
+	}
+	pid, err := xproto.NewPixmapId(o.conn.c)
+	if err != nil {
+		return err
+	}
+	if err := shm.CreatePixmapChecked(o.conn.c, pid, xproto.Drawable(o.conn.root),
+		uint16(w), uint16(h), 24, o.seg, 0).Check(); err != nil {
+		return fmt.Errorf("x11: overlay pixmap: %w", err)
+	}
+	o.pix = pid
+	o.pixW, o.pixH = w, h
 	return nil
 }
 
@@ -114,11 +127,11 @@ func (o *Overlay) allocPixmap(w, h int) error {
 // computes placement with render.EdgeFlip.
 func (o *Overlay) Show(text string, x, y int) error {
 	img, w, h := render.DrawTooltip(text, render.DefaultStyle())
-	if w*h*4 > o.bufLen {
-		if err := o.allocPixmap(w, h); err != nil {
-			return err
-		}
-	} else if o.pix == xproto.PixmapNone {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	// any size change — including a smaller tooltip after a bigger one —
+	// must recreate the pixmap, or the pitch of the old one shears rows
+	if w*h*4 > o.bufLen || o.pixW != w || o.pixH != h {
 		if err := o.allocPixmap(w, h); err != nil {
 			return err
 		}
@@ -159,6 +172,8 @@ func (o *Overlay) Show(text string, x, y int) error {
 
 // Hide unmaps the tooltip.
 func (o *Overlay) Hide() error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
 	if !o.visible {
 		return nil
 	}
@@ -173,6 +188,8 @@ func (o *Overlay) Hide() error {
 // Bounds returns the overlay rectangle in frame pixel coordinates (for the
 // screen-diff mask). Hidden ⇒ zero rect.
 func (o *Overlay) Bounds() image.Rectangle {
+	o.mu.Lock()
+	defer o.mu.Unlock()
 	if !o.visible {
 		return image.Rectangle{}
 	}
@@ -181,6 +198,8 @@ func (o *Overlay) Bounds() image.Rectangle {
 
 // Close destroys the overlay.
 func (o *Overlay) Close() {
+	o.mu.Lock()
+	defer o.mu.Unlock()
 	_ = xproto.UnmapWindowChecked(o.conn.c, o.win).Check()
 	xproto.DestroyWindow(o.conn.c, o.win)
 	if o.pix != xproto.PixmapNone {
