@@ -54,6 +54,10 @@ release_scenario() {
   [ -n "$BABYSITTER_PID" ] && kill "$BABYSITTER_PID" 2>/dev/null || true
   BABYSITTER_PID=""
   pkill -x stub-backend 2>/dev/null || true
+  # a core that crashed under systemd user units hits the crash-loop
+  # rate limit — bus activation then refuses to bring it back, which
+  # starved the upstream-crash retry for its whole 30 s wait
+  systemctl --user reset-failed 2>/dev/null || true
   for i in $(seq 1 100); do
     if ! gdbus call --session --dest org.freedesktop.DBus \
         --method org.freedesktop.DBus.GetNameOwner "$STUB_NAME" >/dev/null 2>&1; then

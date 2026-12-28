@@ -23,7 +23,9 @@ func scenario() string {
 func waitForPortal(t *testing.T) *Actor {
 	t.Helper()
 	var a *Actor
-	deadline := time.Now().Add(30 * time.Second)
+	// generous: a core restarted by bus activation after a crash can
+	// sit out systemd's crash-loop rate limit before it comes back
+	deadline := time.Now().Add(60 * time.Second)
 	for {
 		p, err := Connect()
 		if err == nil {
