@@ -334,7 +334,9 @@ func extractBinary(tarPath, binPath string) error {
 			return err
 		}
 		base := filepath.Base(hdr.Name)
-		if hdr.Typeflag == tar.TypeReg && (base == "wingtip") {
+		// release tarballs name the binary wingtip (amd64) or
+		// wingtip-arm64 (arm64); both are wingtip for the swap
+		if hdr.Typeflag == tar.TypeReg && (base == "wingtip" || base == "wingtip-arm64") {
 			out, err := os.Create(binPath)
 			if err != nil {
 				return err

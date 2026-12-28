@@ -32,6 +32,36 @@ func buildReleaseTar(t *testing.T, binary string) []byte {
 	return buf.Bytes()
 }
 
+func TestExtractBinaryAcceptsArm64InnerName(t *testing.T) {
+	// the release workflow names the arm64 binary wingtip-arm64 inside
+	// the tarball; the swap must still find it
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	hdr := &tar.Header{Name: "wingtip-arm64", Mode: 0o755, Size: int64(len("NEW"))}
+	if err := tw.WriteHeader(hdr); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write([]byte("NEW")); err != nil {
+		t.Fatal(err)
+	}
+	tw.Close()
+	gz.Close()
+
+	tarPath := filepath.Join(t.TempDir(), "wingtip.tar.gz")
+	if err := os.WriteFile(tarPath, buf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	binPath := filepath.Join(t.TempDir(), "wingtip")
+	if err := extractBinary(tarPath, binPath); err != nil {
+		t.Fatalf("extract: %v", err)
+	}
+	b, err := os.ReadFile(binPath)
+	if err != nil || string(b) != "NEW" {
+		t.Fatalf("extracted %q %v", b, err)
+	}
+}
+
 func mockReleaseServer(t *testing.T, binary string) *httptest.Server {
 	t.Helper()
 	tarBytes := buildReleaseTar(t, binary)
