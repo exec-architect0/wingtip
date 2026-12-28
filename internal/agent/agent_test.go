@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"math"
 	"strings"
 	"sync"
 	"testing"
@@ -13,6 +14,7 @@ import (
 	"github.com/exec-architect0/wingtip/internal/bus"
 	"github.com/exec-architect0/wingtip/internal/diff"
 	"github.com/exec-architect0/wingtip/internal/llm"
+	"github.com/exec-architect0/wingtip/internal/voice"
 )
 
 // --- fakes --------------------------------------------------------------
@@ -848,4 +850,72 @@ func (f *fakeCapture) snapshotCalls() []int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return []int{f.calls}
+}
+
+// The full two-stage barge-in chain exactly as startVoice wires it:
+// the VAD holds the agent at speech onset (stage 1), the STT
+// confirmation interrupts the in-flight turn (stage 2), the spoken
+// correction becomes the next task, and nothing double-dispatches.
+func TestBargeInEndToEnd(t *testing.T) {
+	h := newHarness(t, "/D\n")
+	h.model.blocking = true // the first turn's inference is in flight
+	stop := runAgent(t, h)
+	defer stop()
+
+	stt := &sttStub{text: "stop doing that"}
+	bar := voice.NewBargeIn(stt, func(text string) {
+		h.agent.Interrupt(text) // aborts the blocked stream
+		h.agent.ReleaseHold()   // the utterance is over
+	})
+	bar.OnSpeechStart = h.agent.Hold     // stage 1: soft-pause
+	bar.OnRejected = h.agent.ReleaseHold // stage 2 miss: carry on
+	bar.MinSpeechFrames = 5
+
+	h.agent.Submit("click the thing")
+	waitForRequests(t, h, 1) // the turn's request is now blocking
+
+	ctx := context.Background()
+	// ~90 ms of speech fires the stage-1 hold…
+	for i := 0; i < 3; i++ {
+		bar.Feed(ctx, toneFrame(5000))
+	}
+	// …a quarter second of speech makes it worth transcribing…
+	for i := 0; i < 5; i++ {
+		bar.Feed(ctx, toneFrame(5000))
+	}
+	// …and the pause closes the utterance → STT confirms → interrupt
+	bar.Feed(ctx, make([]int16, voice.FrameLen))
+
+	waitEvent(t, h.events, "task.done")
+
+	// nothing was dispatched while held or interrupted
+	if calls := h.actor.strings(); len(calls) != 0 {
+		t.Fatalf("nothing may run through a barge-in, got %v", calls)
+	}
+	// the confirmed speech became the steering message of the next task
+	var saw bool
+	for _, m := range h.model.requestAt(1).Messages {
+		if strings.Contains(m.Text(), "stop doing that") {
+			saw = true
+		}
+	}
+	if !saw {
+		t.Fatal("the confirmed speech never reached the model")
+	}
+}
+
+// sttStub stands in for the sherpa engine in the barge-in e2e test.
+type sttStub struct{ text string }
+
+func (s *sttStub) Transcribe(ctx context.Context, pcm []int16) (string, error) {
+	return s.text, nil
+}
+
+// toneFrame builds one 30 ms voiced mic frame at voice.SampleRate.
+func toneFrame(amp float64) []int16 {
+	f := make([]int16, voice.FrameLen)
+	for i := range f {
+		f[i] = int16(amp * math.Sin(2*math.Pi*float64(i)*440/16000))
+	}
+	return f
 }

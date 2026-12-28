@@ -556,9 +556,14 @@ func pcmFromBytes(b []byte) []int16 {
 }
 
 // BargeIn implements the two-stage interrupt:
-//  1. VAD soft-pause — the caller pauses takeovers on voiced frames;
-//  2. STT confirms real human speech — the callback fires, the agent
-//     aborts the active HTTP stream and any @W/@P timer.
+//  1. VAD soft-pause — after HoldFrames consecutive voiced frames,
+//     OnSpeechStart fires and the caller Holds the agent: no further
+//     actions run, but the model stream is not cancelled, so a false
+//     alarm costs nothing;
+//  2. STT confirms real human speech once the utterance closes —
+//     OnConfirmed fires and the caller Interrupts (aborting streams
+//     and timers) — or OnRejected fires and the hold is released: the
+//     held turn simply proceeds.
 //
 // Every already-executed action is already in the agent transcript, so
 // nothing double-submits.
@@ -566,19 +571,27 @@ type BargeIn struct {
 	STT STTEngine
 	VAD *VAD
 
-	// OnConfirmed fires with the confirmed transcript.
+	// OnConfirmed fires with the confirmed transcript (stage 2 hit).
 	OnConfirmed func(text string)
+	// OnRejected fires when the utterance closes without real speech:
+	// either too short for the STT or transcribed to nothing.
+	OnRejected func()
+	// OnSpeechStart fires at stage 1, once per utterance.
+	OnSpeechStart func()
 
-	// MinSpeechFrames triggers STT after this many consecutive voiced
-	// frames; MaxUtteranceFrames ends an utterance.
+	// HoldFrames is the voiced-frame run that triggers stage 1.
+	HoldFrames int
+	// MinSpeechFrames transcribes an utterance once it has at least
+	// this many voiced frames; MaxUtteranceFrames closes it even mid
+	// speech so a rambling user cannot grow the buffer forever.
 	MinSpeechFrames    int
 	MaxUtteranceFrames int
 
 	mu      sync.Mutex
 	buffer  []int16
 	voicedN int
+	heldN   int
 	inUtter bool
-	lastAt  int
 }
 
 // NewBargeIn wires the detector.
@@ -587,54 +600,70 @@ func NewBargeIn(stt STTEngine, onConfirmed func(string)) *BargeIn {
 		STT:                stt,
 		VAD:                NewVAD(),
 		OnConfirmed:        onConfirmed,
-		MinSpeechFrames:    8,   // ~240ms of speech
-		MaxUtteranceFrames: 100, // ~3s
+		HoldFrames:         3,   // ~90 ms of speech → hold
+		MinSpeechFrames:    8,   // ~240ms of speech → worth transcribing
+		MaxUtteranceFrames: 100, // ~3s per utterance
 	}
 }
 
 // Feed processes one mic frame AFTER echo cancellation. Returns true
-// when the VAD stage considers speech in progress (soft pause hint).
+// when the VAD stage considers speech in progress.
 func (b *BargeIn) Feed(ctx context.Context, frame []int16) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	voiced := b.VAD.Frame(frame)
 	if voiced {
 		b.voicedN++
+		b.heldN++
 		if !b.inUtter {
 			b.inUtter = true
 			b.buffer = nil
 		}
 		b.buffer = append(b.buffer, frame...)
-		if b.voicedN >= b.MinSpeechFrames {
-			// fire confirmation asynchronously once per utterance
-			if b.lastAt != b.voicedN {
-				b.lastAt = b.voicedN
-			}
+		if b.heldN == b.HoldFrames && b.OnSpeechStart != nil {
+			b.OnSpeechStart()
+		}
+		if b.voicedN >= b.MaxUtteranceFrames {
+			// spoken for the whole window: confirm what is buffered
+			// without waiting for the pause
+			b.confirm(ctx)
+			b.reset()
 		}
 		return true
 	}
+	b.heldN = 0
 	if b.inUtter {
-		// silence: close the utterance and confirm via STT
 		if b.voicedN >= b.MinSpeechFrames {
 			b.confirm(ctx)
+		} else if b.OnRejected != nil {
+			// too short to transcribe after a stage-1 hold
+			b.OnRejected()
 		}
-		b.inUtter = false
-		b.voicedN = 0
-		b.lastAt = 0
-		b.buffer = nil
+		b.reset()
 	}
 	return false
+}
+
+func (b *BargeIn) reset() {
+	b.inUtter = false
+	b.voicedN = 0
+	b.heldN = 0
+	b.buffer = nil
 }
 
 func (b *BargeIn) confirm(ctx context.Context) {
 	buf := b.buffer
 	go func() {
 		text, err := b.STT.Transcribe(ctx, buf)
-		if err != nil || strings.TrimSpace(text) == "" {
+		text = strings.TrimSpace(text)
+		if err != nil || text == "" {
+			if b.OnRejected != nil {
+				b.OnRejected()
+			}
 			return
 		}
 		if b.OnConfirmed != nil {
-			b.OnConfirmed(strings.TrimSpace(text))
+			b.OnConfirmed(text)
 		}
 	}()
 }
@@ -646,9 +675,7 @@ func (b *BargeIn) Stage2Confirm(ctx context.Context) {
 	if b.voicedN >= b.MinSpeechFrames {
 		b.confirm(ctx)
 	}
-	b.inUtter = false
-	b.voicedN = 0
-	b.buffer = nil
+	b.reset()
 }
 
 // writeTempWav writes PCM16 mono 16k samples as a canonical WAV.

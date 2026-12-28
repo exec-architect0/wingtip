@@ -351,7 +351,12 @@ func startVoice(ctx context.Context, c config.Config, ag *agent.Agent, tts ui.TT
 	bar := voice.NewBargeIn(stt, func(text string) {
 		fmt.Printf("mic> %s\n", text)
 		ag.Interrupt(text) // aborts the stream; transcript keeps executed actions
+		ag.ReleaseHold()   // the utterance is over; the next task runs free
 	})
+	// stage 1 holds at speech onset; stage 2 either interrupts (above)
+	// or releases the hold on a false alarm
+	bar.OnSpeechStart = ag.Hold
+	bar.OnRejected = ag.ReleaseHold
 	aec := voice.NewAEC()
 	if p, ok := tts.(*voice.PiperTTS); ok {
 		p.Tap = func(pcm []int16, rate int) { aec.AddRef(pcm, rate) }

@@ -224,6 +224,85 @@ func TestBargeInShortNoiseNoConfirm(t *testing.T) {
 	}
 }
 
+func TestBargeInStage1HoldAndReject(t *testing.T) {
+	stt := &fakeSTT{text: ""}
+	confirms := make(chan string, 4)
+	holds, rejects := 0, 0
+	b := NewBargeIn(stt, func(text string) { confirms <- text })
+	b.MinSpeechFrames = 5
+	b.OnSpeechStart = func() { holds++ }
+	b.OnRejected = func() { rejects++ }
+	ctx := context.Background()
+
+	// four voiced frames: the hold fires at frame 3
+	for i := 0; i < 4; i++ {
+		b.Feed(ctx, mkFrame(5000))
+	}
+	if holds != 1 {
+		t.Fatalf("stage-1 holds = %d, want 1", holds)
+	}
+	// silence with too little speech: the hold is released, no confirm
+	b.Feed(ctx, silence())
+	if rejects != 1 {
+		t.Fatalf("rejections = %d, want 1", rejects)
+	}
+	select {
+	case <-confirms:
+		t.Fatal("short burst must not confirm")
+	default:
+	}
+}
+
+func TestBargeInEmptyTranscriptReleases(t *testing.T) {
+	stt := &fakeSTT{text: "   "} // STT ran, heard nothing
+	confirms := make(chan string, 4)
+	rejected := make(chan struct{}, 4)
+	b := NewBargeIn(stt, func(text string) { confirms <- text })
+	b.MinSpeechFrames = 5
+	b.OnRejected = func() { rejected <- struct{}{} }
+	ctx := context.Background()
+	for i := 0; i < 8; i++ {
+		b.Feed(ctx, mkFrame(5000))
+	}
+	b.Feed(ctx, silence())
+	select {
+	case <-rejected:
+	case <-time.After(2 * time.Second):
+		t.Fatal("empty transcript must release the hold")
+	}
+	select {
+	case <-confirms:
+		t.Fatal("empty transcript must not confirm")
+	default:
+	}
+}
+
+func TestBargeInCapsLongUtterances(t *testing.T) {
+	stt := &fakeSTT{text: "stop right there"}
+	confirms := make(chan string, 4)
+	b := NewBargeIn(stt, func(text string) { confirms <- text })
+	b.MinSpeechFrames = 5
+	b.MaxUtteranceFrames = 10 // short cap for the test
+	ctx := context.Background()
+	// speech never pauses: the cap alone must close the utterance (12
+	// frames → one capped confirmation, then a fresh start that is too
+	// short to close)
+	for i := 0; i < 12; i++ {
+		b.Feed(ctx, mkFrame(5000))
+	}
+	select {
+	case txt := <-confirms:
+		if txt != "stop right there" {
+			t.Fatalf("confirmed %q", txt)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the utterance cap never confirmed")
+	}
+	if len(stt.got) != 1 || len(stt.got[0]) != 10*FrameLen {
+		t.Fatalf("transcribe got %d buffers of %d samples", len(stt.got), len(stt.got[0]))
+	}
+}
+
 func TestParseSherpaJSON(t *testing.T) {
 	// the exact shape the sherpa-onnx-offline CLI prints to stdout
 	out := `{"lang": "en", "lang_probs": [], "emotion": "", "event": "", "text": "hello world", "timestamps": [0.1, 0.2], "tokens": []}`
