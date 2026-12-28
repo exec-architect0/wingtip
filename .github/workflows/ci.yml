@@ -130,11 +130,18 @@ jobs:
       # the plain build: same real portal, deterministic.
       - name: pin the plain amd64 portal build
         run: |
-          DEB=$(curl -sL https://archive.ubuntu.com/ubuntu/pool/main/x/xdg-desktop-portal/ \
-            | grep -oE 'xdg-desktop-portal_[^"<>]*_amd64\.deb' | sort -V | tail -1)
-          echo "pinning $DEB"
-          curl -sL -O "https://archive.ubuntu.com/ubuntu/pool/main/x/xdg-desktop-portal/$DEB"
-          mkdir -p /tmp/xdp-plain && dpkg -x "$DEB" /tmp/xdp-plain
+          # direct file fetches with fallbacks — directory listings are
+          # unreliable from runner networks
+          POOL=https://archive.ubuntu.com/ubuntu/pool/main/x/xdg-desktop-portal
+          ok=""
+          for f in xdg-desktop-portal_1.21.1+ds-1ubuntu6_amd64.deb xdg-desktop-portal_1.21.1+ds-1ubuntu3.2_amd64.deb; do
+            if curl -sfL -o /tmp/xdp.deb "$POOL/$f"; then echo "pinned $f"; ok=1; break; fi
+          done
+          if [ -z "$ok" ]; then
+            apt-get download xdg-desktop-portal:amd64
+            mv xdg-desktop-portal_*_amd64.deb /tmp/xdp.deb
+          fi
+          mkdir -p /tmp/xdp-plain && dpkg -x /tmp/xdp.deb /tmp/xdp-plain
       - name: full portal flow against the real portal core
         run: dbus-run-session -- env PORTAL_BIN=/tmp/xdp-plain/usr/libexec/xdg-desktop-portal scripts/run-real-portal-test.sh
 
