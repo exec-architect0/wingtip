@@ -10,4 +10,7 @@ require (
 	golang.org/x/sys v0.51.0
 )
 
-require golang.org/x/text v0.45.0 // indirect
+require (
+	github.com/ebitengine/purego v0.11.3 // indirect
+	golang.org/x/text v0.45.0 // indirect
+)

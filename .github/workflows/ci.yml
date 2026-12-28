@@ -75,22 +75,33 @@ jobs:
         run: dbus-run-session -- go test -count=1 -timeout 60s -v ./internal/portal/
 
   desktop:
-    name: desktop build (portal capture via libpipewire)
+    name: desktop build (portal capture + GTK chat)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-go@v6
         with: { go-version: '1.27' }
-      - name: install libpipewire headers
-        run: sudo apt-get update && sudo apt-get install -y libpipewire-0.3-dev pkg-config
+      - name: install desktop libraries
+        run: sudo apt-get update && sudo apt-get install -y libpipewire-0.3-dev pkg-config libgtk-4-1 xvfb dbus-x11
       # the portal's ScreenCast capture lives behind the `desktop` build
       # tag and links libpipewire: it must always compile and pass the
-      # pure tests in that flavor too
+      # pure tests in that flavor too. The GTK4 chat is behind `gtk` and
+      # dlopens the shared libraries at run time (purego, no cgo).
       - name: vet + build + tests (desktop tag)
         run: |
           go vet -tags desktop ./...
+          go vet -tags gtk ./...
           go build -tags desktop ./...
+          go build -tags "desktop gtk" ./...
           go test -tags desktop -count=1 ./internal/pipewire/ ./cmd/wingtip/
+      - name: gtk chat smoke test (real GTK4 under Xvfb)
+        run: |
+          Xvfb :99 -screen 0 1280x1024x24 -ac -nolisten tcp >/tmp/xvfb.log 2>&1 &
+          for i in $(seq 1 50); do
+            [ -S /tmp/.X11-unix/X99 ] && break
+            sleep 0.2
+          done
+          DISPLAY=:99 go test -tags gtk -count=1 -timeout 120s -v -run 'TestGTKSmoke|TestMatchOption' ./internal/ui/
 
   real-llama:
     name: integration with a real llama-server

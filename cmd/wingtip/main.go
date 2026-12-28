@@ -19,6 +19,7 @@ import (
 	"github.com/exec-architect0/wingtip/internal/llamacpp"
 	"github.com/exec-architect0/wingtip/internal/llm"
 	"github.com/exec-architect0/wingtip/internal/platform"
+	"github.com/exec-architect0/wingtip/internal/ui"
 	"github.com/exec-architect0/wingtip/internal/update"
 	"github.com/exec-architect0/wingtip/internal/version"
 	"github.com/exec-architect0/wingtip/internal/voice"
@@ -126,6 +127,7 @@ func cmdDoctor(args []string) error {
 	if _, err := exec.LookPath("sherpa-onnx-offline"); err == nil {
 		probe = appendProbe(probe, "stt_engine", "sherpa-onnx parakeet")
 	}
+	probe = appendProbe(probe, "chat", ui.ChatBackend())
 	checks := platform.Doctor(sess, probe)
 	checks = append(checks, grammarCheck(ctx))
 	fmt.Print(platform.RenderDoctor(checks))

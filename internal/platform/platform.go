@@ -168,6 +168,11 @@ func Doctor(sess Session, probe func(string) string) []Check {
 		add("overlay", "layer-shell (click-through tooltip)", true, "")
 	}
 
+	// chat front end (informational)
+	if v := probe("chat"); v != "" {
+		add("chat", v, true, "")
+	}
+
 	// hardware takeover permissions
 	evdevOK := probe("evdev_readable") == "yes"
 	add("takeover (evdev)",

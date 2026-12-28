@@ -84,7 +84,9 @@ type UI struct {
 	// Overlay position offset from the cursor.
 	TooltipDX int `toml:"tooltip_dx"`
 	TooltipDY int `toml:"tooltip_dy"`
-	// Terminal chat fallback ("tui") or GTK chat ("gtk") when built.
+	// Chat front end: "auto" (GTK chat when the desktop stack is
+	// available, else terminal), "gtk" (prefer, fall back with a note)
+	// or "tui" (terminal only).
 	Chat string `toml:"chat"`
 }
 
@@ -136,7 +138,7 @@ func Default() Config {
 			},
 		},
 		Voice: Voice{Enabled: false, STT: "sherpa", TTS: "piper"},
-		UI:    UI{TooltipDX: 16, TooltipDY: 16, Chat: "tui"},
+		UI:    UI{TooltipDX: 16, TooltipDY: 16, Chat: "auto"},
 	}
 }
 

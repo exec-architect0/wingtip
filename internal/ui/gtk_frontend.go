@@ -1,0 +1,453 @@
+//go:build gtk
+
+package ui
+
+import (
+	"context"
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"time"
+	"unsafe"
+
+	"github.com/ebitengine/purego"
+)
+
+// GTKFrontend is the native chat window: a transcript, an input entry,
+// pause/resume/stop, choice cards (/Q), command confirmations (/X) and
+// a small status pill window. It speaks the same front-end contract as
+// the terminal UI, so the agent cannot tell them apart.
+//
+// All GTK calls happen on the OS thread that runs Serve; the agent and
+// the voice stack talk to it through mutex-guarded queues that the
+// 50 ms poller drains.
+type GTKFrontend struct {
+	mu     sync.Mutex
+	lines  []string // transcript lines waiting to be printed
+	pill   string   // one-line status waiting for the pill
+	staged *prompt  // a prompt waiting for its cards to be built
+	shown  *prompt  // the prompt whose cards are on screen
+	byID   map[uint64]*prompt
+	nextID uint64
+
+	agent agentAPI // set by Serve
+
+	// widget handles, only touched from the GTK thread
+	win, pillWin, box, actionBox, entryBox,
+	view, buffer, entry, status, pillLabel, loop uintptr
+	cards []uintptr // widgets of the current card row
+
+	// single-registration C callbacks (NewCallback never frees)
+	cbPoll, cbActivate, cbCard, cbPause,
+	cbResume, cbStop, cbDestroy uintptr
+}
+
+// agentAPI is the slice of *agent.Agent the front end needs; it lives
+// here (not as a direct dependency) so ui keeps building without the
+// agent package.
+type agentAPI interface {
+	Submit(text string)
+	Interrupt(text string)
+	Pause()
+	Resume()
+	StopTask()
+}
+
+// NewGTKFrontend checks that the GTK4 stack is loadable on this
+// machine. Serve still must run on the main thread.
+func NewGTKFrontend() (*GTKFrontend, error) {
+	if err := loadGTK(); err != nil {
+		return nil, err
+	}
+	g := &GTKFrontend{byID: map[uint64]*prompt{}}
+	g.registerCallbacks()
+	return g, nil
+}
+
+// prompt is one pending confirmation or choice card.
+type prompt struct {
+	id       uint64
+	confirm  bool // /X confirmation when true, /Q choice when false
+	question string
+	command  string
+	risk     string
+	options  []string
+	boolCh   chan bool
+	intCh    chan int
+	resolved atomic.Bool
+}
+
+// registerCallbacks creates the C callbacks once. Their bodies must not
+// block and must never panic (a panic inside a purego callback takes
+// the process down).
+func (g *GTKFrontend) registerCallbacks() {
+	g.cbPoll = purego.NewCallback(func(data uintptr) uintptr {
+		if g.agent != nil {
+			g.poll()
+		}
+		return 1
+	})
+	g.cbActivate = purego.NewCallback(func(widget, data uintptr) {
+		if g.agent == nil {
+			return
+		}
+		g.entryActivated()
+	})
+	g.cbCard = purego.NewCallback(func(widget, data uintptr) {
+		if g.agent == nil {
+			return
+		}
+		g.cardClicked(uint64(data>>32), int(data&0xffffffff))
+	})
+	g.cbPause = purego.NewCallback(func(widget, data uintptr) { g.agent.Pause() })
+	g.cbResume = purego.NewCallback(func(widget, data uintptr) { g.agent.Resume() })
+	g.cbStop = purego.NewCallback(func(widget, data uintptr) { g.agent.StopTask() })
+	g.cbDestroy = purego.NewCallback(func(widget, data uintptr) {
+		if g.loop != 0 { // zero until Serve creates the loop
+			call(fnGMainLoopQuit, g.loop)
+		}
+	})
+}
+
+// Serve wires the agent, builds the windows and runs the GTK main loop.
+// It returns when the user closes the chat window or ctx ends.
+func (g *GTKFrontend) Serve(ctx context.Context, ag agentAPI) error {
+	g.agent = ag
+	// The thread that initializes GTK must be the one that runs the
+	// main loop; every other method only queues.
+	if !gtkInitCheck() {
+		return fmt.Errorf("gtk cannot open the display")
+	}
+	g.loop = call(fnGMainLoopNew, 0, 0) // default context, not running yet
+	threadOK := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			call(fnGMainLoopQuit, g.loop) // thread-safe wake-up
+		case <-threadOK:
+		}
+	}()
+	defer close(threadOK)
+
+	g.build()
+	gTimeoutAdd(50, g.cbPoll, 0)
+	call(gtkFn.gtkWindowPresent, g.win)
+	call(gtkFn.gtkWindowPresent, g.pillWin)
+	call(fnGMainLoopRun, g.loop)
+	return nil
+}
+
+// build lays out the chat window and the pill. Only called from the
+// GTK thread inside Serve.
+func (g *GTKFrontend) build() {
+	g.win = call(gtkFn.gtkWindowNew, gtkWindowToplevel)
+	withCStr("wingtip", func(s uintptr) { call(gtkFn.gtkWindowSetTitle, g.win, s) })
+	call(gtkFn.gtkWindowSetDefaultSize, g.win, 640, 520)
+
+	g.box = call(gtkFn.gtkBoxNew, gtkOrientVertical, 8)
+	call(gtkFn.gtkWidgetSetMarginStart, g.box, 10)
+	call(gtkFn.gtkWidgetSetMarginEnd, g.box, 10)
+	call(gtkFn.gtkWidgetSetMarginTop, g.box, 10)
+	call(gtkFn.gtkWidgetSetMarginBottom, g.box, 10)
+
+	// status row + controls
+	controls := call(gtkFn.gtkBoxNew, 0, 8) // horizontal
+	g.status = call(gtkFn.gtkLabelNew, 0)
+	call(gtkFn.gtkLabelSetXalign, g.status, 0)
+	call(gtkFn.gtkWidgetSetHexpand, g.status, 1)
+	call(gtkFn.gtkBoxAppend, controls, g.status)
+	g.addControl(controls, "Pause", g.cbPause)
+	g.addControl(controls, "Resume", g.cbResume)
+	g.addControl(controls, "Stop", g.cbStop)
+	call(gtkFn.gtkBoxAppend, g.box, controls)
+
+	// transcript
+	g.view = call(gtkFn.gtkTextViewNew)
+	call(gtkFn.gtkTextViewSetEditable, g.view, 0)
+	call(gtkFn.gtkTextViewSetCursorVisible, g.view, 0)
+	call(gtkFn.gtkTextViewSetWrapMode, g.view, gtkWrapWord)
+	g.buffer = call(gtkFn.gtkTextViewGetBuffer, g.view)
+	scroll := call(gtkFn.gtkScrolledWindowNew)
+	call(gtkFn.gtkWidgetSetVexpand, scroll, 1)
+	call(gtkFn.gtkScrolledWindowSetChild, scroll, g.view)
+	call(gtkFn.gtkBoxAppend, g.box, scroll)
+
+	// choice cards / confirmations land here
+	g.actionBox = call(gtkFn.gtkBoxNew, gtkOrientVertical, 4)
+	call(gtkFn.gtkBoxAppend, g.box, g.actionBox)
+
+	// input row
+	g.entryBox = call(gtkFn.gtkBoxNew, 0, 8)
+	g.entry = call(gtkFn.gtkEntryNew)
+	call(gtkFn.gtkWidgetSetHexpand, g.entry, 1)
+	withCStr("Type a task…", func(s uintptr) {
+		call(gtkFn.gtkEntrySetPlaceholder, g.entry, s)
+	})
+	signalConnect(g.entry, "activate", g.cbActivate, 0)
+	call(gtkFn.gtkBoxAppend, g.entryBox, g.entry)
+	call(gtkFn.gtkBoxAppend, g.box, g.entryBox)
+
+	call(gtkFn.gtkWindowSetChild, g.win, g.box)
+	signalConnect(g.win, "destroy", g.cbDestroy, 0)
+
+	// the pill: a tiny undecorated status window
+	g.pillWin = call(gtkFn.gtkWindowNew, gtkWindowToplevel)
+	withCStr("wingtip pill", func(s uintptr) { call(gtkFn.gtkWindowSetTitle, g.pillWin, s) })
+	call(gtkFn.gtkWindowSetDefaultSize, g.pillWin, 220, 44)
+	call(gtkFn.gtkWindowSetDecorated, g.pillWin, 0)
+	call(gtkFn.gtkWindowSetResizable, g.pillWin, 0)
+	g.pillLabel = call(gtkFn.gtkLabelNew, 0)
+	call(gtkFn.gtkLabelSetXalign, g.pillLabel, 0)
+	call(gtkFn.gtkWidgetSetMarginStart, g.pillLabel, 10)
+	call(gtkFn.gtkWidgetSetMarginEnd, g.pillLabel, 10)
+	call(gtkFn.gtkWidgetSetMarginTop, g.pillLabel, 10)
+	call(gtkFn.gtkWidgetSetMarginBottom, g.pillLabel, 10)
+	call(gtkFn.gtkWindowSetChild, g.pillWin, g.pillLabel)
+}
+
+func (g *GTKFrontend) addControl(box uintptr, label string, cb uintptr) {
+	withCStr(label, func(s uintptr) {
+		b := call(gtkFn.gtkButtonNewWithLabel, s)
+		call(gtkFn.gtkBoxAppend, box, b)
+		signalConnect(b, "clicked", cb, 0)
+	})
+}
+
+// ---- front-end contract (called from the agent goroutines) ----------
+
+// Confirm shows the command and its risk with Run / Cancel cards; a
+// closed context or a two minute timeout denies it.
+func (g *GTKFrontend) Confirm(ctx context.Context, command string, risk string) bool {
+	p := &prompt{confirm: true, command: command, risk: risk, boolCh: make(chan bool, 1)}
+	g.stage(p)
+	defer p.resolved.Store(true)
+	select {
+	case v := <-p.boolCh:
+		return v
+	case <-ctx.Done():
+		return false
+	case <-time.After(2 * time.Minute):
+		return false
+	}
+}
+
+// Ask shows the question with one card per option; the answer is an
+// option or its number. Timeout / cancellation return no answer.
+func (g *GTKFrontend) Ask(ctx context.Context, question string, options []string) (int, bool) {
+	p := &prompt{question: question, options: options, intCh: make(chan int, 1)}
+	g.stage(p)
+	defer p.resolved.Store(true)
+	select {
+	case v := <-p.intCh:
+		return v, true
+	case <-ctx.Done():
+		return -1, false
+	case <-time.After(5 * time.Minute):
+		return -1, false
+	}
+}
+
+func (g *GTKFrontend) stage(p *prompt) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.nextID++
+	p.id = g.nextID
+	g.byID[p.id] = p
+	g.staged = p
+}
+
+// Print appends a transcript line from any goroutine.
+func (g *GTKFrontend) Print(line string) {
+	g.mu.Lock()
+	g.lines = append(g.lines, line)
+	g.mu.Unlock()
+}
+
+// SetPill replaces the pill text from any goroutine.
+func (g *GTKFrontend) SetPill(text string) {
+	g.mu.Lock()
+	g.pill = text
+	g.mu.Unlock()
+}
+
+// ---- GTK thread ----------------------------------------------------
+
+// poll drains the queues and refreshes the widgets; it runs on the GTK
+// thread every 50 ms.
+func (g *GTKFrontend) poll() {
+	g.mu.Lock()
+	lines := g.lines
+	g.lines = nil
+	pill := g.pill
+	g.pill = ""
+	staged := g.staged
+	g.staged = nil
+	g.mu.Unlock()
+
+	for _, l := range lines {
+		g.appendLine(l)
+	}
+	if pill != "" {
+		withCStr(pill, func(s uintptr) {
+			call(gtkFn.gtkLabelSetText, g.pillLabel, s)
+			call(gtkFn.gtkLabelSetText, g.status, s)
+		})
+	}
+	if staged != nil {
+		g.clearCards()
+		g.buildCards(staged)
+		g.mu.Lock()
+		g.shown = staged
+		g.mu.Unlock()
+	} else {
+		g.mu.Lock()
+		shown := g.shown
+		g.mu.Unlock()
+		if shown != nil && shown.resolved.Load() {
+			g.clearCards()
+			g.mu.Lock()
+			g.shown = nil
+			delete(g.byID, shown.id)
+			g.mu.Unlock()
+		}
+	}
+}
+
+// appendLine writes one line into the transcript and scrolls down.
+func (g *GTKFrontend) appendLine(line string) {
+	var iter [24]uint64 // GtkTextIter by value; 24 words is ample headroom
+	iterAddr := uintptr(unsafe.Pointer(&iter[0]))
+	call(gtkFn.gtkTextBufferGetEndIter, g.buffer, iterAddr)
+	withCStr(line+"\n", func(s uintptr) {
+		call(gtkFn.gtkTextBufferInsert, g.buffer, iterAddr, s, uintptr(len(line)))
+	})
+	mark := call(gtkFn.gtkTextBufferGetInsert, g.buffer)
+	call(gtkFn.gtkTextViewScrollMarkOnscreen, g.view, mark)
+}
+
+// buildCards lays out the current prompt: a heading plus one button
+// per choice, or the command + Run/Cancel for a confirmation.
+func (g *GTKFrontend) buildCards(p *prompt) {
+	heading := call(gtkFn.gtkLabelNew, 0)
+	call(gtkFn.gtkLabelSetXalign, heading, 0)
+	text := p.question
+	if p.confirm {
+		text = fmt.Sprintf("Run command? %s  (risk: %s)", p.command, p.risk)
+	}
+	withCStr(text, func(s uintptr) { call(gtkFn.gtkLabelSetText, heading, s) })
+	call(gtkFn.gtkBoxAppend, g.actionBox, heading)
+	g.cards = append(g.cards, heading)
+
+	if p.confirm {
+		g.addCard(p, 0, "Run")
+		g.addCard(p, 1, "Cancel")
+		return
+	}
+	for i, opt := range p.options {
+		g.addCard(p, i, opt)
+	}
+}
+
+// addCard creates one choice button. The prompt id and the option index
+// travel through the signal's user data.
+func (g *GTKFrontend) addCard(p *prompt, index int, label string) {
+	withCStr(label, func(s uintptr) {
+		b := call(gtkFn.gtkButtonNewWithLabel, s)
+		call(gtkFn.gtkWidgetSetHexpand, b, 1)
+		call(gtkFn.gtkBoxAppend, g.actionBox, b)
+		signalConnect(b, "clicked", g.cbCard, uintptr(p.id)<<32|uintptr(uint32(index)))
+		g.cards = append(g.cards, b)
+	})
+}
+
+// clearCards removes the previous card row (GtkBox children are
+// unparented one at a time; gtk_box_remove is gtk_box_append's pair).
+func (g *GTKFrontend) clearCards() {
+	for _, w := range g.cards {
+		call(gtkFn.gtkBoxRemove, g.actionBox, w)
+	}
+	g.cards = nil
+}
+
+// cardClicked answers a prompt from its card; user data packs the
+// prompt id and the option index.
+func (g *GTKFrontend) cardClicked(id uint64, index int) {
+	g.mu.Lock()
+	p := g.byID[id]
+	g.mu.Unlock()
+	if p == nil || p.resolved.Load() {
+		return
+	}
+	p.resolved.Store(true)
+	if p.confirm {
+		select {
+		case p.boolCh <- index == 0: // 0 = Run, 1 = Cancel
+		default:
+		}
+	} else {
+		select {
+		case p.intCh <- index:
+		default:
+		}
+	}
+	g.clearCards()
+	g.mu.Lock()
+	if g.shown == p {
+		g.shown = nil
+	}
+	delete(g.byID, id)
+	g.mu.Unlock()
+}
+
+// entryActivated handles Enter in the input row: while a prompt waits
+// the text answers it, otherwise it is a task (or a control command).
+func (g *GTKFrontend) entryActivated() {
+	text := goString(call(gtkFn.gtkEditableGetText, g.entry))
+	call(gtkFn.gtkEditableSetText, g.entry, 0)
+	if text == "" {
+		return
+	}
+	g.mu.Lock()
+	p := g.shown
+	g.mu.Unlock()
+	if p != nil && !p.resolved.Load() {
+		g.answerPrompt(p, text)
+		return
+	}
+	switch text {
+	case ":stop":
+		g.agent.StopTask()
+	case ":pause":
+		g.agent.Pause()
+	case ":resume":
+		g.agent.Resume()
+	default:
+		g.Print("you> " + text)
+		g.agent.Submit(text)
+	}
+}
+
+// answerPrompt routes typed text into a waiting prompt, mirroring the
+// terminal front end's matching rules.
+func (g *GTKFrontend) answerPrompt(p *prompt, text string) {
+	if p.confirm {
+		p.resolved.Store(true)
+		select {
+		case p.boolCh <- text == "y" || text == "Y" || text == "yes":
+		default:
+		}
+		g.clearCards()
+		return
+	}
+	if idx, ok := MatchOption(text, p.options); ok {
+		p.resolved.Store(true)
+		select {
+		case p.intCh <- idx:
+		default:
+		}
+		g.clearCards()
+		return
+	}
+	// not a valid choice: keep the cards, tell the user
+	g.Print(fmt.Sprintf("  (not an option: %q — click a card, or type its text/number)", text))
+}

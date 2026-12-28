@@ -5,13 +5,16 @@ LDFLAGS := -s -w -X github.com/exec-architect0/wingtip/internal/version.Build=$(
 
 BUILD_VER ?= 0.0.0-dev
 
-.PHONY: build build-desktop test test-race test-e2e vet lint clean install
+.PHONY: build build-gtk build-desktop test test-race test-e2e vet lint clean install
 
 build:            ## headless flavor: CGO_ENABLED=0, fully static
 	CGO_ENABLED=0 $(GO) build -trimpath -ldflags '$(LDFLAGS)' -o $(BIN)$(TAG) ./cmd/wingtip
 
-build-desktop:    ## desktop flavor: portal ScreenCast via libpipewire (cgo)
-	CGO_ENABLED=1 $(GO) build -tags desktop -trimpath -ldflags '$(LDFLAGS)' -o $(BIN)-desktop ./cmd/wingtip
+build-gtk:         ## GUI flavor: GTK4 chat via purego dlopen, still CGO_ENABLED=0
+	CGO_ENABLED=0 $(GO) build -tags gtk -trimpath -ldflags '$(LDFLAGS)' -o $(BIN)-gtk ./cmd/wingtip
+
+build-desktop:    ## desktop flavor: portal ScreenCast (cgo) + GTK4 chat
+	CGO_ENABLED=1 $(GO) build -tags "desktop gtk" -trimpath -ldflags '$(LDFLAGS)' -o $(BIN)-desktop ./cmd/wingtip
 
 test:
 	$(GO) test ./... 

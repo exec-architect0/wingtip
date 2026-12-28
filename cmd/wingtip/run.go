@@ -74,7 +74,7 @@ func runX11(ctx context.Context, c config.Config, client *llm.Client) error {
 		overlay = nil // tooltip unavailable: degrade gracefully
 	}
 
-	ag, _, tui := buildAgent(ctx, c, client, capturer, actor, overlay, x11CursorOf(conn))
+	ag, _, fe := buildAgent(ctx, c, client, capturer, actor, overlay, x11CursorOf(conn))
 	if ag == nil {
 		return fmt.Errorf("agent wiring failed")
 	}
@@ -85,13 +85,22 @@ func runX11(ctx context.Context, c config.Config, client *llm.Client) error {
 			go relayTakeover(events, ag)
 		}
 	}
-	return serveLoop(ctx, ag, tui)
+	return serveLoop(ctx, ag, fe)
+}
+
+// frontEnd is the human interface: command confirmations, choice
+// questions and the interactive loop. The terminal chat and the GTK
+// chat implement it; the agent cannot tell them apart.
+type frontEnd interface {
+	Confirm(ctx context.Context, command string, risk shell.Risk) bool
+	Ask(ctx context.Context, question string, options []string) (int, bool)
+	Serve(ctx context.Context, ag *agent.Agent) error
 }
 
 // buildAgent assembles the engine deps, the speech router and the
-// terminal front end.
+// selected front end (GTK chat or terminal chat).
 func buildAgent(ctx context.Context, c config.Config, client *llm.Client,
-	capturer agent.Capturer, actor agent.Actor, overlay ui.Overlay, cursor ui.CursorSource) (*agent.Agent, *ui.Router, *termUI) {
+	capturer agent.Capturer, actor agent.Actor, overlay ui.Overlay, cursor ui.CursorSource) (*agent.Agent, *ui.Router, frontEnd) {
 
 	dirs := memory.DefaultDirs()
 	skills, notes, personality := memory.Load(dirs)
@@ -113,10 +122,10 @@ func buildAgent(ctx context.Context, c config.Config, client *llm.Client,
 	router.DX = c.UI.TooltipDX
 	router.DY = c.UI.TooltipDY
 
-	tui := &termUI{}
+	fe := newFrontend(c)
 	runner := shell.Runner{
 		Classifier: shell.NewClassifier(),
-		Confirm:    tui.Confirm,
+		Confirm:    fe.Confirm,
 	}
 
 	ag := agent.New(agent.Deps{
@@ -124,7 +133,7 @@ func buildAgent(ctx context.Context, c config.Config, client *llm.Client,
 		Capture:       capturer,
 		Actor:         actor,
 		Speaker:       router,
-		Asker:         tui,
+		Asker:         fe,
 		Shell:         shell.Sheller{Runner: &runner},
 		SysPrompt:     func() string { return sys },
 		Bus:           bus.New(),
@@ -145,7 +154,7 @@ func buildAgent(ctx context.Context, c config.Config, client *llm.Client,
 			fmt.Fprintf(os.Stderr, "voice disabled: %v\n", err)
 		}
 	}
-	return ag, router, tui
+	return ag, router, fe
 }
 
 // x11CursorOf reports the real pointer position and the real screen size
@@ -176,16 +185,11 @@ func registerOutcomeRecorder(ag *agent.Agent, dirs memory.Dirs) {
 	}()
 }
 
-// serveLoop runs the agent and the terminal chat (the fallback front
-// end; the native GUI adds the floating pill and the chat window).
-func serveLoop(ctx context.Context, ag *agent.Agent, tui *termUI) error {
-	events, cancel := ag.Bus().Subscribe()
-	defer cancel()
-	go printEvents(events)
-
-	fmt.Println("wingtip listening. Type a task, or: :stop :pause :resume :quit")
+// serveLoop runs the agent behind the selected front end. With the
+// GUI the terminal stays free for stderr; the terminal chat owns stdin.
+func serveLoop(ctx context.Context, ag *agent.Agent, fe frontEnd) error {
 	go func() { _ = ag.Run(ctx) }()
-	return tui.serve(ctx, ag)
+	return fe.Serve(ctx, ag)
 }
 
 func printEvents(events <-chan bus.Event) {
@@ -287,11 +291,15 @@ func (t *termUI) Ask(ctx context.Context, q string, opts []string) (int, bool) {
 	return -1, false
 }
 
-// serve reads stdin until :quit or the end of the input. Without input
+// Serve reads stdin until :quit or the end of the input. Without input
 // the session goes on: the native GUI can still answer prompts.
-func (t *termUI) serve(ctx context.Context, ag *agent.Agent) error {
+func (t *termUI) Serve(ctx context.Context, ag *agent.Agent) error {
 	sc := bufio.NewScanner(os.Stdin)
 	sc.Buffer(make([]byte, 0, 8192), 1<<20)
+	events, cancel := ag.Bus().Subscribe()
+	defer cancel()
+	go printEvents(events)
+	fmt.Println("wingtip listening. Type a task, or: :stop :pause :resume :quit")
 	for sc.Scan() {
 		line := sc.Text()
 		if t.answer(line) {
