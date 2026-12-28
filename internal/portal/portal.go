@@ -33,6 +33,10 @@ const (
 	DeviceTouch    = 4
 )
 
+// keyLeftShift is KEY_LEFTSHIFT (Linux event code), used to reach the
+// shifted level of the keyboard.
+const keyLeftShift = 42
+
 // Stream describes one ScreenCast stream of a started session: the
 // PipeWire node on the portal's private remote plus its geometry.
 type Stream struct {
@@ -291,12 +295,16 @@ func (a *Actor) requestAt(dest dbus.ObjectPath, method string, options map[strin
 	predicted := a.predictedRequestPath(token)
 
 	ch := make(chan *dbus.Signal, 8)
-	if err := a.conn.AddMatchSignal(
+	matchOpts := []dbus.MatchOption{
 		dbus.WithMatchInterface(ifaceRequest),
 		dbus.WithMatchSender(portalBusName),
-	); err != nil {
+	}
+	if err := a.conn.AddMatchSignal(matchOpts...); err != nil {
 		return nil, err
 	}
+	// the match rule must not outlive the round trip: every request
+	// used to leave another identical rule registered on the bus
+	defer func() { _ = a.conn.RemoveMatchSignal(matchOpts...) }()
 	a.conn.Signal(ch)
 	defer a.conn.RemoveSignal(ch)
 
@@ -307,7 +315,11 @@ func (a *Actor) requestAt(dest dbus.ObjectPath, method string, options map[strin
 		return nil, fmt.Errorf("portal: %s: %w", method, err)
 	}
 
-	deadline := time.After(120 * time.Second)
+	// a bare time.After would hold its timer (and the response
+	// goroutine's frame) alive for the full two minutes of every
+	// successful request too
+	deadline := time.NewTimer(120 * time.Second)
+	defer deadline.Stop()
 	for {
 		select {
 		case sig, ok := <-ch:
@@ -335,7 +347,7 @@ func (a *Actor) requestAt(dest dbus.ObjectPath, method string, options map[strin
 				return nil, fmt.Errorf("portal: malformed results")
 			}
 			return results, nil
-		case <-deadline:
+		case <-deadline.C:
 			return nil, fmt.Errorf("portal: response timeout")
 		}
 	}
@@ -376,12 +388,28 @@ func (a *Actor) normToLogical(n int, max int) float64 {
 	return float64(n) / 1000.0 * float64(max)
 }
 
+// streamID is the PipeWire stream node absolute motion is relative to
+// (the RemoteDesktop spec's third argument). Combined sessions carry at
+// least one stream; RemoteDesktop-only sessions have none, where 0 asks
+// the portal to use the whole desktop.
+func (a *Actor) streamID() uint32 {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, s := range a.streams {
+		if s.NodeID != 0 {
+			return s.NodeID
+		}
+	}
+	return 0
+}
+
 // Click moves and clicks at normalized (x, y).
 func (a *Actor) Click(x, y int) error {
 	a.mu.Lock()
 	w, h := a.streamW, a.streamH
 	a.mu.Unlock()
-	if err := a.notify("NotifyPointerMotionAbsolute", uint32(0), a.normToLogical(x, w), a.normToLogical(y, h)); err != nil {
+	stream := a.streamID()
+	if err := a.notify("NotifyPointerMotionAbsolute", stream, a.normToLogical(x, w), a.normToLogical(y, h)); err != nil {
 		return err
 	}
 	time.Sleep(15 * time.Millisecond)
@@ -406,7 +434,8 @@ func (a *Actor) RightClick(x, y int) error {
 	a.mu.Lock()
 	w, h := a.streamW, a.streamH
 	a.mu.Unlock()
-	if err := a.notify("NotifyPointerMotionAbsolute", uint32(0), a.normToLogical(x, w), a.normToLogical(y, h)); err != nil {
+	stream := a.streamID()
+	if err := a.notify("NotifyPointerMotionAbsolute", stream, a.normToLogical(x, w), a.normToLogical(y, h)); err != nil {
 		return err
 	}
 	time.Sleep(15 * time.Millisecond)
@@ -422,7 +451,7 @@ func (a *Actor) Move(x, y int) error {
 	a.mu.Lock()
 	w, h := a.streamW, a.streamH
 	a.mu.Unlock()
-	return a.notify("NotifyPointerMotionAbsolute", uint32(0), a.normToLogical(x, w), a.normToLogical(y, h))
+	return a.notify("NotifyPointerMotionAbsolute", a.streamID(), a.normToLogical(x, w), a.normToLogical(y, h))
 }
 
 // Drag presses, moves and releases.
@@ -430,7 +459,8 @@ func (a *Actor) Drag(x1, y1, x2, y2 int) error {
 	a.mu.Lock()
 	w, h := a.streamW, a.streamH
 	a.mu.Unlock()
-	if err := a.notify("NotifyPointerMotionAbsolute", uint32(0), a.normToLogical(x1, w), a.normToLogical(y1, h)); err != nil {
+	stream := a.streamID()
+	if err := a.notify("NotifyPointerMotionAbsolute", stream, a.normToLogical(x1, w), a.normToLogical(y1, h)); err != nil {
 		return err
 	}
 	if err := a.notify("NotifyPointerButton", int32(0x110), uint32(1)); err != nil {
@@ -440,7 +470,7 @@ func (a *Actor) Drag(x1, y1, x2, y2 int) error {
 	for i := 1; i <= steps; i++ {
 		x := x1 + (x2-x1)*i/steps
 		y := y1 + (y2-y1)*i/steps
-		if err := a.notify("NotifyPointerMotionAbsolute", uint32(0), a.normToLogical(x, w), a.normToLogical(y, h)); err != nil {
+		if err := a.notify("NotifyPointerMotionAbsolute", stream, a.normToLogical(x, w), a.normToLogical(y, h)); err != nil {
 			return err
 		}
 		time.Sleep(10 * time.Millisecond)
@@ -468,18 +498,29 @@ func (a *Actor) Scroll(dx, dy int) error {
 	return nil
 }
 
-// Type types text through evdev keycodes.
+// Type types text through evdev keycodes with the shift level applied:
+// "Hello" must not type "hello", and "a:b" must not fail on ':'.
 func (a *Actor) Type(text string) error {
 	for _, r := range text {
-		code, ok := evdevCode(r)
+		code, shift, ok := evdevCode(r)
 		if !ok {
 			return fmt.Errorf("portal: no keycode for %q", r)
+		}
+		if shift {
+			if err := a.notify("NotifyKeyboardKeycode", int32(keyLeftShift), uint32(1)); err != nil {
+				return err
+			}
 		}
 		if err := a.notify("NotifyKeyboardKeycode", int32(code), uint32(1)); err != nil {
 			return err
 		}
 		if err := a.notify("NotifyKeyboardKeycode", int32(code), uint32(0)); err != nil {
 			return err
+		}
+		if shift {
+			if err := a.notify("NotifyKeyboardKeycode", int32(keyLeftShift), uint32(0)); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -522,61 +563,64 @@ func sign(d int) int {
 	return 1
 }
 
-// evdevCode maps ASCII runes to Linux key codes.
-func evdevCode(r rune) (uint32, bool) {
-	if r >= 'a' && r <= 'z' {
-		return uint32(30 + int(r-'a')), true
-	}
-	if r >= 'A' && r <= 'Z' {
-		return uint32(30 + int(r-'A')), true
-	}
-	if r >= '1' && r <= '9' {
-		return uint32(2 + int(r-'1')), true
-	}
-	if r == '0' {
-		return 11, true
-	}
-	if r == ' ' {
-		return 57, true
-	}
-	if r == '\n' {
-		return 28, true
-	}
-	if r == '\t' {
-		return 15, true
-	}
-	switch r {
-	case '!':
-		return 2, true
-	case '@':
-		return 3, true
-	case '#':
-		return 4, true
-	case '$':
-		return 5, true
-	case '%':
-		return 6, true
-	case '-':
-		return 12, true
-	case '=':
-		return 13, true
-	case ';':
-		return 39, true
-	case '\'':
-		return 40, true
-	case ',':
-		return 51, true
-	case '.':
-		return 52, true
-	case '/':
-		return 53, true
-	case '\\':
-		return 43, true
-	}
-	return 0, false
+// letterCodes maps one ASCII letter to its Linux event code — the
+// keyboard is QWERTY-numbered, NOT alphabetical (KEY_A is 30, KEY_B is
+// 48, KEY_M is 50): 30+(r-'a') typed the wrong key for nearly every
+// letter. The same table lives in internal/takeover for the uinput path.
+var letterCodes = map[rune]uint32{
+	'q': 16, 'w': 17, 'e': 18, 'r': 19, 't': 20, 'y': 21, 'u': 22, 'i': 23, 'o': 24, 'p': 25,
+	'a': 30, 's': 31, 'd': 32, 'f': 33, 'g': 34, 'h': 35, 'j': 36, 'k': 37, 'l': 38,
+	'z': 44, 'x': 45, 'c': 46, 'v': 47, 'b': 48, 'n': 49, 'm': 50,
 }
 
-// comboToCodes expands "ctrl+alt+t" into keycodes.
+// evdevCode maps ASCII runes to Linux key codes plus the shift level
+// (the same mapping the uinput backend uses, so the two input paths
+// type identically). Uppercase letters and the shifted symbol row return
+// shift=true.
+func evdevCode(r rune) (code uint32, shift bool, ok bool) {
+	if r >= 'a' && r <= 'z' {
+		return letterCodes[r], false, true
+	}
+	if r >= 'A' && r <= 'Z' {
+		return letterCodes[r+('a'-'A')], true, true
+	}
+	if r >= '1' && r <= '9' {
+		return uint32(2 + int(r-'1')), false, true
+	}
+	if r == '0' {
+		return 11, false, true
+	}
+	if r == ' ' {
+		return 57, false, true
+	}
+	if r == '\n' {
+		return 28, false, true
+	}
+	if r == '\t' {
+		return 15, false, true
+	}
+	type sym struct {
+		code  uint32
+		shift bool
+	}
+	specials := map[rune]sym{
+		'!': {2, true}, '@': {3, true}, '#': {4, true}, '$': {5, true},
+		'%': {6, true}, '^': {7, true}, '&': {8, true}, '*': {9, true},
+		'(': {10, true}, ')': {11, true}, '-': {12, false}, '_': {12, true},
+		'=': {13, false}, '+': {13, true}, '[': {26, false}, ']': {27, false},
+		'{': {26, true}, '}': {27, true}, ';': {39, false}, ':': {39, true},
+		'\'': {40, false}, '"': {40, true}, '`': {41, false}, '~': {41, true},
+		',': {51, false}, '<': {51, true}, '.': {52, false}, '>': {52, true},
+		'/': {53, false}, '?': {53, true}, '\\': {43, false}, '|': {43, true},
+	}
+	if sp, found := specials[r]; found {
+		return sp.code, sp.shift, true
+	}
+	return 0, false, false
+}
+
+// comboToCodes expands "ctrl+alt+t" into keycodes (shift prepended when a
+// member needs it, so ctrl+question works too).
 func comboToCodes(combo string) ([]uint32, error) {
 	parts := strings.Split(combo, "+")
 	var codes []uint32
@@ -597,7 +641,7 @@ func comboToCodes(combo string) ([]uint32, error) {
 			code = 125
 		default:
 			if len(p) == 1 {
-				c, ok := evdevCode(rune(p[0]))
+				c, _, ok := evdevCode(rune(p[0]))
 				if !ok {
 					return nil, fmt.Errorf("portal: unknown key %q", p)
 				}

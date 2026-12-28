@@ -218,12 +218,38 @@ func ioctl3(fd int, req uintptr, arg uintptr) error {
 	return nil
 }
 
+// absSetupBytes packs one struct uinput_abs_setup for UI_ABS_SETUP:
+//
+//	struct uinput_abs_setup {
+//	    __u16 code;                  // offset 0
+//	    /* 2 bytes padding */        // offsets 2-4 (alignof(input_absinfo) = 4)
+//	    struct input_absinfo absinfo; // value@4 minimum@8 maximum@12
+//	    ...                          // fuzz@16 flat@20 resolution@24
+//	};                              // total 28 bytes (= 0x1c in uiAbsSetup)
+func absSetupBytes(code uint16, minimum, maximum int32) []byte {
+	b := make([]byte, 28)
+	binary.LittleEndian.PutUint16(b[0:2], code)
+	binary.LittleEndian.PutUint32(b[4:8], uint32(0))         // value
+	binary.LittleEndian.PutUint32(b[8:12], uint32(minimum))  // minimum
+	binary.LittleEndian.PutUint32(b[12:16], uint32(maximum)) // maximum
+	// fuzz, flat, resolution stay 0
+	return b
+}
+
 // OpenUinput creates the virtual device.
 func OpenUinput() (*Uinput, error) {
 	fd, err := unix.Open("/dev/uinput", unix.O_RDWR|unix.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, fmt.Errorf("uinput: open: %w", err)
 	}
+	// every error path below must give the descriptor back: a leaked
+	// /dev/uinput fd pins the device node for the process lifetime
+	ok := false
+	defer func() {
+		if !ok {
+			_ = unix.Close(fd)
+		}
+	}()
 	u := &Uinput{fd: fd}
 	// capabilities
 	if err := ioctl3(fd, uiSetEvbit, uintptr(evSyn)); err != nil {
@@ -253,11 +279,7 @@ func OpenUinput() (*Uinput, error) {
 		if err := ioctl3(fd, uiSetAbsbit, uintptr(code)); err != nil {
 			return nil, err
 		}
-		// uinput_abs_setup: code u16 + absinfo (value,min,max,fuzz,flat,res 6×i32)
-		setup := make([]byte, 2+24)
-		binary.LittleEndian.PutUint16(setup[0:2], uint16(code))
-		binary.LittleEndian.PutUint32(setup[6:10], 0)     // min
-		binary.LittleEndian.PutUint32(setup[10:14], 1000) // max
+		setup := absSetupBytes(uint16(code), 0, 1000)
 		if err := ioctl3(fd, uiAbsSetup, uintptr(unsafe.Pointer(&setup[0]))); err != nil {
 			return nil, fmt.Errorf("uinput: abs setup: %w", err)
 		}
@@ -272,6 +294,7 @@ func OpenUinput() (*Uinput, error) {
 	if err := ioctl3(fd, uiDevCreate, 0); err != nil {
 		return nil, fmt.Errorf("uinput: UI_DEV_CREATE: %w", err)
 	}
+	ok = true
 	return u, nil
 }
 
@@ -412,11 +435,21 @@ func comboCodes(combo string) ([]uint16, error) {
 	return out, nil
 }
 
+// letterCode maps one ASCII letter to its Linux event code. The
+// keyboard is QWERTY-numbered, NOT alphabetical: KEY_A is 30, but
+// KEY_B is 48 and KEY_M is 50 — so 30+(r-'a') typed an entirely
+// different key ("b" typed "s", "hi" typed "hl").
+var letterCodes = map[rune]uint16{
+	'q': 16, 'w': 17, 'e': 18, 'r': 19, 't': 20, 'y': 21, 'u': 22, 'i': 23, 'o': 24, 'p': 25,
+	'a': 30, 's': 31, 'd': 32, 'f': 33, 'g': 34, 'h': 35, 'j': 36, 'k': 37, 'l': 38,
+	'z': 44, 'x': 45, 'c': 46, 'v': 47, 'b': 48, 'n': 49, 'm': 50,
+}
+
 // keyName maps a key name to its evdev code.
 func keyName(name string) (uint16, bool) {
 	if len(name) == 1 {
 		if r := rune(name[0]); r >= 'a' && r <= 'z' {
-			return uint16(30 + int(r-'a')), true
+			return letterCodes[r], true
 		}
 		if r := rune(name[0]); r >= '0' && r <= '9' {
 			if r == '0' {
@@ -520,10 +553,10 @@ func clamp1000(v int) int {
 // runeToKeyCode maps ASCII to evdev key codes (plus the shift level).
 func runeToKeyCode(r rune) (uint16, bool, bool) {
 	if r >= 'a' && r <= 'z' {
-		return uint16(30 + int(r-'a')), false, true // KEY_A..KEY_Z
+		return letterCodes[r], false, true // KEY_A..KEY_Z (QWERTY-numbered)
 	}
 	if r >= 'A' && r <= 'Z' {
-		return uint16(30 + int(r-'A')), true, true
+		return letterCodes[r+('a'-'A')], true, true
 	}
 	if r >= '1' && r <= '9' {
 		return uint16(2 + int(r-'1')), false, true // KEY_1..KEY_9

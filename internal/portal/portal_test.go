@@ -269,6 +269,57 @@ func TestPortalKeyAndType(t *testing.T) {
 	}
 }
 
+// TestPortalTypeShiftedTypes drives the shift level through the mock:
+// uppercase and the shifted symbol row must produce KEY_LEFTSHIFT down,
+// the base key, and KEY_LEFTSHIFT back up — while unshifted characters
+// must never touch the shift key.
+func TestPortalTypeShiftedTypes(t *testing.T) {
+	actor, err := Connect()
+	if err != nil {
+		t.Skipf("portal unreachable: %v", err)
+	}
+	defer actor.Close()
+	if _, err := actor.StartSession(); err != nil {
+		t.Fatalf("StartSession: %v", err)
+	}
+
+	var seq []any // keycode/state pairs in arrival order
+	hookSwap := recordNotifyHook
+	recordNotifyHook = func(method string, args ...any) {
+		if method != "Keycode" {
+			return
+		}
+		// the hook receives exactly the notify payload: keycode, state
+		mu.Lock()
+		seq = append(seq, args...)
+		mu.Unlock()
+	}
+	defer func() { recordNotifyHook = hookSwap }()
+
+	if err := actor.Type("A:b"); err != nil {
+		t.Fatalf("Type: %v", err)
+	}
+	want := []any{
+		int32(keyLeftShift), uint32(1), // A = shift down
+		int32(30), uint32(1), int32(30), uint32(0),
+		int32(keyLeftShift), uint32(0),
+		int32(keyLeftShift), uint32(1), // : = shift down
+		int32(39), uint32(1), int32(39), uint32(0),
+		int32(keyLeftShift), uint32(0),
+		int32(48), uint32(1), int32(48), uint32(0), // b, no shift
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seq) != len(want) {
+		t.Fatalf("key sequence = %v, want %v", seq, want)
+	}
+	for i := range want {
+		if seq[i] != want[i] {
+			t.Fatalf("key sequence[%d] = %v (%T), want %v (%T)", i, seq[i], seq[i], want[i], want[i])
+		}
+	}
+}
+
 func TestPortalStreamsAndPipeWireRemote(t *testing.T) {
 	actor, err := Connect()
 	if err != nil {

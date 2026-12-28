@@ -2,6 +2,7 @@ package takeover
 
 import (
 	"context"
+	"encoding/binary"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -97,5 +98,66 @@ func TestMonitorSeesHumanInput(t *testing.T) {
 func TestNewPatternNone(t *testing.T) {
 	if m := New("/nonexistent/event*"); m != nil {
 		t.Fatal("no devices must yield a nil monitor")
+	}
+}
+
+// TestAbsSetupBytes pins the exact wire layout the kernel expects for
+// UI_ABS_SETUP: 28 bytes (0x1c is baked into the ioctl number uiAbsSetup),
+// code at 0, absinfo fields at their aligned offsets — minimum at 8,
+// maximum at 12 (a packed layout would put them at 6/10 and the kernel
+// would read an inverted 65-million-max range).
+func TestAbsSetupBytes(t *testing.T) {
+	b := absSetupBytes(absX, 0, 1000)
+	if len(b) != 28 {
+		t.Fatalf("len = %d, want 28 (the size encoded in uiAbsSetup)", len(b))
+	}
+	if got := binary.LittleEndian.Uint16(b[0:2]); got != absX {
+		t.Fatalf("code = %d, want %d", got, absX)
+	}
+	if got := int32(binary.LittleEndian.Uint32(b[8:12])); got != 0 {
+		t.Fatalf("minimum = %d, want 0", got)
+	}
+	if got := int32(binary.LittleEndian.Uint32(b[12:16])); got != 1000 {
+		t.Fatalf("maximum = %d, want 1000", got)
+	}
+	// value and the trailing absinfo fields stay zeroed
+	for i, v := range [][2]int{{4, 8}, {16, 20}, {20, 24}, {24, 28}} {
+		for off := v[0]; off < v[1]; off++ {
+			if b[off] != 0 {
+				t.Fatalf("byte %d (absinfo field %d) = %d, want 0", off, i, b[off])
+			}
+		}
+	}
+	// the padding between code and absinfo may be anything, but the size
+	// must match the kernel struct exactly or copy_from_user overruns
+}
+
+// TestLetterCodesMatchLinuxKernel pins the letter keycodes to the actual
+// values from linux/input-event-codes.h: the keyboard is QWERTY-numbered,
+// not alphabetical (KEY_B is 48, not 31) — a regression here makes the
+// uinput and portal backends type the wrong letter for nearly every word.
+func TestLetterCodesMatchLinuxKernel(t *testing.T) {
+	want := map[rune]uint16{
+		'q': 16, 'w': 17, 'p': 25,
+		'a': 30, 'l': 38,
+		'z': 44, 'b': 48, 'n': 49, 'm': 50,
+		// spot-check the rest of the alphabet against the kernel header
+		'e': 18, 'r': 19, 't': 20, 'y': 21, 'u': 22, 'i': 23, 'o': 24,
+		's': 31, 'd': 32, 'f': 33, 'g': 34, 'h': 35, 'j': 36, 'k': 37,
+		'x': 45, 'c': 46, 'v': 47,
+	}
+	for r, code := range want {
+		got, shift, ok := runeToKeyCode(r)
+		if !ok || shift || got != code {
+			t.Errorf("runeToKeyCode(%q) = %d, want KEY code %d", r, got, code)
+		}
+		upper, needShift, okUp := runeToKeyCode(r - 32) // toUpper for ASCII
+		if !okUp || !needShift || upper != code {
+			t.Errorf("runeToKeyCode(%q) = %d, want shift + %d", r-32, upper, code)
+		}
+	}
+	// keyName (combos) uses the same table
+	if got, ok := keyName("b"); !ok || got != 48 {
+		t.Errorf("keyName(\"b\") = %d, want 48 (KEY_B)", got)
 	}
 }
