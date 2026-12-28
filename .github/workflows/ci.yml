@@ -130,10 +130,10 @@ jobs:
       # the plain build: same real portal, deterministic.
       - name: pin the plain amd64 portal build
         run: |
-          DEB=$(curl -s http://archive.ubuntu.com/ubuntu/pool/main/x/xdg-desktop-portal/ \
+          DEB=$(curl -sL https://archive.ubuntu.com/ubuntu/pool/main/x/xdg-desktop-portal/ \
             | grep -oE 'xdg-desktop-portal_[^"<>]*_amd64\.deb' | sort -V | tail -1)
           echo "pinning $DEB"
-          curl -sL -O "http://archive.ubuntu.com/ubuntu/pool/main/x/xdg-desktop-portal/$DEB"
+          curl -sL -O "https://archive.ubuntu.com/ubuntu/pool/main/x/xdg-desktop-portal/$DEB"
           mkdir -p /tmp/xdp-plain && dpkg -x "$DEB" /tmp/xdp-plain
       - name: full portal flow against the real portal core
         run: dbus-run-session -- env PORTAL_BIN=/tmp/xdp-plain/usr/libexec/xdg-desktop-portal scripts/run-real-portal-test.sh
