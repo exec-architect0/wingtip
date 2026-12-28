@@ -479,6 +479,13 @@ func Start(s Spec, model ModelFiles) (*Server, error) {
 		args = append(args, "-ngl", fmt.Sprint(s.GPULayers))
 	}
 	cmd := exec.Command(bin, args...)
+	cmd.Dir = filepath.Dir(bin)
+	// the release binary links the libggml/libllama that ship beside it
+	// in the unpacked build; the loader needs LD_LIBRARY_PATH for them
+	// (prepended so an existing one still works)
+	libDir := filepath.Dir(bin)
+	cmd.Env = append(os.Environ(),
+		"LD_LIBRARY_PATH="+libDir+string(os.PathListSeparator)+os.Getenv("LD_LIBRARY_PATH"))
 	cmd.Stdout = io.Discard
 	cmd.Stderr = os.Stderr
 	if err := cmd.Start(); err != nil {
@@ -737,6 +744,53 @@ func extractTarGzAll(archive, dst string) error {
 			if err := out.Close(); err != nil {
 				return err
 			}
+		case tar.TypeSymlink:
+			// llama.cpp's release ships SONAME links (libllama.so.1 ->
+			// libllama.so.1.2.0); without them the loader cannot resolve
+			// the binary's NEEDED entries, which is what "exit status 127"
+			// meant. Only relative targets inside dst are accepted.
+			link := filepath.Clean(hdr.Linkname)
+			if filepath.IsAbs(link) {
+				return fmt.Errorf("archive symlink %s has an absolute target", hdr.Name)
+			}
+			resolved := filepath.Join(filepath.Dir(target), link)
+			rel, lerr := filepath.Rel(dst, resolved)
+			if lerr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				return fmt.Errorf("archive symlink %s escapes the destination", hdr.Name)
+			}
+			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+				return err
+			}
+			if err := makeLink(link, target); err != nil && !isExist(err) {
+				return err
+			}
+		case tar.TypeLink:
+			// hard links always point at a file earlier in the archive;
+			// after flattening, its base name is in dst already
+			source := filepath.Join(dst, filepath.Base(filepath.Clean(hdr.Linkname)))
+			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+				return err
+			}
+			if err := linkFile(source, target); err != nil {
+				// a source that fell under a different archive layout is
+				// simply copied, so the link still resolves after unpack
+				data, rerr := os.ReadFile(source)
+				if rerr != nil {
+					return fmt.Errorf("archive hard link %s -> %s: %w", hdr.Name, hdr.Linkname, rerr)
+				}
+				if werr := os.WriteFile(target, data, 0o755); werr != nil {
+					return werr
+				}
+			}
 		}
 	}
 }
+
+// makeLink creates the relative SONAME link the release archives use;
+// the tiny indirection keeps the extractor portable and testable.
+var makeLink = os.Symlink
+
+// linkFile creates a hard link between two extracted entries.
+var linkFile = os.Link
+
+func isExist(err error) bool { return err != nil && os.IsExist(err) }

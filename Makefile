@@ -14,7 +14,8 @@ build-gtk:         ## GUI flavor: GTK4 chat via purego dlopen, still CGO_ENABLED
 	CGO_ENABLED=0 $(GO) build -tags gtk -trimpath -ldflags '$(LDFLAGS)' -o $(BIN)-gtk ./cmd/wingtip
 
 build-desktop:    ## desktop flavor: portal ScreenCast (cgo) + GTK4 chat
-	CGO_ENABLED=1 $(GO) build -tags "desktop gtk" -trimpath -ldflags '$(LDFLAGS)' -o $(BIN)-desktop ./cmd/wingtip
+	CGO_ENABLED=1 CGO_CFLAGS_ALLOW="-fno-strict-overflow" CGO_CXXFLAGS_ALLOW="-fno-strict-overflow" \
+		$(GO) build -tags "desktop gtk" -trimpath -ldflags '$(LDFLAGS)' -o $(BIN)-desktop ./cmd/wingtip
 
 test:
 	$(GO) test ./... 

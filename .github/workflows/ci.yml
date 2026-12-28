@@ -87,7 +87,12 @@ jobs:
       # tag and links libpipewire: it must always compile and pass the
       # pure tests in that flavor too. The GTK4 chat is behind `gtk` and
       # dlopens the shared libraries at run time (purego, no cgo).
+      # Ubuntu's libpipewire-0.3.pc carries -fno-strict-overflow, which
+      # cgo refuses unless it is explicitly allowed through
       - name: vet + build + tests (desktop tag)
+        env:
+          CGO_CFLAGS_ALLOW: -fno-strict-overflow
+          CGO_CXXFLAGS_ALLOW: -fno-strict-overflow
         run: |
           go vet -tags desktop ./...
           go vet -tags gtk ./...
