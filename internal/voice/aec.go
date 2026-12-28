@@ -39,12 +39,17 @@ import (
 )
 
 // Block geometry: 32 ms adaptation blocks, an overlap-save FFT of two
-// blocks, a delay search window of 600 ms (player buffering + acoustic
-// latency) and the reference history that window plus the filter needs.
+// blocks, and the delay search window. The window covers player
+// buffering + acoustic latency: the player's stdin pipe is CAPPED at
+// 16 KiB (~370 ms, see Speak) precisely so a fast machine's synthesis
+// cannot run 1.5 s ahead of the speaker — an uncapped 64 KiB pipe once
+// pushed the true echo lag past this window and cancellation silently
+// never engaged (the mic heard wingtip's own TTS and barge-in
+// interrupted the agent).
 const (
 	aecBlock  = 512
 	aecFFTLen = 2 * aecBlock
-	aecMaxLag = 9600 // 600 ms @ 16 kHz: player buffering + acoustic latency
+	aecMaxLag = 9600 // 600 ms @ 16 kHz: player buffer (capped) + acoustic
 	aecMicWin = 2048
 	aecHist   = 21120 // aecMaxLag + aecMicWin + filter (8192) + slack
 

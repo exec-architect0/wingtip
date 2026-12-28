@@ -53,6 +53,8 @@ func (m *TakeoverMonitor) Run(ctx context.Context) {
 		if r, err := xproto.QueryPointer(m.conn.c, m.conn.root).Reply(); err == nil {
 			m.lastX, m.lastY = r.RootX, r.RootY
 		}
+	} else {
+		return // one poller: a second Run would double events and race
 	}
 	tick := time.NewTicker(m.poll)
 	defer tick.Stop()

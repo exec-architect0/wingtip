@@ -41,6 +41,9 @@ func (cap *Capturer) Capture(ctx context.Context) (*agent.Frame, error) {
 	cap.mu.Lock()
 	defer cap.mu.Unlock()
 
+	// RandR may have resized the root since connect: GetImage requires
+	// containment, so a stale size means BadMatch forever
+	cap.conn.refreshSize()
 	var data []byte
 	var err error
 	if cap.conn.hasSHM && !cap.shmBroken {

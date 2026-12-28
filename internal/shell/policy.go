@@ -242,8 +242,20 @@ func findArgs(args []string) decision {
 // named program on the input.
 func sortArgs(args []string) decision {
 	for _, a := range args {
-		if strings.HasPrefix(a, "--output") || strings.HasPrefix(a, "--compress-program") {
-			return writing
+		// GNU getopt accepts any unambiguous abbreviation: --comp=… is
+		// --compress-program (arbitrary program execution, proven
+		// live). A long option is dangerous when it IS the dangerous
+		// name with a value attached (--output=x) OR an abbreviation
+		// of it (--comp, --comp=x): compare the option part before '='.
+		if strings.HasPrefix(a, "--") {
+			base := a
+			if eq := strings.IndexByte(a, '='); eq >= 0 {
+				base = a[:eq]
+			}
+			if len(base) > 2 &&
+				(strings.HasPrefix("--output", base) || strings.HasPrefix("--compress-program", base)) {
+				return writing
+			}
 		}
 		// -o FILE may also be glued to the flag or to a cluster: -oFILE, -noFILE
 		if len(a) > 1 && a[0] == '-' && a[1] != '-' && strings.ContainsRune(a[1:], 'o') {
@@ -278,8 +290,19 @@ func uniqArgs(args []string) decision {
 // fileArgs rejects -C / --compile, which writes a compiled magic file.
 func fileArgs(args []string) decision {
 	for _, a := range args {
-		if strings.HasPrefix(a, "--compile") ||
-			(len(a) > 1 && a[0] == '-' && a[1] != '-' && strings.ContainsRune(a[1:], 'C')) {
+		// --comp is --compile here too (writes magic.mgc): match the
+		// option part before '=' as an abbreviation of the dangerous
+		// name
+		if strings.HasPrefix(a, "--") {
+			base := a
+			if eq := strings.IndexByte(a, '='); eq >= 0 {
+				base = a[:eq]
+			}
+			if len(base) > 2 && strings.HasPrefix("--compile", base) {
+				return writing
+			}
+		}
+		if len(a) > 1 && a[0] == '-' && a[1] != '-' && strings.ContainsRune(a[1:], 'C') {
 			return writing
 		}
 	}
@@ -295,8 +318,21 @@ var journalctlWrites = []string{
 
 func journalctlArgs(args []string) decision {
 	for _, a := range args {
+		if !strings.HasPrefix(a, "--") {
+			continue
+		}
+		base := a
+		if eq := strings.IndexByte(a, '='); eq >= 0 {
+			base = a[:eq]
+		}
+		if len(base) <= 2 {
+			continue
+		}
 		for _, w := range journalctlWrites {
-			if a == w || strings.HasPrefix(a, w+"=") {
+			// --rot is --rotate, --vacuum-s= is --vacuum-size= (all
+			// proven accepted by real journalctl): the dangerous name
+			// starting with the given abbreviation IS the GNU rule
+			if strings.HasPrefix(w, base) || strings.HasPrefix(a, w+"=") {
 				return mutating
 			}
 		}

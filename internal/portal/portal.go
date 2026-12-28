@@ -67,13 +67,17 @@ type Actor struct {
 	streams []Stream
 	streamW int // logical stream size (set from capture geometry/scale)
 
-	// ownerCh receives org.freedesktop.DBus.NameOwnerChanged signals for
-	// the portal bus name: when the portal process dies mid-request, the
-	// name loses its owner and the pending Response will NEVER arrive
+	// ownerLost fires when the portal bus name loses its owner: the
+	// portal process died, and any pending Response will NEVER arrive
 	// (the bus-activated replacement owns a fresh /request tree) —
 	// without this, every portal crash hung the client for the full
 	// request timeout.
-	ownerCh chan *dbus.Signal
+	ownerLost <-chan struct{}
+
+	// pendingSession: a CreateSession that has not reached Start yet —
+	// Close() must release it too or the portal keeps a live session
+	// object per failed attempt until process exit
+	pendingSession dbus.ObjectPath
 
 	// ScreenCast availability (checked once, mu-guarded)
 	castChecked bool
@@ -124,6 +128,27 @@ func declineHint(code uint32) string {
 	}
 }
 
+// isValidPortalToken mirrors the REAL portal's restore-token validator:
+// it accepts generated UUIDs AND xdp_generate_token's [A-Za-z0-9_]
+// tokens (xdp_is_valid_token) — current GNOME/KDE issue the latter, and
+// accepting only UUIDs silently disabled consent persistence on every
+// modern desktop (the dialog re-appeared on each run).
+func isValidPortalToken(tok string) bool {
+	if tok == "" || len(tok) > 64 {
+		return false
+	}
+	if isUUIDToken(tok) {
+		return true
+	}
+	for i := 0; i < len(tok); i++ {
+		c := tok[i]
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
 func isUUIDToken(tok string) bool {
 	if len(tok) != 36 {
 		return false
@@ -144,7 +169,7 @@ func isUUIDToken(tok string) bool {
 }
 
 func saveToken(tok string) {
-	if !isUUIDToken(tok) {
+	if !isValidPortalToken(tok) {
 		return // a malformed token is worse than none
 	}
 	p := tokenPath()
@@ -170,15 +195,45 @@ func Connect() (*Actor, error) {
 	if err := obj.Call("org.freedesktop.DBus.Peer.Ping", 0).Err; err != nil {
 		return nil, fmt.Errorf("portal: %s unreachable: %w", portalBusName, err)
 	}
-	// watch the portal's bus name: losing its owner means the portal
-	// process died, and any pending Response is gone forever
-	ownerCh := make(chan *dbus.Signal, 16)
-	_ = conn.AddMatchSignal(
-		dbus.WithMatchInterface("org.freedesktop.DBus"),
-		dbus.WithMatchMember("NameOwnerChanged"),
-	)
-	conn.Signal(ownerCh)
-	return &Actor{conn: conn, streamW: 1920, streamH: 1080, ownerCh: ownerCh}, nil
+	return &Actor{conn: conn, streamW: 1920, streamH: 1080, ownerLost: watchPortalOwner(conn)}, nil
+}
+
+// watchPortalOwner installs ONE process-wide NameOwnerChanged watch on
+// the shared session bus: a channel per Actor (plus a match rule each)
+// leaked a goroutine per bus name change once the channel filled —
+// the shared singleton drains forever and never needs removal.
+var (
+	ownerOnce   sync.Once
+	ownerLostCh chan struct{}
+)
+
+func watchPortalOwner(conn *dbus.Conn) <-chan struct{} {
+	ownerOnce.Do(func() {
+		ownerLostCh = make(chan struct{}, 1)
+		ch := make(chan *dbus.Signal, 256)
+		_ = conn.AddMatchSignal(
+			dbus.WithMatchInterface("org.freedesktop.DBus"),
+			dbus.WithMatchMember("NameOwnerChanged"),
+		)
+		conn.Signal(ch)
+		go func() {
+			for sig := range ch { // closed when the bus connection dies
+				if sig == nil || len(sig.Body) != 3 {
+					continue
+				}
+				if name, _ := sig.Body[0].(string); name != portalBusName {
+					continue
+				}
+				if newOwner, _ := sig.Body[2].(string); newOwner == "" {
+					select {
+					case ownerLostCh <- struct{}{}:
+					default:
+					}
+				}
+			}
+		}()
+	})
+	return ownerLostCh
 }
 
 // SetStreamSize records the stream's logical size used to map normalized
@@ -199,7 +254,7 @@ func (a *Actor) StartSession() (uint32, error) {
 	// a restore token the portal no longer honors (rotated, expired,
 	// or from a different desktop) must not wedge every future run:
 	// discard it and start fresh, asking for consent once more
-	if tok := savedToken(); tok != "" && isUUIDToken(tok) && strings.Contains(err.Error(), "token") {
+	if tok := savedToken(); tok != "" && isValidPortalToken(tok) && strings.Contains(err.Error(), "token") {
 		clearToken()
 		return a.startSession("")
 	}
@@ -242,7 +297,11 @@ func (a *Actor) startSession(restore string) (uint32, error) {
 	if restore != "" {
 		devOpts["restore_token"] = dbus.MakeVariant(restore)
 	}
+	a.mu.Lock()
+	a.pendingSession = session // Close()/closePending() can release it from here on
+	a.mu.Unlock()
 	if _, err := a.requestOn(session, ifaceRemote+".SelectDevices", devOpts); err != nil {
+		a.closePending()
 		return 0, err
 	}
 
@@ -272,11 +331,14 @@ func (a *Actor) startSession(restore string) (uint32, error) {
 	// session path)
 	startRes, err := a.requestAt(portalPath, ifaceRemote+".Start", map[string]dbus.Variant{}, session, "")
 	if err != nil {
+		a.closePending()
 		return 0, err
 	}
 
 	a.mu.Lock()
 	a.session = session
+	a.pendingSession = ""
+	a.haveV = false // new session: the virtual pointer re-seeds on next use
 	a.streams = parseStreams(startRes["streams"])
 	// the coordinate space for Notify* absolute positions is the
 	// session's real stream geometry — seed it from the Start results
@@ -340,9 +402,13 @@ func (a *Actor) StartSessionInputOnly() (uint32, error) {
 	default:
 		return 0, fmt.Errorf("portal: CreateSession returned no session_handle")
 	}
+	a.mu.Lock()
+	a.pendingSession = session
+	a.mu.Unlock()
 	if _, err := a.requestOn(session, ifaceRemote+".SelectDevices", map[string]dbus.Variant{
 		"types": dbus.MakeVariant(uint32(DeviceKeyboard | DevicePointer)),
 	}); err != nil {
+		a.closePending()
 		return 0, err
 	}
 	startRes, err := a.requestAt(portalPath, ifaceRemote+".Start", map[string]dbus.Variant{}, session, "")
@@ -351,11 +417,9 @@ func (a *Actor) StartSessionInputOnly() (uint32, error) {
 	}
 	a.mu.Lock()
 	a.session = session
+	a.pendingSession = ""
+	a.haveV = false
 	a.streams = nil
-	if len(a.streams) == 0 {
-		// input-only: keep the caller's SetStreamSize or the
-		// compositor geometry; no stream to seed from
-	}
 	a.mu.Unlock()
 	devices, _ := startRes["devices"].Value().(uint32)
 	return devices, nil
@@ -463,7 +527,13 @@ func (a *Actor) ProbeSession() error {
 	default:
 		return fmt.Errorf("portal: CreateSession returned no session_handle")
 	}
-	return a.conn.Object(portalBusName, session).Call("org.freedesktop.portal.Session.Close", 0).Err
+	if err := a.conn.Object(portalBusName, session).Call("org.freedesktop.portal.Session.Close", 0).Err; err != nil {
+		return err
+	}
+	a.mu.Lock()
+	a.pendingSession = ""
+	a.mu.Unlock()
+	return nil
 }
 
 // Session returns the session handle ("" before StartSession).
@@ -479,10 +549,26 @@ func (a *Actor) Session() dbus.ObjectPath {
 func (a *Actor) Close() {
 	a.mu.Lock()
 	session := a.session
-	a.session = ""
+	pending := a.pendingSession
+	a.session, a.pendingSession = "", ""
 	a.mu.Unlock()
 	if session != "" {
 		_ = a.conn.Object(portalBusName, session).Call("org.freedesktop.portal.Session.Close", 0).Err
+	}
+	if pending != "" && pending != session {
+		_ = a.conn.Object(portalBusName, pending).Call("org.freedesktop.portal.Session.Close", 0).Err
+	}
+}
+
+// closePending releases a session that was created but never started —
+// the portal would keep it alive until process exit otherwise.
+func (a *Actor) closePending() {
+	a.mu.Lock()
+	pending := a.pendingSession
+	a.pendingSession = ""
+	a.mu.Unlock()
+	if pending != "" {
+		_ = a.conn.Object(portalBusName, pending).Call("org.freedesktop.portal.Session.Close", 0).Err
 	}
 }
 
@@ -617,17 +703,13 @@ func (a *Actor) requestAt(dest dbus.ObjectPath, method string, options map[strin
 				return nil, fmt.Errorf("portal: malformed results")
 			}
 			return results, nil
-		case sig := <-a.ownerCh:
-			// the portal bus name changed owner mid-request; an empty
-			// new owner means the process died — the Response we are
-			// waiting for can never arrive now
-			if len(sig.Body) == 3 {
-				if name, _ := sig.Body[0].(string); name == portalBusName {
-					if newOwner, _ := sig.Body[2].(string); newOwner == "" {
-						return nil, fmt.Errorf("portal: portal process died while waiting for %s", method)
-					}
-				}
-			}
+		case <-a.ownerLost:
+			// the portal bus name lost its owner mid-request: the
+			// process died, and the Response we are waiting for can
+			// never arrive now (this also covers the bus dying: the
+			// watch goroutine's channel closes, and a closed channel
+			// fires immediately — no nil-signal deref is possible)
+			return nil, fmt.Errorf("portal: portal process died while waiting for %s", method)
 		case <-deadline.C:
 			return nil, fmt.Errorf("portal: response timeout waiting for %s", method)
 		}
@@ -733,6 +815,19 @@ func (a *Actor) moveTo(x, y int) error {
 	}
 	tx := float64(x) * float64(w) / 1000
 	ty := float64(y) * float64(h) / 1000
+	// clamp like the compositor does: the real pointer stops at the
+	// screen edge, and an unclamped virtual position accumulates a
+	// permanent offset from every clamped move
+	if tx < 0 {
+		tx = 0
+	} else if tx > float64(w) {
+		tx = float64(w)
+	}
+	if ty < 0 {
+		ty = 0
+	} else if ty > float64(h) {
+		ty = float64(h)
+	}
 	a.mu.Lock()
 	if !a.haveV {
 		a.vx = float64(w) / 2

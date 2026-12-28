@@ -161,11 +161,16 @@ func (m *Monitor) watchDevice(ctx context.Context, dev string) {
 	}
 }
 
-// Close stops the monitor.
+// Close stops the monitor. The events channel is closed so a relay
+// goroutine blocked on it unwinds instead of waiting forever.
 func (m *Monitor) Close() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.closed {
+		return
+	}
 	m.closed = true
+	close(m.events)
 }
 
 // Uinput is the /dev/uinput fallback input injector (Wayland without a

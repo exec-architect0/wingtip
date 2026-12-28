@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/exec-architect0/wingtip/internal/config"
 	"github.com/exec-architect0/wingtip/internal/voice"
@@ -114,9 +115,13 @@ func voiceModelsDir() (string, error) {
 	return filepath.Join(base, "wingtip", "voice"), nil
 }
 
+// dlClient bounds voice-model downloads: a stalled connection used to
+// hang `wingtip voice init` indefinitely.
+var dlClient = &http.Client{Timeout: 30 * time.Minute}
+
 func downloadTo(url, dst string) error {
 	fmt.Printf("  fetching %s\n", url)
-	resp, err := http.Get(url)
+	resp, err := dlClient.Get(url)
 	if err != nil {
 		return err
 	}
@@ -124,7 +129,10 @@ func downloadTo(url, dst string) error {
 	if resp.StatusCode != 200 {
 		return fmt.Errorf("%s: %s", url, resp.Status)
 	}
-	f, err := os.Create(dst)
+	// download to .part and rename: an interrupted multi-hundred-MB
+	// model was previously left behind and then treated as complete on
+	// the next run ("already downloaded"), failing only inside piper
+	f, err := os.Create(dst + ".part")
 	if err != nil {
 		return err
 	}
@@ -132,7 +140,10 @@ func downloadTo(url, dst string) error {
 		f.Close()
 		return err
 	}
-	return f.Close()
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(dst+".part", dst) // atomic: complete files only
 }
 
 // extractArchive unpacks a tar.gz (bz2=false) or tar.bz2 (bz2=true)

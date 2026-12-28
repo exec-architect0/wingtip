@@ -40,7 +40,7 @@ func main() {
 			args = args[1:]
 		}
 	}
-	if cmd == "run" && len(args) > 0 && args[0][0] != '-' {
+	if cmd == "run" && len(args) > 0 && args[0] != "" && args[0][0] != '-' {
 		cmd = args[0]
 		args = args[1:]
 	}
@@ -196,19 +196,29 @@ func consentCheck() string {
 	}
 	devices, err := p.StartSession()
 	if err == nil {
+		defer p.Close()
 		ss := p.Streams()
+		if devices&portal.DevicePointer == 0 {
+			return fmt.Sprintf("consent check: ✗ granted, but without the pointer device (devices=%d) — input will not work", devices)
+		}
 		return fmt.Sprintf("consent check: ✓ granted (devices=%d, streams=%d) — input works", devices, len(ss))
 	}
 	if portal.IsUserDenial(err) {
+		p.Close()
 		return "consent check: ✗ the consent dialog was denied — allow it (or run without --consent to skip this check)"
 	}
 	first := err
 	p.Close()
 	if p2, err2 := portal.Connect(); err2 == nil {
-		if devices2, serr := p2.StartSessionInputOnly(); serr == nil {
+		devices2, serr := p2.StartSessionInputOnly()
+		p2.Close()
+		switch {
+		case serr == nil && devices2&portal.DevicePointer == 0:
+			return fmt.Sprintf("consent check: ✗ full flow failed (%v) and the input-only retry granted no pointer (devices=%d)", first, devices2)
+		case serr == nil:
 			return fmt.Sprintf("consent check: ~ full flow failed (%v) — but the minimal input-only session works (devices=%d); the agent will use that automatically", first, devices2)
 		}
-		p2.Close()
+		return fmt.Sprintf("consent check: ✗ full flow failed (%v); input-only retry failed (%v) — report this with `wingtip doctor` output", first, serr)
 	}
 	return "consent check: ✗ portal flow failed: " + first.Error() + " — report this with `wingtip doctor` output"
 }
@@ -413,9 +423,13 @@ func engineFor(ctx context.Context, c config.Config) (*llm.Client, *llamacpp.Ser
 	} else if client.BaseURL == "" {
 		return nil, nil, fmt.Errorf("no model endpoint configured; run `wingtip init --mode local-server --base-url URL`, `wingtip init --mode api --base-url URL --model NAME` or `wingtip llama init`")
 	}
-	// grammar-enforced modes prove enforcement before any task runs
+	// grammar-enforced modes prove enforcement before any task runs.
+	// Bounded: a hung endpoint must not wedge startup (doctor bounds
+	// the identical call at 30s).
 	if client.Grammar != "" {
-		if err := client.VerifyGrammar(ctx); err != nil {
+		vctx, vcancel := context.WithTimeout(ctx, 30*time.Second)
+		defer vcancel()
+		if err := client.VerifyGrammar(vctx); err != nil {
 			if server != nil {
 				server.Stop()
 			}

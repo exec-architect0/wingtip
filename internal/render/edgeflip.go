@@ -15,6 +15,15 @@ func EdgeFlip(cursorX, cursorY, panelW, panelH, screenW, screenH, dx, dy int) (i
 	if y+panelH > screenH {
 		y = cursorY - panelH - dy // flip up
 	}
+	// a flipped panel can still overshoot the far edge when the
+	// configured offset is negative (config-writable DX/DY): clamp
+	// to the screen, never off it
+	if x+panelW > screenW {
+		x = screenW - panelW
+	}
+	if y+panelH > screenH {
+		y = screenH - panelH
+	}
 	if x < 0 {
 		x = 0
 	}

@@ -38,8 +38,11 @@ func runWayland(ctx context.Context, c config.Config, client *llm.Client) error 
 	defer wl.Close()
 
 	// input first: the portal session serves capture too (a combined
-	// RemoteDesktop+ScreenCast session grants input and one consent)
-	actor, streamSize, err := waylandInput(wl)
+	// RemoteDesktop+ScreenCast session grants input and one consent).
+	// On compositors without capture protocols the portal is ALSO the
+	// only capture source — an input-only session is useless there.
+	needsPortalCapture := !wl.HasScreencopy() && !wl.HasExtCopy()
+	actor, streamSize, err := waylandInput(wl, needsPortalCapture)
 	if err != nil {
 		return err
 	}
@@ -143,11 +146,11 @@ func runWayland(ctx context.Context, c config.Config, client *llm.Client) error 
 
 // waylandInput prefers the portal RemoteDesktop session; uinput is the
 // fallback where permitted.
-func waylandInput(wl *wayland.Client) (agent.Actor, [2]int, error) {
+func waylandInput(wl *wayland.Client, captureNeedsPortal bool) (agent.Actor, [2]int, error) {
 	var portalErr error
 	if p, err := portal.Connect(); err == nil {
 		devices, err := p.StartSession()
-		if err != nil && portal.IsRetryableFailure(err) {
+		if err != nil && portal.IsRetryableFailure(err) && !captureNeedsPortal {
 			// a full combined session can die mid-flow on real desktops
 			// (the backend crashing at Start shows up as "Remote peer
 			// disconnected" or "interaction ended unexpectedly"). The
@@ -162,12 +165,25 @@ func waylandInput(wl *wayland.Client) (agent.Actor, [2]int, error) {
 					return portalActor(p2, wl)
 				} else if serr != nil {
 					portalErr = fmt.Errorf("full session: %v; input-only retry: %v", err, serr)
+				} else {
+					portalErr = fmt.Errorf("full session: %v; input-only retry granted no pointer device (devices=%d)", err, devices2)
 				}
 				p2.Close()
+			} else {
+				portalErr = fmt.Errorf("full session: %v; reconnect: %v", err, err2)
 			}
+		} else if err != nil && portal.IsRetryableFailure(err) && captureNeedsPortal {
+			// capture on this compositor can ONLY come from the portal
+			// (no screencopy, no ext-image-copy): an input-only session
+			// would leave wingtip without eyes, so do not settle for it
+			p.Close()
+			return nil, [2]int{}, fmt.Errorf("portal session failed and this compositor needs the portal for capture: %v (re-run wingtip for a fresh consent attempt)", err)
 		} else if err != nil {
 			// a denial or a non-retryable failure: report it, do not
 			// spam another consent dialog
+			if portal.IsUserDenial(err) {
+				fmt.Fprintf(os.Stderr, "wingtip: the portal consent dialog was denied — falling back to uinput if available\n")
+			}
 			portalErr = err
 			p.Close()
 		} else if devices&(portal.DevicePointer) != 0 {

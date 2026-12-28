@@ -49,6 +49,12 @@ func NewOverlay(conn *Conn) (*Overlay, error) {
 	if d := conn.Depth(); d != 24 && d != 32 {
 		return nil, fmt.Errorf("x11: tooltip unsupported on root depth %d", d)
 	}
+	// the tooltip is written as 4 bytes/pixel: a depth-24 server that
+	// scans 24bpp (3 bytes) would shear every row — capture handles
+	// that layout, the overlay does not
+	if conn.BitsPerPixel() != 32 {
+		return nil, fmt.Errorf("x11: tooltip unsupported at %d bits/pixel scanlines", conn.BitsPerPixel())
+	}
 	wid, err := xproto.NewWindowId(conn.c)
 	if err != nil {
 		return nil, err
@@ -92,11 +98,13 @@ func (o *Overlay) allocPixmap(w, h int) error {
 		}
 		id, err := unix.SysvShmGet(unix.IPC_PRIVATE, size, unix.IPC_CREAT|0666)
 		if err != nil {
+			o.buf, o.bufLen, o.pixW, o.pixH = nil, 0, 0, 0
 			return fmt.Errorf("x11: overlay shmget: %w", err)
 		}
 		buf, err := unix.SysvShmAttach(id, 0, 0)
 		if err != nil {
 			_, _ = unix.SysvShmCtl(id, unix.IPC_RMID, nil)
+			o.buf, o.bufLen, o.pixW, o.pixH = nil, 0, 0, 0
 			return fmt.Errorf("x11: overlay shmat: %w", err)
 		}
 		if o.shmID != 0 { // detach old segment from X

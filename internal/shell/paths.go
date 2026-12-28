@@ -58,6 +58,19 @@ func (c Classifier) secret(w word) bool {
 			return true // ~user/…: another account's home
 		}
 	}
+	// a value glued to a SHORT option (-f/home/x/.ssh/id_rsa) hides
+	// the path from the plain form checks — GNU tools accept it, so
+	// the gate must too: also test the path suffixes inside the token
+	if strings.HasPrefix(t, "-") && !strings.HasPrefix(t, "--") {
+		for i := 1; i < len(t); i++ {
+			if t[i] != '/' {
+				continue
+			}
+			if c.secretPath(t[i:]) {
+				return true
+			}
+		}
+	}
 	for _, base := range c.bases(t) {
 		if c.secretPath(base) {
 			return true

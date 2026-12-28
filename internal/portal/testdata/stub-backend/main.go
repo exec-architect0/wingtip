@@ -23,6 +23,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"time"
 
@@ -66,9 +67,14 @@ func (l *logger) record(event string, opts map[string]dbus.Variant) {
 	if l.f == nil {
 		return
 	}
-	// one compact line per event; the harness greps for rd_start etc.
-	_, _ = l.f.WriteString(`{"event":"` + event + `"}` + "\n")
-	_ = opts
+	// one compact JSON line per event INCLUDING the options: the
+	// harness asserts persist_mode/restore_token reach the backend
+	// ("consent asked once" finally has wire-level coverage)
+	line := `{"event":"` + event + `"`
+	for k, v := range opts {
+		line += `,"` + k + `":` + fmt.Sprintf("%v", v.Value())
+	}
+	_, _ = l.f.WriteString(line + "}\n")
 }
 
 // rdStub implements org.freedesktop.impl.portal.RemoteDesktop.
@@ -112,6 +118,16 @@ func (s *rdStub) Start(handle, session dbus.ObjectPath, appID, parentWindow stri
 			}()
 			select {} // never answer
 		}
+	}
+	// failsel, nosc and the crash-recovery session must be genuinely
+	// STREAM-LESS so the scenarios pin the input-only degradation
+	// instead of vacuously passing through the streamed path
+	switch mode() {
+	case "failsel", "nosc", "crash":
+		return 0, map[string]dbus.Variant{
+			"devices":       dbus.MakeVariant(uint32(7)),
+			"restore_token": dbus.MakeVariant("12345678-1234-1234-1234-123456789abc"),
+		}, nil
 	}
 	// combined-session Start: devices AND streams, like KDE/GNOME
 	stream := streamEntry{

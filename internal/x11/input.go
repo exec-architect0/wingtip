@@ -24,6 +24,11 @@ type Actor struct {
 
 	// keycode table (from GetKeyboardMapping): keysym -> (keycode, needsShift)
 	keymap map[uint32]keyEntry
+
+	// first XTEST failure, sticky: injected input silently failing is
+	// worse than failing loudly — a click that never landed looks like
+	// a broken agent. Guarded by mu (all injection is serialized).
+	injErr error
 }
 
 // NewActor builds the input backend.
@@ -97,8 +102,24 @@ func (e keyEntry) needsShift() bool { return e.level == 1 }
 // --- low-level injection ------------------------------------------------
 
 func (a *Actor) fake(typ byte, detail byte, x, y int16) {
-	_ = xtest.FakeInputChecked(a.conn.c, typ, detail, 0, 0, x, y, 0).Check()
+	if err := xtest.FakeInputChecked(a.conn.c, typ, detail, 0, 0, x, y, 0).Check(); err != nil {
+		if a.injErr == nil {
+			a.injErr = err
+		}
+		return // do not arm the takeover grace window for a phantom event
+	}
 	a.markInjection()
+}
+
+// finish flushes and surfaces the first injection failure: every
+// public input method ends with it, so an XTEST error (server gone,
+// extension missing) reaches the agent loop instead of vanishing.
+func (a *Actor) finish() error {
+	a.conn.Flush()
+	if err := a.injErr; err != nil {
+		return fmt.Errorf("x11: XTEST injection failed: %w", err)
+	}
+	return nil
 }
 
 func (a *Actor) motion(x, y int) {
@@ -138,8 +159,7 @@ func (a *Actor) Click(x, y int) error {
 	a.buttonPress(1)
 	time.Sleep(30 * time.Millisecond)
 	a.buttonRelease(1)
-	a.conn.Flush()
-	return nil
+	return a.finish()
 }
 
 func (a *Actor) DoubleClick(x, y int) error {
@@ -153,8 +173,7 @@ func (a *Actor) DoubleClick(x, y int) error {
 		a.buttonRelease(1)
 		time.Sleep(60 * time.Millisecond)
 	}
-	a.conn.Flush()
-	return nil
+	return a.finish()
 }
 
 func (a *Actor) RightClick(x, y int) error {
@@ -165,8 +184,7 @@ func (a *Actor) RightClick(x, y int) error {
 	a.buttonPress(3)
 	time.Sleep(30 * time.Millisecond)
 	a.buttonRelease(3)
-	a.conn.Flush()
-	return nil
+	return a.finish()
 }
 
 func (a *Actor) Move(x, y int) error {
@@ -174,8 +192,7 @@ func (a *Actor) Move(x, y int) error {
 	defer a.mu.Unlock()
 	w, h := a.conn.Size()
 	a.motion(a.normToPx(x, w), a.normToPx(y, h))
-	a.conn.Flush()
-	return nil
+	return a.finish()
 }
 
 func (a *Actor) Drag(x1, y1, x2, y2 int) error {
@@ -194,8 +211,7 @@ func (a *Actor) Drag(x1, y1, x2, y2 int) error {
 		time.Sleep(12 * time.Millisecond)
 	}
 	a.buttonRelease(1)
-	a.conn.Flush()
-	return nil
+	return a.finish()
 }
 
 // Scroll injects wheel clicks. Normalized ±1000 → steps of 100 units,
@@ -225,8 +241,7 @@ func (a *Actor) Scroll(dx, dy int) error {
 		a.buttonRelease(btn)
 		time.Sleep(8 * time.Millisecond)
 	}
-	a.conn.Flush()
-	return nil
+	return a.finish()
 }
 
 func stepsFor(delta int) int {
@@ -253,11 +268,15 @@ func (a *Actor) Type(text string) error {
 		}
 		time.Sleep(4 * time.Millisecond)
 	}
-	a.conn.Flush()
-	return nil
+	return a.finish()
 }
 
 func (a *Actor) typeRune(r rune) error {
+	if r == '\n' {
+		// U+000A is XK_Clear, not Return: multi-line /T text means
+		// Enter here, or the whole Type fails with "no keycode for 10"
+		return a.Key("enter")
+	}
 	sym := runeToKeysym(r)
 	if sym == 0 {
 		return fmt.Errorf("x11: no keysym for %q", r)
@@ -294,8 +313,10 @@ func (a *Actor) Key(combo string) error {
 		if p == "" {
 			continue
 		}
-		if isModifier(p) && i == len(parts)-1 {
-			// a bare modifier named alone: press and release it as main
+		if isModifier(p) && i == len(parts)-1 && main == 0 {
+			// a bare modifier named alone: press and release it as
+			// main — but never overwrite a real key ("a+ctrl" once
+			// typed a bare Ctrl tap and dropped the 'a')
 			main = modifierKeysym(p)
 			continue
 		}
@@ -340,8 +361,7 @@ func (a *Actor) Key(combo string) error {
 	for i := len(mods) - 1; i >= 0; i-- {
 		releaseModifier(a, mods[i])
 	}
-	a.conn.Flush()
-	return nil
+	return a.finish()
 }
 
 func isModifier(s string) bool {

@@ -195,7 +195,10 @@ func scenarioBackendCrash(t *testing.T) {
 	if streams := a2.Streams(); len(streams) != 0 {
 		t.Fatalf("input-only session must have no streams: %+v", streams)
 	}
-	if err := a2.Click(500, 500); err != nil {
+	// NOT the logical center: a center click's relative delta is (0,0)
+	// and proves nothing — (300,200) forces a real delta through the
+	// relative-motion path
+	if err := a2.Click(300, 200); err != nil {
 		t.Fatalf("Click after recovery: %v", err)
 	}
 	a2.Close()
@@ -214,6 +217,15 @@ func scenarioSelectSourcesFailed(t *testing.T) {
 	if devices&DevicePointer == 0 {
 		t.Fatalf("input devices lost when sources failed: %d", devices)
 	}
+	// the degradation itself: failed source selection must leave the
+	// session stream-less (a phantom-stream regression passed this
+	// scenario untouched before this assert existed)
+	if streams := a.Streams(); len(streams) != 0 {
+		t.Fatalf("failed source selection must degrade to input-only, got streams: %+v", streams)
+	}
+	if err := a.Click(300, 200); err != nil {
+		t.Fatalf("Click on the degraded session: %v", err)
+	}
 	a.Close()
 }
 
@@ -231,7 +243,10 @@ func scenarioNoScreenCast(t *testing.T) {
 	if devices&DevicePointer == 0 || devices&DeviceKeyboard == 0 {
 		t.Fatalf("devices mask %d lacks pointer/keyboard", devices)
 	}
-	if err := a.Click(500, 500); err != nil {
+	if streams := a.Streams(); len(streams) != 0 {
+		t.Fatalf("a RemoteDesktop-only portal must yield a stream-less session: %+v", streams)
+	}
+	if err := a.Click(300, 200); err != nil {
 		t.Fatalf("Click without ScreenCast: %v", err)
 	}
 	a.Close()
@@ -249,8 +264,8 @@ func scenarioCoreDied(t *testing.T) {
 		a.Close()
 		t.Fatal("StartSession must fail when the core dies mid-call")
 	}
-	if elapsed >= requestTimeout {
-		t.Fatalf("client waited the full timeout (%v) after the core died — the owner-change watch must fail fast", elapsed)
+	if elapsed > 2*time.Second {
+		t.Fatalf("client took %v after the core died — the owner watch must fail fast, not near the %v timeout", elapsed, requestTimeout)
 	}
 	if !IsRetryableFailure(err) {
 		t.Fatalf("core death not retryable-classified: %v", err)

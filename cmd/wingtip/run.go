@@ -195,7 +195,9 @@ func registerOutcomeRecorder(ag *agent.Agent, dirs memory.Dirs) {
 				if objective == "" {
 					objective = td.Summary // older publishers carry no objective
 				}
-				_ = memory.RecordOutcome(dirs, objective, td.Summary)
+				if merr := memory.RecordOutcome(dirs, objective, td.Summary); merr != nil {
+					fmt.Fprintf(os.Stderr, "wingtip: could not record task memory: %v\n", merr)
+				}
 			}
 		}
 		_ = cancel
@@ -205,7 +207,11 @@ func registerOutcomeRecorder(ag *agent.Agent, dirs memory.Dirs) {
 // serveLoop runs the agent behind the selected front end. With the
 // GUI the terminal stays free for stderr; the terminal chat owns stdin.
 func serveLoop(ctx context.Context, ag *agent.Agent, fe frontEnd) error {
-	go func() { _ = ag.Run(ctx) }()
+	go func() {
+		if err := ag.Run(ctx); err != nil {
+			fmt.Fprintf(os.Stderr, "wingtip: agent loop: %v\n", err)
+		}
+	}()
 	return fe.Serve(ctx, ag)
 }
 
@@ -412,9 +418,13 @@ func startVoice(ctx context.Context, c config.Config, ag *agent.Agent, tts ui.TT
 		mic.Close()
 	}()
 	go func() {
+		defer mic.Close() // reap the recorder subprocess when its stream dies
 		for {
 			frame, err := mic.ReadFrame()
 			if err != nil {
+				// a dead mic (device unplugged, PipeWire restart) used
+				// to end voice SILENTLY for the rest of the session
+				fmt.Fprintf(os.Stderr, "wingtip: voice input ended: %v\n", err)
 				return
 			}
 			bar.Feed(ctx, aec.Cancel(nil, frame))

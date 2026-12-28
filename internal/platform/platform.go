@@ -172,8 +172,13 @@ func Doctor(sess Session, probe func(string) string) []Check {
 		} else if v, ok := strings.CutPrefix(probe("portal_probe"), "fail:"); ok {
 			add("input", "portal RemoteDesktop: "+v, false,
 				"the portal refused a side-effect-free round trip — usually the desktop backend is not running: systemctl --user status xdg-desktop-portal xdg-desktop-portal-kde (or -gnome / -wlr)")
+		} else if probe("uinput_writable") == "yes" {
+			add("input", "portal RemoteDesktop (probe unavailable; uinput fallback ready)", true, "")
 		} else {
-			add("input", "portal RemoteDesktop (uinput fallback)", true, "")
+			// no probe ran AND uinput is dead: claiming input works
+			// here was the last doctor lie this section told
+			add("input", "portal RemoteDesktop (probe unavailable; /dev/uinput not writable)", false,
+				"start xdg-desktop-portal, or enable the uinput fallback: sudo usermod -aG input $USER && sudo chmod 0660 /dev/uinput")
 		}
 		add("overlay", "layer-shell (click-through tooltip)", true, "")
 	}
@@ -200,6 +205,11 @@ func Doctor(sess Session, probe func(string) string) []Check {
 	// where the portal is installed was exactly backwards
 	if v := probe("portal_probe"); v == "ok" {
 		add("xdg-desktop-portal", "available (real round trip verified)", true, "")
+	} else if v, isFail := strings.CutPrefix(probe("portal_probe"), "fail:"); isFail {
+		// the probe FAILED: a directory stat must not print ✓ next to
+		// it — that contradiction is exactly what hid broken portals
+		add("xdg-desktop-portal", "present but refused a round trip: "+v, false,
+			"systemctl --user status xdg-desktop-portal xdg-desktop-portal-kde (or -gnome / -wlr)")
 	} else if v := probe("portal"); v == "yes" || v == "maybe" {
 		add("xdg-desktop-portal", "available (ScreenCast/RemoteDesktop)", true, "")
 	} else if sess.Type == SessionWayland {

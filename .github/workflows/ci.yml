@@ -65,6 +65,14 @@ jobs:
           # painted windows over each other's pixel assertions when run
           # in parallel — the failures looked like Xvfb flakes for weeks
           DISPLAY=:99 go test -p 1 -count=1 -timeout 180s -v ./internal/e2e/ ./internal/x11/
+      - name: second geometry (coordinate math is size-sensitive)
+        run: |
+          Xvfb :98 -screen 0 800x600x24 -ac -nolisten tcp >/tmp/xvfb2.log 2>&1 &
+          for i in $(seq 1 50); do
+            [ -S /tmp/.X11-unix/X98 ] && break
+            sleep 0.2
+          done
+          DISPLAY=:98 go test -p 1 -count=1 -timeout 180s ./internal/e2e/ ./internal/x11/
 
   e2e-portal:
     runs-on: ubuntu-latest
@@ -76,6 +84,29 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y dbus
       - name: mock-portal D-Bus tests
         run: dbus-run-session -- go test -count=1 -timeout 60s -v ./internal/portal/
+
+  e2e-wayland-live:
+    name: wayland client against a real weston
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with: { go-version: '1.27' }
+      # the wire-format test that would have caught the swapped
+      # opcode/size decode must actually RUN: a real compositor's
+      # bytes, real round trips, real object recycling
+      - name: install weston
+        run: sudo apt-get update && sudo apt-get install -y weston
+      - name: live-compositor wire test (headless weston)
+        run: |
+          mkdir -p /tmp/xdg-run && chmod 700 /tmp/xdg-run
+          XDG_RUNTIME_DIR=/tmp/xdg-run weston --backend=headless-backend.so --socket=wayland-test >/tmp/weston.log 2>&1 &
+          for i in $(seq 1 50); do
+            [ -S /tmp/xdg-run/wayland-test ] && break
+            sleep 0.2
+          done
+          WINGTIP_TEST_LIVE_WAYLAND=1 WAYLAND_DISPLAY=wayland-test XDG_RUNTIME_DIR=/tmp/xdg-run \
+            go test -count=1 -v -run TestLive ./internal/wayland/
 
   e2e-real-portal:
     name: portal flow against the REAL xdg-desktop-portal
