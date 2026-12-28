@@ -69,7 +69,8 @@ func runWayland(ctx context.Context, c config.Config, client *llm.Client) error 
 	var overlay ui.Overlay
 	ov, err := wayland.NewOverlay(wl)
 	if err != nil {
-		overlay = nil // graceful: no tooltip on this compositor
+		fmt.Fprintf(os.Stderr, "wingtip: tooltip unavailable on this compositor (continuing without it): %v\n", err)
+		overlay = nil // graceful: no tooltip on this compositor — but say so
 	} else {
 		overlay = ov
 	}

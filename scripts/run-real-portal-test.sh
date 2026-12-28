@@ -110,7 +110,20 @@ run_scenario() {
   [ -f "$WORK/stub.pid" ] && kill "$(cat "$WORK/stub.pid")" 2>/dev/null || true
   pkill -x stub-backend 2>/dev/null || true
   wait 2>/dev/null || true
-  sleep 0.3
+  # the NEXT scenario's gdbus wait must not see THIS scenario's dying
+  # stub still owning the bus name — the portal would bind its backend
+  # proxy to a process that is about to vanish, and every frontend call
+  # fails in milliseconds (exactly the "Remote peer disconnected" the
+  # slow scenario caught). Wait until the name is REALLY gone.
+  for i in $(seq 1 100); do
+    if ! gdbus call --session --dest org.freedesktop.DBus \
+        --method org.freedesktop.DBus.GetNameOwner \
+        org.freedesktop.impl.portal.desktop.wingtiptest >/dev/null 2>&1; then
+      break
+    fi
+    sleep 0.05
+  done
+  rm -f "$WORK/portal.pid" "$WORK/stub.pid"
 }
 
 for m in $MODES; do

@@ -49,12 +49,22 @@ func runAgent(ctx context.Context, args []string) error {
 	}
 
 	// 3. backends by session
+	runErr := error(nil)
 	switch sess.Type {
 	case platform.SessionX11:
-		return runX11(ctx, c, client)
+		runErr = runX11(ctx, c, client)
 	default:
-		return runWayland(ctx, c, client)
+		runErr = runWayland(ctx, c, client)
 	}
+	// a managed llama-server that died mid-run shows up as a pile of
+	// connection errors — say what actually happened (its stderr was
+	// already streamed to the terminal at startup)
+	if runErr != nil && server != nil {
+		if exited, xerr := server.Exited(); exited {
+			return fmt.Errorf("%w\n(the managed llama-server exited: %v — its stderr was printed at startup)", runErr, xerr)
+		}
+	}
+	return runErr
 }
 
 func runX11(ctx context.Context, c config.Config, client *llm.Client) error {
@@ -71,7 +81,8 @@ func runX11(ctx context.Context, c config.Config, client *llm.Client) error {
 	}
 	overlay, err := x11.NewOverlay(conn)
 	if err != nil {
-		overlay = nil // tooltip unavailable: degrade gracefully
+		fmt.Fprintf(os.Stderr, "wingtip: tooltip unavailable on this display (continuing without it): %v\n", err)
+		overlay = nil // tooltip unavailable: degrade gracefully — but say so
 	}
 
 	ag, _, fe := buildAgent(ctx, c, client, capturer, actor, overlay, x11CursorOf(conn))

@@ -442,6 +442,19 @@ type Server struct {
 	exitErr error
 }
 
+// Exited reports whether the managed llama-server process has died, and
+// why. A server that dies mid-task surfaces as generic connection
+// errors from the model client; callers use this to say what actually
+// happened.
+func (s *Server) Exited() (bool, error) {
+	select {
+	case <-s.done:
+		return true, s.exitErr
+	default:
+		return false, nil
+	}
+}
+
 // Start launches llama-server on a free port and health-polls it.
 func Start(s Spec, model ModelFiles) (*Server, error) {
 	bin := ServerBin()

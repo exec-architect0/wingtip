@@ -20,3 +20,4 @@ coverage.out
 .env
 *.token
 stub-backend
+core
