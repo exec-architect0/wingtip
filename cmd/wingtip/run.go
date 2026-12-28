@@ -130,6 +130,7 @@ func buildAgent(ctx context.Context, c config.Config, client *llm.Client,
 
 	ag := agent.New(agent.Deps{
 		ModelIface:    client,
+		Lenient:       !c.Grammared(), // api mode: recover slips, never execute garbage
 		Capture:       capturer,
 		Actor:         actor,
 		Speaker:       router,

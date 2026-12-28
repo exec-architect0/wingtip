@@ -93,18 +93,22 @@ func runWayland(ctx context.Context, c config.Config, client *llm.Client) error 
 	actor = &trackingActor{Actor: actor, tracker: track}
 	router := ui.NewRouter(ctx, tts, overlay, track.cursor())
 
-	tui := &termUI{}
+	// the same front-end selection as X11: the GTK4 chat and pill when
+	// the desktop stack is loadable, the terminal chat otherwise
+	// (chat = "tui" forces the terminal)
+	fe := newFrontend(c)
 	runner := shell.Runner{
 		Classifier: shell.NewClassifier(),
-		Confirm:    tui.Confirm,
+		Confirm:    fe.Confirm,
 	}
 
 	ag := agent.New(agent.Deps{
 		ModelIface:    client,
+		Lenient:       !c.Grammared(), // api mode: recover slips, never execute garbage
 		Capture:       capturer,
 		Actor:         actor,
 		Speaker:       router,
-		Asker:         tui,
+		Asker:         fe,
 		Shell:         shell.Sheller{Runner: &runner},
 		SysPrompt:     func() string { return sys },
 		Bus:           bus.New(),
@@ -133,7 +137,7 @@ func runWayland(ctx context.Context, c config.Config, client *llm.Client) error 
 			go relayTakeover(m.Events(), ag)
 		}
 	}
-	return serveLoop(ctx, ag, tui)
+	return serveLoop(ctx, ag, fe)
 }
 
 // waylandInput prefers the portal RemoteDesktop session; uinput is the

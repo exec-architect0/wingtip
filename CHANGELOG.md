@@ -2,6 +2,12 @@
 
 ### Added
 - Real echo cancellation: a partitioned-block frequency-domain NLMS (MDF, 512 ms / 8192 taps after alignment) fed by the TTS engine's own output tap as reference — still fully in-process, no virtual PipeWire/PulseAudio devices. FFT cross-correlation estimates the reference→mic lag over 0–600 ms of combined player buffering and acoustic latency and re-aligns the filter when it drifts, so speaker echo is cancelled past the 187 ms real-world mic latency (unit-tested at 200 ms and 562 ms, including a mid-run delay change). A normalized-correlation double-talk detector freezes adaptation while the user speaks (the near-end survives the cancellation, unit-tested), a coherence-gated postfilter mops up the residue a linear filter cannot model (speaker exciters, late reverb), and with headphones the mic passes through untouched.
+- `api` inference mode (opt-in): any OpenAI-compatible provider works without GBNF — `wingtip init --mode api --base-url URL --model NAME`. A one-line notice states that the endpoint cannot enforce the grammar so syntax reliability depends on the model. Replies are parsed strictly first; common slips (unquoted speech or `/I` `/K` `/X` arguments, markdown fences) are recovered once, and anything that still does not parse is rejected and fed back — never executed. The system prompt now explains the vision loop (quoted speech ends the task, `/X` sends no screenshot, `/V` requests one, GUI verbs resume diff-gating, `/D` interrupts TTS) with valid and invalid reply examples. `llama-server` / llama.cpp-compatible endpoints stay strictly grammar-enforced, unchanged.
+- Release binaries for the `gtk` (GTK4 chat, still pure Go) and `desktop` (portal capture + GTK4) flavors on linux/amd64, plus `gtk` on linux/arm64, alongside the headless static binaries and a full `SHA256SUMS`.
+
+### Fixed
+- The GTK4 chat window and pill now actually launch on Wayland (KDE Plasma 6 included): the Wayland session wires the same front-end selection as X11 (`chat = "auto"|"gtk"|"tui"`), falling back to the terminal chat only when the GTK4 stack is missing.
+- The CI workflow's push trigger (a typo meant pushes to `main` never started CI; tags and pull requests were unaffected).
 
 ## [0.2.0] — 2026-12-28
 
