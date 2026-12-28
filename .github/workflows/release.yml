@@ -13,18 +13,37 @@ jobs:
       - uses: actions/checkout@v5
       - uses: actions/setup-go@v6
         with: { go-version: '1.27' }
-      - name: build static binaries
+      # the desktop flavor links libpipewire (portal ScreenCast capture)
+      - name: install desktop libraries
+        run: sudo apt-get update && sudo apt-get install -y libpipewire-0.3-dev pkg-config
+      # Ubuntu's libpipewire-0.3.pc carries -fno-strict-overflow, which
+      # cgo refuses unless it is explicitly allowed through (the gtk
+      # flavor stays pure Go: it dlopens GTK4 at run time)
+      - name: build all flavors
+        env:
+          CGO_CFLAGS_ALLOW: -fno-strict-overflow
+          CGO_CXXFLAGS_ALLOW: -fno-strict-overflow
         run: |
-          make build BUILD_VER=${GITHUB_REF_NAME}
-          make build BUILD_VER=${GITHUB_REF_NAME} BIN=wingtip-arm64 GOARCH=arm64
+          V=${GITHUB_REF_NAME}
+          make build BUILD_VER=$V                          # headless, fully static
+          make build-gtk BUILD_VER=$V                      # GTK4 chat via purego dlopen
+          make build-desktop BUILD_VER=$V                   # portal capture (cgo) + GTK4 chat
+          make build BUILD_VER=$V BIN=wingtip-arm64 GOARCH=arm64
+          make build-gtk BUILD_VER=$V BIN=wingtip-arm64 GOARCH=arm64
           mkdir -p dist
           tar czf dist/wingtip-linux-amd64.tar.gz wingtip
+          tar czf dist/wingtip-gtk-linux-amd64.tar.gz wingtip-gtk
+          tar czf dist/wingtip-desktop-linux-amd64.tar.gz wingtip-desktop
           tar czf dist/wingtip-linux-arm64.tar.gz wingtip-arm64
-          cd dist && sha256sum wingtip-linux-*.tar.gz > SHA256SUMS
+          tar czf dist/wingtip-gtk-linux-arm64.tar.gz wingtip-arm64-gtk
+          cd dist && sha256sum wingtip-linux-*.tar.gz wingtip-gtk-linux-*.tar.gz wingtip-desktop-linux-*.tar.gz > SHA256SUMS
       - uses: softprops/action-gh-release@v2
         with:
           files: |
             dist/wingtip-linux-amd64.tar.gz
+            dist/wingtip-gtk-linux-amd64.tar.gz
+            dist/wingtip-desktop-linux-amd64.tar.gz
             dist/wingtip-linux-arm64.tar.gz
+            dist/wingtip-gtk-linux-arm64.tar.gz
             dist/SHA256SUMS
           generate_release_notes: true
