@@ -53,12 +53,49 @@ func TestExtractBinaryAcceptsArm64InnerName(t *testing.T) {
 		t.Fatal(err)
 	}
 	binPath := filepath.Join(t.TempDir(), "wingtip")
-	if err := extractBinary(tarPath, binPath); err != nil {
+	if err := extractBinary(tarPath, binPath, "wingtip-arm64"); err != nil {
 		t.Fatalf("extract: %v", err)
 	}
 	b, err := os.ReadFile(binPath)
 	if err != nil || string(b) != "NEW" {
 		t.Fatalf("extracted %q %v", b, err)
+	}
+}
+
+// TestExtractBinaryRejectsOtherFlavors is the guard for the flavor bug:
+// a tarball that only contains the headless binary must NOT satisfy a
+// gtk update — otherwise the GUI install is silently replaced.
+func TestExtractBinaryRejectsOtherFlavors(t *testing.T) {
+	tarBytes := buildReleaseTar(t, "headless-binary")
+	tarPath := filepath.Join(t.TempDir(), "wingtip.tar.gz")
+	if err := os.WriteFile(tarPath, tarBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	binPath := filepath.Join(t.TempDir(), "wingtip")
+	if err := extractBinary(tarPath, binPath, "wingtip-gtk"); err == nil {
+		t.Fatal("a tarball with only the headless binary must not satisfy a gtk update")
+	}
+}
+
+// TestFlavorAssetNames pins the release asset layout per flavor and
+// arch — exactly what the release workflow uploads (see release.yml).
+func TestFlavorAssetNames(t *testing.T) {
+	cases := []struct {
+		flavor, arch, tar, bin string
+	}{
+		{"headless", "amd64", "wingtip-linux-amd64.tar.gz", "wingtip"},
+		{"headless", "arm64", "wingtip-linux-arm64.tar.gz", "wingtip-arm64"},
+		{"gtk", "amd64", "wingtip-gtk-linux-amd64.tar.gz", "wingtip-gtk"},
+		{"gtk", "arm64", "wingtip-gtk-linux-arm64.tar.gz", "wingtip-arm64-gtk"},
+		{"desktop", "amd64", "wingtip-desktop-linux-amd64.tar.gz", "wingtip-desktop"},
+	}
+	for _, c := range cases {
+		if got := assetNameFor(c.flavor, c.arch); got != c.tar {
+			t.Errorf("assetNameFor(%s,%s) = %q, want %q", c.flavor, c.arch, got, c.tar)
+		}
+		if got := binaryNameFor(c.flavor, c.arch); got != c.bin {
+			t.Errorf("binaryNameFor(%s,%s) = %q, want %q", c.flavor, c.arch, got, c.bin)
+		}
 	}
 }
 
@@ -70,9 +107,9 @@ func mockReleaseServer(t *testing.T, binary string) *httptest.Server {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/repos/exec-architect0/wingtip/releases/latest", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, `{"tag_name":"v0.2.0","assets":[
-			{"name":"SHA256SUMS","browser_download_url":"%s/sums"},
-			{"name":"wingtip-linux-amd64.tar.gz","browser_download_url":"%s/tar"}
-		]}`, "http://"+r.Host, "http://"+r.Host)
+                        {"name":"SHA256SUMS","browser_download_url":"%s/sums"},
+                        {"name":"wingtip-linux-amd64.tar.gz","browser_download_url":"%s/tar"}
+                ]}`, "http://"+r.Host, "http://"+r.Host)
 	})
 	mux.HandleFunc("/sums", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, sumsFile)
@@ -150,9 +187,9 @@ func TestApplyRejectsBadChecksum(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/repos/exec-architect0/wingtip/releases/latest", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, `{"tag_name":"v9.9.9","assets":[
-			{"name":"SHA256SUMS","browser_download_url":"http://%s/sums"},
-			{"name":"wingtip-linux-amd64.tar.gz","browser_download_url":"http://%s/tar"}
-		]}`, r.Host, r.Host)
+                        {"name":"SHA256SUMS","browser_download_url":"http://%s/sums"},
+                        {"name":"wingtip-linux-amd64.tar.gz","browser_download_url":"http://%s/tar"}
+                ]}`, r.Host, r.Host)
 	})
 	mux.HandleFunc("/sums", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, "%s  wingtip-linux-amd64.tar.gz\n", hex.EncodeToString(wrong[:]))

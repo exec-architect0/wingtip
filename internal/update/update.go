@@ -19,6 +19,8 @@ import (
 	"runtime"
 	"strings"
 	"time"
+
+	"github.com/exec-architect0/wingtip/internal/version"
 )
 
 // Release describes a GitHub release.
@@ -57,6 +59,15 @@ func (c *Client) httpc() *http.Client {
 	return &http.Client{Timeout: 60 * time.Second}
 }
 
+// downloadHTTPClient is for the multi-megabyte tarball transfer: a
+// 60-second cap aborts perfectly healthy downloads on slow links.
+func (c *Client) downloadHTTPClient() *http.Client {
+	if c.HTTP != nil {
+		return c.HTTP
+	}
+	return &http.Client{Timeout: 30 * time.Minute}
+}
+
 // Latest fetches the latest release.
 func (c *Client) Latest() (*Release, error) {
 	req, err := http.NewRequest("GET", c.base()+"/repos/exec-architect0/wingtip/releases/latest", nil)
@@ -79,13 +90,43 @@ func (c *Client) Latest() (*Release, error) {
 	return &r, nil
 }
 
-// assetName is the platform tarball name.
-func assetName() string {
-	arch := runtime.GOARCH
-	if arch == "amd64" {
-		arch = "amd64"
+// assetName is the tarball name for the RUNNING flavor and arch: a
+// gtk or desktop install updates in place instead of being silently
+// replaced by the headless build.
+func assetName() string { return assetNameFor(version.Flavor, runtime.GOARCH) }
+
+// assetNameFor is the testable form of assetName.
+func assetNameFor(flavor, arch string) string {
+	switch flavor {
+	case "gtk":
+		return fmt.Sprintf("wingtip-gtk-linux-%s.tar.gz", arch)
+	case "desktop":
+		return fmt.Sprintf("wingtip-desktop-linux-%s.tar.gz", arch)
+	default:
+		return fmt.Sprintf("wingtip-linux-%s.tar.gz", arch)
 	}
-	return fmt.Sprintf("wingtip-linux-%s.tar.gz", arch)
+}
+
+// binaryName is the name of the wingtip executable inside the flavor's
+// tarball (the release workflow names each flavor's binary).
+func binaryName() string { return binaryNameFor(version.Flavor, runtime.GOARCH) }
+
+// binaryNameFor is the testable form of binaryName.
+func binaryNameFor(flavor, arch string) string {
+	switch flavor {
+	case "gtk":
+		if arch == "arm64" {
+			return "wingtip-arm64-gtk"
+		}
+		return "wingtip-gtk"
+	case "desktop":
+		return "wingtip-desktop"
+	default:
+		if arch == "arm64" {
+			return "wingtip-arm64"
+		}
+		return "wingtip"
+	}
 }
 
 // sumsAsset is the checksums file name.
@@ -113,17 +154,21 @@ func (c *Client) Check(current string) (*Plan, error) {
 	if compareVersions(current, rel.TagName) >= 0 {
 		return nil, nil
 	}
+	// the flavor of THIS binary, not the default one: a gtk/desktop
+	// install must stay gtk/desktop across updates
+	flavor, arch := version.Flavor, runtime.GOARCH
+	tarName := assetNameFor(flavor, arch)
 	var sums, tar Asset
 	for _, a := range rel.Assets {
 		if a.Name == sumsAsset {
 			sums = a
 		}
-		if a.Name == assetName() {
+		if a.Name == tarName {
 			tar = a
 		}
 	}
 	if tar.Name == "" {
-		return nil, fmt.Errorf("update: release %s has no %s asset", rel.TagName, assetName())
+		return nil, fmt.Errorf("update: release %s has no %s asset (this is a %s build)", rel.TagName, tarName, flavor)
 	}
 	if sums.Name == "" {
 		return nil, fmt.Errorf("update: release %s has no %s", rel.TagName, sumsAsset)
@@ -133,7 +178,7 @@ func (c *Client) Check(current string) (*Plan, error) {
 	if err != nil {
 		return nil, err
 	}
-	want, err := checksumFor(sumsBody, assetName())
+	want, err := checksumFor(sumsBody, tarName)
 	if err != nil {
 		return nil, err
 	}
@@ -204,9 +249,12 @@ func (c *Client) Apply(plan *Plan, currentExe string) error {
 	if got != plan.Checksum {
 		return fmt.Errorf("update: checksum mismatch: got %s want %s", got, plan.Checksum)
 	}
-	// 3. extract the binary (tar.gz contains ./wingtip or wingtip)
+	// 3. extract the flavor's binary from the tar.gz (the release
+	// names it per flavor — headless amd64 "wingtip", arm64
+	// "wingtip-arm64", gtk "wingtip[-arm64]-gtk", desktop
+	// "wingtip-desktop")
 	binPath := filepath.Join(tmpDir, "wingtip")
-	if err := extractBinary(tarPath, binPath); err != nil {
+	if err := extractBinary(tarPath, binPath, binaryName()); err != nil {
 		return err
 	}
 	// 4. atomic swap: same-directory temp file + rename
@@ -232,8 +280,11 @@ func (c *Client) Apply(plan *Plan, currentExe string) error {
 		return fmt.Errorf("update: rename old: %w", err)
 	}
 	if err := os.Rename(tmpBin, currentExe); err != nil {
-		// roll back
-		_ = os.Rename(old, currentExe)
+		// roll back — and say so if even the rollback fails, so
+		// the user is not left without a binary at all
+		if rbErr := os.Rename(old, currentExe); rbErr != nil {
+			return fmt.Errorf("update: swap failed: %w (rollback failed too: %v — the previous binary is still at %s)", err, rbErr, old)
+		}
 		return fmt.Errorf("update: swap failed: %w", err)
 	}
 	return nil
@@ -245,7 +296,7 @@ func (c *Client) downloadFile(url, dst string) error {
 		return err
 	}
 	c.authorize(req)
-	resp, err := c.httpc().Do(req)
+	resp, err := c.downloadHTTPClient().Do(req)
 	if err != nil {
 		return err
 	}
@@ -313,8 +364,10 @@ func parseSemver(s string) [3]int {
 	return out
 }
 
-// extractBinary pulls the wingtip binary out of the tar.gz.
-func extractBinary(tarPath, binPath string) error {
+// extractBinary pulls the flavor's binary out of the tar.gz: only the
+// entry named `want` is accepted, so a headless tarball can never
+// satisfy (or silently overwrite) a gtk/desktop update.
+func extractBinary(tarPath, binPath, want string) error {
 	f, err := os.Open(tarPath)
 	if err != nil {
 		return err
@@ -333,10 +386,7 @@ func extractBinary(tarPath, binPath string) error {
 		if err != nil {
 			return err
 		}
-		base := filepath.Base(hdr.Name)
-		// release tarballs name the binary wingtip (amd64) or
-		// wingtip-arm64 (arm64); both are wingtip for the swap
-		if hdr.Typeflag == tar.TypeReg && (base == "wingtip" || base == "wingtip-arm64") {
+		if hdr.Typeflag == tar.TypeReg && filepath.Base(hdr.Name) == want {
 			out, err := os.Create(binPath)
 			if err != nil {
 				return err
@@ -348,7 +398,7 @@ func extractBinary(tarPath, binPath string) error {
 			return out.Close()
 		}
 	}
-	return fmt.Errorf("update: wingtip binary not in archive")
+	return fmt.Errorf("update: %s not in archive", want)
 }
 
 // copyFile duplicates a file with mode preserved.

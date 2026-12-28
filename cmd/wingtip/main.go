@@ -49,7 +49,7 @@ func main() {
 	case "llama":
 		err = cmdLlama(args)
 	case "version", "--version", "-v":
-		fmt.Println("wingtip " + version.Build)
+		fmt.Printf("wingtip %s (%s flavor)\n", version.Build, version.Flavor)
 	default:
 		fmt.Fprintf(os.Stderr, "wingtip: unknown command %q\n\nUsage:\n  wingtip [run]   start the agent (default)\n  wingtip doctor  diagnose the environment\n  wingtip init    write a starter config\n  wingtip update  atomic self-update (SHA256-verified)\n  wingtip uninstall\n  wingtip voice init\n  wingtip llama init\n  wingtip version\n", cmd)
 		os.Exit(2)
@@ -196,7 +196,7 @@ func cmdUpdate(args []string) error {
 		fmt.Printf("wingtip %s is the latest release\n", version.Build)
 		return nil
 	}
-	fmt.Printf("update available: %s → %s\n", plan.Current, plan.Next)
+	fmt.Printf("update available: %s → %s (%s flavor, flavor is kept across the update)\n", plan.Current, plan.Next, version.Flavor)
 	if *check {
 		return nil
 	}
