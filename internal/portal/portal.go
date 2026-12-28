@@ -33,6 +33,24 @@ const (
 	DeviceTouch    = 4
 )
 
+// Stream describes one ScreenCast stream of a started session: the
+// PipeWire node on the portal's private remote plus its geometry.
+type Stream struct {
+	// NodeID targets the stream node on the remote. Deprecated for
+	// targeting since portal v6 (ids are reused after destruction) but
+	// still what older portals hand out.
+	NodeID uint32
+	// Serial is the pipewire-serial property (portal v6+), preferred
+	// for targeting when present.
+	Serial uint64
+	// X, Y is the stream position in compositor coordinates (monitor
+	// streams only).
+	X, Y int
+	// W, H is the stream size as the compositor displays it — the
+	// logical space absolute pointer motion maps onto.
+	W, H int
+}
+
 // Actor is the portal input backend implementing agent.Actor in
 // normalized coordinates mapped onto the captured stream's logical size.
 type Actor struct {
@@ -40,6 +58,7 @@ type Actor struct {
 
 	mu      sync.Mutex
 	session dbus.ObjectPath
+	streams []Stream
 	streamW int // logical stream size (set from capture geometry/scale)
 	streamH int
 	handleN int
@@ -137,12 +156,91 @@ func (a *Actor) StartSession() (uint32, error) {
 
 	a.mu.Lock()
 	a.session = session
+	a.streams = parseStreams(startRes["streams"])
 	a.mu.Unlock()
 	if tok, ok := startRes["restore_token"].Value().(string); ok && tok != "" {
 		saveToken(tok)
 	}
 	devices, _ := startRes["devices"].Value().(uint32)
 	return devices, nil
+}
+
+// Streams returns the session's ScreenCast streams (empty when the
+// portal granted RemoteDesktop only).
+func (a *Actor) Streams() []Stream {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]Stream(nil), a.streams...)
+}
+
+// parseStreams reads the Start result's streams value, a(ua{sv}): a
+// PipeWire node id plus a vardict with position (ii), size (ii) and —
+// since portal v6 — pipewire-serial (t). godbus decodes arrays of
+// structs as [][]interface{}.
+func parseStreams(v dbus.Variant) []Stream {
+	var out []Stream
+	for _, tuple := range streamEntries(v.Value()) {
+		if len(tuple) < 2 {
+			continue
+		}
+		var s Stream
+		s.NodeID, _ = tuple[0].(uint32)
+		props, _ := tuple[1].(map[string]dbus.Variant)
+		s.Serial, _ = props["pipewire-serial"].Value().(uint64)
+		s.X, s.Y = pairOf(props["position"])
+		s.W, s.H = pairOf(props["size"])
+		out = append(out, s)
+	}
+	return out
+}
+
+// streamEntries normalizes godbus's decodings of a(ua{sv}) — a real
+// wire message yields [][]interface{}, a locally built variant
+// []interface{}.
+func streamEntries(val interface{}) [][]interface{} {
+	switch arr := val.(type) {
+	case [][]interface{}:
+		return arr
+	case []interface{}:
+		out := make([][]interface{}, 0, len(arr))
+		for _, e := range arr {
+			if t, ok := e.([]interface{}); ok {
+				out = append(out, t)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+// pairOf reads an (ii) variant.
+func pairOf(v dbus.Variant) (int, int) {
+	tuple, ok := v.Value().([]interface{})
+	if !ok || len(tuple) < 2 {
+		return 0, 0
+	}
+	x, _ := tuple[0].(int32)
+	y, _ := tuple[1].(int32)
+	return int(x), int(y)
+}
+
+// OpenPipeWireRemote returns a connected socket to the portal's private
+// PipeWire instance — the ScreenCast stream nodes are reachable only
+// there. The fd should be the transport of a new PipeWire connection.
+func (a *Actor) OpenPipeWireRemote() (*os.File, error) {
+	a.mu.Lock()
+	session := a.session
+	a.mu.Unlock()
+	if session == "" {
+		return nil, fmt.Errorf("portal: no session")
+	}
+	var fd dbus.UnixFD
+	if err := a.conn.Object(portalBusName, portalPath).
+		Call(ifaceCast+".OpenPipeWireRemote", 0, session, map[string]dbus.Variant{}).
+		Store(&fd); err != nil {
+		return nil, fmt.Errorf("portal: OpenPipeWireRemote: %w", err)
+	}
+	return os.NewFile(uintptr(fd), "pipewire-remote"), nil
 }
 
 // Session returns the session handle ("" before StartSession).

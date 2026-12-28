@@ -74,6 +74,24 @@ jobs:
       - name: mock-portal D-Bus tests
         run: dbus-run-session -- go test -count=1 -timeout 60s -v ./internal/portal/
 
+  desktop:
+    name: desktop build (portal capture via libpipewire)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with: { go-version: '1.27' }
+      - name: install libpipewire headers
+        run: sudo apt-get update && sudo apt-get install -y libpipewire-0.3-dev pkg-config
+      # the portal's ScreenCast capture lives behind the `desktop` build
+      # tag and links libpipewire: it must always compile and pass the
+      # pure tests in that flavor too
+      - name: vet + build + tests (desktop tag)
+        run: |
+          go vet -tags desktop ./...
+          go build -tags desktop ./...
+          go test -tags desktop -count=1 ./internal/pipewire/ ./cmd/wingtip/
+
   real-llama:
     name: integration with a real llama-server
     runs-on: ubuntu-latest

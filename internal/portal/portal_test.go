@@ -18,6 +18,7 @@ type mockPortal struct {
 	requestN       int
 	lastNotify     string
 	lastNotifyArgs []any
+	pwFiles        []*os.File
 }
 
 const mockBusName = "org.freedesktop.portal.Desktop"
@@ -77,18 +78,53 @@ func (m *mockPortal) SelectSources(session dbus.ObjectPath, options map[string]d
 	return handle, nil
 }
 
-// Start returns devices + a restore token.
+// mockStreamTuple is the wire form of one ScreenCast stream entry.
+type mockStreamTuple struct {
+	NodeID uint32
+	Props  map[string]dbus.Variant
+}
+
+func mockPairVariant(x, y int32) dbus.Variant {
+	return dbus.MakeVariantWithSignature(mockPair{X: x, Y: y}, dbus.ParseSignatureMust("(ii)"))
+}
+
+type mockPair struct {
+	X, Y int32
+}
+
+// Start returns devices + a restore token + one monitor stream.
 func (m *mockPortal) Start(session dbus.ObjectPath, parent string, options map[string]dbus.Variant) (dbus.ObjectPath, *dbus.Error) {
 	m.mu.Lock()
 	m.requestN++
 	n := m.requestN
 	m.mu.Unlock()
 	handle := dbus.ObjectPath("/org/freedesktop/portal/desktop/request/mock" + itoa(n))
+	streams := dbus.MakeVariantWithSignature([]mockStreamTuple{{
+		NodeID: 42,
+		Props: map[string]dbus.Variant{
+			"position":        mockPairVariant(0, 0),
+			"size":            mockPairVariant(2560, 1440),
+			"source_type":     dbus.MakeVariant(uint32(1)),
+			"pipewire-serial": dbus.MakeVariant(uint64(1234)),
+		},
+	}}, dbus.ParseSignatureMust("a(ua{sv})"))
 	go m.emitResponse(handle, 0, map[string]dbus.Variant{
 		"devices":       dbus.MakeVariant(uint32(DeviceKeyboard | DevicePointer)),
 		"restore_token": dbus.MakeVariant("mock-restore-token-42"),
+		"streams":       streams,
 	})
 	return handle, nil
+}
+
+// OpenPipeWireRemote hands out a live fd (a pipe end stands in for the
+// portal's private PipeWire socket).
+func (m *mockPortal) OpenPipeWireRemote(session dbus.ObjectPath, options map[string]dbus.Variant) (dbus.UnixFD, *dbus.Error) {
+	f, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
+	if err != nil {
+		return 0, dbus.MakeFailedError(err)
+	}
+	m.pwFiles = append(m.pwFiles, f) // keep the fd alive past the reply
+	return dbus.UnixFD(f.Fd()), nil
 }
 
 // Notify* record calls.
@@ -215,11 +251,8 @@ func TestPortalSessionAndInput(t *testing.T) {
 }
 
 func TestPortalKeyAndType(t *testing.T) {
-	conn, err := dbus.SessionBus()
-	if err != nil {
-		t.Skipf("no session bus: %v", err)
-	}
-	defer conn.Close()
+	// SessionBus is a shared singleton (TestMain owns it); closing it
+	// here would tear down the mock portal for every later test
 	actor, err := Connect()
 	if err != nil {
 		t.Skipf("portal unreachable: %v", err)
@@ -233,6 +266,74 @@ func TestPortalKeyAndType(t *testing.T) {
 	}
 	if err := actor.Key("ctrl+alt+t"); err != nil {
 		t.Fatalf("Key: %v", err)
+	}
+}
+
+func TestPortalStreamsAndPipeWireRemote(t *testing.T) {
+	actor, err := Connect()
+	if err != nil {
+		t.Skipf("portal unreachable: %v", err)
+	}
+	defer actor.Close()
+	if _, err := actor.StartSession(); err != nil {
+		t.Fatalf("StartSession: %v", err)
+	}
+
+	streams := actor.Streams()
+	if len(streams) != 1 {
+		t.Fatalf("streams = %+v, want 1", streams)
+	}
+	s := streams[0]
+	if s.NodeID != 42 || s.W != 2560 || s.H != 1440 || s.Serial != 1234 {
+		t.Fatalf("stream = %+v", s)
+	}
+
+	// the PipeWire remote fd must arrive usable
+	f, err := actor.OpenPipeWireRemote()
+	if err != nil {
+		t.Fatalf("OpenPipeWireRemote: %v", err)
+	}
+	defer f.Close()
+	if _, err := f.Write([]byte("ping")); err != nil {
+		t.Fatalf("fd not usable: %v", err)
+	}
+}
+
+// parseStreams must survive the wire forms real portals send, including
+// the older a(ua{sv}) without pipewire-serial.
+func TestParseStreams(t *testing.T) {
+	// the form godbus hands the client after decoding a(ua{sv}) off the
+	// wire: an array of struct tuples, each []interface{}{node, props}
+	v := dbus.MakeVariantWithSignature([][]interface{}{
+		{
+			uint32(7),
+			map[string]dbus.Variant{
+				"size": dbus.MakeVariantWithSignature(
+					[]interface{}{int32(1920), int32(1080)},
+					dbus.ParseSignatureMust("(ii)")),
+			},
+		},
+	}, dbus.ParseSignatureMust("a(ua{sv})"))
+	got := parseStreams(v)
+	if len(got) != 1 || got[0].NodeID != 7 || got[0].W != 1920 || got[0].H != 1080 || got[0].Serial != 0 {
+		t.Fatalf("parseStreams = %+v", got)
+	}
+	// a locally built variant (decoded form []interface{}) must parse too
+	v2 := dbus.MakeVariantWithSignature([]interface{}{
+		[]interface{}{
+			uint32(9),
+			map[string]dbus.Variant{
+				"size": dbus.MakeVariantWithSignature(
+					[]interface{}{int32(800), int32(600)},
+					dbus.ParseSignatureMust("(ii)")),
+			},
+		},
+	}, dbus.ParseSignatureMust("a(ua{sv})"))
+	if got2 := parseStreams(v2); len(got2) != 1 || got2[0].NodeID != 9 || got2[0].W != 800 {
+		t.Fatalf("parseStreams(local form) = %+v", got2)
+	}
+	if parseStreams(dbus.MakeVariant("")) != nil {
+		t.Fatal("non-array streams must parse to nil")
 	}
 }
 

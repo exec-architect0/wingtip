@@ -19,6 +19,13 @@ import (
 	"github.com/exec-architect0/wingtip/internal/wayland"
 )
 
+// portalStreamCapturer is a portal capturer that owns a PipeWire
+// connection and must be torn down.
+type portalStreamCapturer interface {
+	agent.Capturer
+	Close()
+}
+
 // runWayland wires the Wayland session: capture via screencopy /
 // ext-image-copy-capture (and the portal ScreenCast + PipeWire client in
 // the desktop build), input via the RemoteDesktop portal (uinput
@@ -30,7 +37,15 @@ func runWayland(ctx context.Context, c config.Config, client *llm.Client) error 
 	}
 	defer wl.Close()
 
-	// capture
+	// input first: the portal session serves capture too (a combined
+	// RemoteDesktop+ScreenCast session grants input and one consent)
+	actor, streamSize, err := waylandInput(wl)
+	if err != nil {
+		return err
+	}
+
+	// capture: compositor protocols first, portal ScreenCast (GNOME and
+	// friends) as the fallback — riding the input session's stream
 	var capturer agent.Capturer
 	switch {
 	case wl.HasScreencopy():
@@ -38,13 +53,16 @@ func runWayland(ctx context.Context, c config.Config, client *llm.Client) error 
 	case wl.HasExtCopy():
 		capturer = wayland.NewExtCopyCapturer(wl)
 	default:
-		return fmt.Errorf("no capture protocol on this compositor (need wlr-screencopy or ext-image-copy-capture; GNOME capture lands with the PipeWire client in v0.2)")
-	}
-
-	// input: portal RemoteDesktop, uinput fallback
-	actor, streamSize, err := waylandInput(wl)
-	if err != nil {
-		return err
+		p, ok := actor.(*portal.Actor)
+		if !ok {
+			return fmt.Errorf("no capture protocol on this compositor (need wlr-screencopy, ext-image-copy-capture, or a portal ScreenCast session)")
+		}
+		pc, err := portalCapture(p)
+		if err != nil {
+			return fmt.Errorf("portal capture: %w", err)
+		}
+		defer pc.Close()
+		capturer = pc
 	}
 
 	// overlay: layer-shell tooltip where supported
@@ -126,11 +144,17 @@ func waylandInput(wl *wayland.Client) (agent.Actor, [2]int, error) {
 		if err != nil {
 			// fall through to uinput
 			_ = err
-		} else {
-			if devices&(portal.DevicePointer) != 0 {
-				// stream logical size: from the capture geometry when known
-				return p, [2]int{1920, 1080}, nil
+		} else if devices&(portal.DevicePointer) != 0 {
+			// the stream's logical size — what the portal maps absolute
+			// pointer motion onto — from the session's ScreenCast stream
+			// when it agreed to one, never a hardcoded 1920x1080
+			w, h := 1920, 1080
+			if ss := p.Streams(); len(ss) > 0 && ss[0].W > 0 && ss[0].H > 0 {
+				w, h = ss[0].W, ss[0].H
 			}
+			p.SetStreamSize(w, h)
+			return p, [2]int{w, h}, nil
+		} else {
 			p.Close()
 		}
 	}

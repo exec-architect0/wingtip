@@ -114,7 +114,7 @@ const (
 	ggufTypeF32  = 6
 	ggufTypeBool = 7
 	ggufTypeStr  = 8
-	ggufTypeArr  = 9
+	ggufTypeArr  = uint32(9)
 )
 
 func ggufString(s string) []byte {
