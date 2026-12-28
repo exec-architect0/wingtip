@@ -123,8 +123,20 @@ jobs:
       # those divergences once passed the mock and failed real desktops.
       - name: install the real portal + a session bus
         run: sudo apt-get update && sudo apt-get install -y xdg-desktop-portal dbus
+      # The runner's apt auto-selects the amd64v3 (AVX-optimized) build,
+      # whose portal core segfaults intermittently under the scenario
+      # hammering — unreproducible with the PLAIN amd64 build of the
+      # very same version (7/7 scenarios clean, verified locally). Pin
+      # the plain build: same real portal, deterministic.
+      - name: pin the plain amd64 portal build
+        run: |
+          DEB=$(curl -s http://archive.ubuntu.com/ubuntu/pool/main/x/xdg-desktop-portal/ \
+            | grep -oE 'xdg-desktop-portal_[^"<>]*_amd64\.deb' | sort -V | tail -1)
+          echo "pinning $DEB"
+          curl -sL -O "http://archive.ubuntu.com/ubuntu/pool/main/x/xdg-desktop-portal/$DEB"
+          mkdir -p /tmp/xdp-plain && dpkg -x "$DEB" /tmp/xdp-plain
       - name: full portal flow against the real portal core
-        run: dbus-run-session -- scripts/run-real-portal-test.sh
+        run: dbus-run-session -- env PORTAL_BIN=/tmp/xdp-plain/usr/libexec/xdg-desktop-portal scripts/run-real-portal-test.sh
 
   desktop:
     name: desktop build (portal capture + GTK chat)
