@@ -66,7 +66,6 @@ type Actor struct {
 	streams []Stream
 	streamW int // logical stream size (set from capture geometry/scale)
 	streamH int
-	handleN int
 }
 
 // tokenPath persists the restore token between runs.
