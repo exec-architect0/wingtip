@@ -123,6 +123,14 @@ jobs:
       # those divergences once passed the mock and failed real desktops.
       - name: install the real portal + a session bus
         run: sudo apt-get update && sudo apt-get install -y xdg-desktop-portal dbus
+      # The portal ships a D-Bus service file: any Ping of its name
+      # bus-activates a PRISTINE core (the system environment, no
+      # wingtiptest backend) which then owns the name and starves the
+      # harness's own instance — the retry after a core crash dead
+      # -ended on exactly this. No service file, no activation: the
+      # harness is the only thing that can start a portal.
+      - name: disable bus activation for the portal
+        run: sudo rm -f /usr/share/dbus-1/services/org.freedesktop.portal.Desktop.service
       # The runner's apt auto-selects the amd64v3 (AVX-optimized) build,
       # whose portal core segfaults intermittently under the scenario
       # hammering — unreproducible with the PLAIN amd64 build of the
