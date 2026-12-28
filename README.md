@@ -68,14 +68,17 @@ fix            : add yourself to the 'input' group for uinput fallback:
 
 ## Inference: local, grammar-constrained
 
-wingtip speaks the OpenAI-compatible chat API with vision (`image_url` parts) and streaming, and both modes end at a llama.cpp-compatible server:
+wingtip speaks the OpenAI-compatible chat API with vision (`image_url` parts) and streaming, and the grammar-guaranteed modes end at a llama.cpp-compatible server:
 
 | Mode | Who it's for | Config |
 | --- | --- | --- |
 | **1. Existing local server** | power users | e.g. `http://127.0.0.1:8080/v1` + model name + optional key (llama.cpp, ik_llama.cpp, LM Studio…) |
 | **2. Managed llama.cpp** | "just make it work, locally" | wingtip downloads & runs a standard `llama-server` underneath (GGUF + mmproj + optional LoRA, `-c 16384`), no reinvented inference stack |
+| **3. Any OpenAI-compatible API** (opt-in) | users who already have an API key | `wingtip init --mode api --base-url https://api.openai.com/v1 --model gpt-4o` — no GBNF, see below |
 
-Every action request carries **one single static GBNF grammar** — a lean `/`-verb action protocol (click / type / key / scroll / drag / shell / watch / pause / ask / peek / think / done) with optional one-line speech prefixes, so every turn is fast, parseable, and cache-friendly. The server must enforce the grammar — wingtip verifies it with two startup probes and refuses cleanly otherwise; there is no cloud mode and no tolerant fallback, because without a server-side constraint nothing can guarantee that a turn is an action rather than commentary. See `docs/protocol.md`.
+Every action request on a llama.cpp-family server carries **one single static GBNF grammar** — a lean `/`-verb action protocol (click / type / key / scroll / drag / shell / watch / pause / ask / peek / think / done) with optional one-line speech prefixes, so every turn is fast, parseable, and cache-friendly. The server must enforce the grammar — wingtip verifies it with two startup probes and refuses cleanly otherwise.
+
+**The opt-in `api` mode** is for users who don't know about `llama-server`: it works with any OpenAI-compatible provider, prints a clear notice that the endpoint cannot enforce GBNF so syntax reliability depends on the model, and compensates on the client side — every reply is parsed strictly first, common formatting slips (unquoted speech or arguments, markdown fences) are recovered once, and anything that still does not parse is rejected and fed back to the model instead of executed. Never garbage-in, garbage-clicked. See `docs/protocol.md`.
 
 ## Architecture in one paragraph
 

@@ -408,7 +408,13 @@ func TestWatchInterruptsImmediately(t *testing.T) {
 	stop := runAgent(t, h)
 	defer stop()
 	h.agent.Submit("wait for change")
-	time.Sleep(300 * time.Millisecond) // let /W start
+	// wait until the /W turn has actually been requested and dispatched
+	// (a fixed sleep is flaky under the race detector on a loaded runner)
+	deadline := time.Now().Add(10 * time.Second)
+	for len(h.model.snapshot()) < 1 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	time.Sleep(100 * time.Millisecond)
 	start := time.Now()
 	h.agent.Interrupt("nevermind")
 	waitEvent(t, h.events, "task.done")
@@ -524,7 +530,7 @@ func TestUnparseableTurnIsNotRescued(t *testing.T) {
 		t.Fatalf("prose must not execute anything, got %v", calls)
 	}
 	for i := 0; i < 3; i++ {
-		if txt := requestTexts(h.model.requestAt(i + 1)); !strings.Contains(txt, "[protocol error: your response was not a valid action") {
+		if txt := requestTexts(h.model.requestAt(i + 1)); !strings.Contains(txt, "[protocol error: your reply was not one valid /-verb turn") {
 			t.Fatalf("request %d lacks the protocol error note: %q", i+1, txt)
 		}
 	}
@@ -918,4 +924,79 @@ func toneFrame(amp float64) []int16 {
 		f[i] = int16(amp * math.Sin(2*math.Pi*float64(i)*440/16000))
 	}
 	return f
+}
+
+// api mode: the strict parse fails, the lenient recovery parser fixes
+// the formatting slip, and the action still executes exactly once.
+func TestLenientRecoversMalformedReply(t *testing.T) {
+	model := newFakeModel(
+		"opening settings\n/C 512 384", // unquoted speech: recover
+		"```\n/I \"hello there\"\n```", // fenced verb: recover
+		"/D\n",
+	)
+	cap := newFakeCapture(solidFrame(1000, 600, color.Gray{90}, nil))
+	actor := &fakeActor{}
+	b := bus.New()
+	sub, _ := b.Subscribe()
+	ag := New(Deps{
+		ModelIface: model,
+		Lenient:    true,
+		Capture:    cap,
+		Actor:      actor,
+		Speaker:    &fakeSpeaker{},
+		Asker:      &fakeAsker{},
+		Shell:      &fakeShell{},
+		SysPrompt:  func() string { return "SYSTEM PROMPT" },
+		Bus:        b,
+		Settle:     40 * time.Millisecond,
+		Logger:     &tlog{t: t},
+	})
+	h := &harness{agent: ag, model: model, cap: cap, actor: actor, speak: &fakeSpeaker{}, events: sub}
+	stop := runAgent(t, h)
+	defer stop()
+	ag.Submit("open settings and type")
+	waitEvent(t, sub, "task.done")
+	calls := actor.strings()
+	if len(calls) != 2 || calls[0] != "/C 512 384" || calls[1] != "/I hello there" {
+		t.Fatalf("recovered actions = %v", calls)
+	}
+}
+
+// api mode: garbage is never executed, even with the lenient parser on.
+func TestLenientNeverExecutesGarbage(t *testing.T) {
+	model := newFakeModel(
+		"Sure, I'll click there for you.",
+		"/click 512 384",
+		"/D\n",
+	)
+	cap := newFakeCapture(solidFrame(1000, 600, color.Gray{90}, nil))
+	actor := &fakeActor{}
+	b := bus.New()
+	sub, _ := b.Subscribe()
+	ag := New(Deps{
+		ModelIface: model,
+		Lenient:    true,
+		Capture:    cap,
+		Actor:      actor,
+		Speaker:    &fakeSpeaker{},
+		Asker:      &fakeAsker{},
+		Shell:      &fakeShell{},
+		SysPrompt:  func() string { return "SYSTEM PROMPT" },
+		Bus:        b,
+		Settle:     40 * time.Millisecond,
+		Logger:     &tlog{t: t},
+	})
+	h := &harness{agent: ag, model: model, cap: cap, actor: actor, speak: &fakeSpeaker{}, events: sub}
+	stop := runAgent(t, h)
+	defer stop()
+	ag.Submit("do it")
+	waitEvent(t, sub, "task.done")
+	if calls := actor.strings(); len(calls) != 0 {
+		t.Fatalf("garbage must never execute, got %v", calls)
+	}
+	for i := 0; i < 2; i++ {
+		if txt := requestTexts(model.requestAt(i + 1)); !strings.Contains(txt, "[protocol error") {
+			t.Fatalf("request %d lacks the protocol error note: %q", i+1, txt)
+		}
+	}
 }

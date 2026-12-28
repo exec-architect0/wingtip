@@ -319,3 +319,58 @@ func TestGrammarEmbedded(t *testing.T) {
 		t.Error("grammar must open with a # header comment")
 	}
 }
+
+func TestParseLenient(t *testing.T) {
+	ok := []struct {
+		name, raw string
+		want      *Action
+		speech    []string
+	}{
+		{"unquoted speech before the verb", `opening settings /C 512 384`, &Action{Kind: KClick, X: 512, Y: 384}, []string{"opening settings"}},
+		{"unquoted speech on its own line", "let me open the terminal\n/C 300 300", &Action{Kind: KClick, X: 300, Y: 300}, []string{"let me open the terminal"}},
+		{"fenced verb", "```\n/C 500 500\n```", &Action{Kind: KClick, X: 500, Y: 500}, nil},
+		{"unquoted /X argument", `/X pgrep -a firefox`, &Action{Kind: KShell, Text: "pgrep -a firefox"}, nil},
+		{"unquoted /I argument", `/I quarterly report.txt`, &Action{Kind: KType, Text: "quarterly report.txt"}, nil},
+		{"quoted speech and unquoted /X", `"checking" /X ls -la /tmp`, &Action{Kind: KShell, Text: "ls -la /tmp"}, []string{"checking"}},
+		{"/Q quoted question unquoted options", `/Q "which browser?" Firefox Chromium`, &Action{Kind: KAsk, Question: "which browser?", Options: []string{"Firefox", "Chromium"}}, nil},
+		{"bare /V", `/V`, &Action{Kind: KPeek}, nil},
+		{"speech only quoted is final (strict path)", `"all done, the file is in ~/Documents."`, nil, nil},
+	}
+	for _, tc := range ok {
+		m, err := ParseLenient(tc.raw)
+		if err != nil {
+			t.Errorf("%s: %v", tc.name, err)
+			continue
+		}
+		if tc.want == nil {
+			if m.Action != nil {
+				t.Errorf("%s: expected no action, got %v", tc.name, m.Action.Wire())
+			}
+			continue
+		}
+		if m.Action == nil || m.Action.Wire() != tc.want.Wire() {
+			t.Errorf("%s: action = %v, want %v", tc.name, m.Action, tc.want.Wire())
+		}
+		if len(m.Speech) != len(tc.speech) {
+			t.Errorf("%s: speech = %v, want %v", tc.name, m.Speech, tc.speech)
+		}
+		// the recovered message must round-trip through the strict
+		// parser: the transcript only ever sees grammar-shaped turns
+		if _, err := Parse(m.Canonical()); err != nil {
+			t.Errorf("%s: canonical %q does not re-parse: %v", tc.name, m.Canonical(), err)
+		}
+	}
+	bad := []struct{ name, raw string }{
+		{"two verbs in one reply", `/C 512 384 /I "hi"`},
+		{"two verbs on two lines", "/C 512 384\n/I \"hi\""},
+		{"invented verb", "/click 512 384"},
+		{"prose only, no verb", "Sure, I'll click there for you."},
+		{"quotes inside an unquoted /X argument", `/X sh -c "rm -rf /"`},
+		{"trailing commentary after the verb", `/C 500 500 trailing commentary`},
+	}
+	for _, tc := range bad {
+		if _, err := ParseLenient(tc.raw); err == nil {
+			t.Errorf("%s: lenient parser must reject %q", tc.name, tc.raw)
+		}
+	}
+}

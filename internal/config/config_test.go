@@ -96,3 +96,28 @@ func TestEffectiveContext(t *testing.T) {
 		t.Fatal("explicit ctx must win")
 	}
 }
+
+func TestValidateAPIMode(t *testing.T) {
+	c := Default()
+	c.Inference.Mode = ModeAPI
+	c.Inference.BaseURL = ""
+	if err := c.Validate(); err == nil {
+		t.Fatal("api mode without base_url must fail")
+	}
+	c.Inference.BaseURL = "https://api.openai.com/v1"
+	c.Inference.Model = ""
+	if err := c.Validate(); err == nil {
+		t.Fatal("api mode without a model must fail")
+	}
+	c.Inference.Model = "gpt-4o"
+	if err := c.Validate(); err != nil {
+		t.Fatalf("valid api mode rejected: %v", err)
+	}
+	if c.Grammared() {
+		t.Fatal("api mode is not grammar-enforced")
+	}
+	d := Default()
+	if !d.Grammared() {
+		t.Fatal("local-server mode is grammar-enforced")
+	}
+}

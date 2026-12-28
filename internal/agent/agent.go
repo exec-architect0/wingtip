@@ -39,13 +39,19 @@ import (
 type Deps struct {
 	// ModelIface completes one turn (grammar-constrained when applicable).
 	ModelIface Model
-	Capture    Capturer
-	Actor      Actor
-	Speaker    Speaker
-	Asker      Asker
-	Shell      Sheller
-	SysPrompt  func() string
-	Bus        *bus.Bus
+	// Lenient enables the lenient protocol fallback for servers that
+	// do not enforce the GBNF grammar (api mode): a reply the strict
+	// parser rejects is retried through protocol.ParseLenient before
+	// the agent reports a protocol error. Never enabled for
+	// grammar-enforced servers.
+	Lenient   bool
+	Capture   Capturer
+	Actor     Actor
+	Speaker   Speaker
+	Asker     Asker
+	Shell     Sheller
+	SysPrompt func() string
+	Bus       *bus.Bus
 	// ContextWindow is the configured context (tokens) for compaction.
 	ContextWindow int
 	// OverlayRect returns the tooltip/overlay rectangle in FRAME pixel
@@ -587,13 +593,27 @@ func (a *Agent) innerLoop(taskCtx context.Context, t *taskState) (out result) {
 		before := len(t.transcript)
 		t.appendUser(llm.User(parts...))
 
-		// 4. parse — the server-side grammar makes anything else a broken
-		// turn; there is no lenient second parser
+		// 4. parse — strict first. Grammar-enforced servers can only
+		// produce the wire form, so anything else is a broken turn.
+		// With a non-grammar server (api mode) the lenient recovery
+		// parser gets one shot at the common formatting slips before
+		// the turn is reported as a protocol error.
 		m, perr := protocol.Parse(resp.Text)
+		if perr != nil && a.deps.Lenient {
+			strict := perr
+			var lerr error
+			m, lerr = protocol.ParseLenient(resp.Text)
+			if lerr != nil {
+				perr = lerr
+			} else {
+				perr = nil
+				a.deps.Logger.Printf("protocol: recovered a malformed reply (strict parse failed: %v)", strict)
+			}
+		}
 		if perr != nil {
 			a.deps.Logger.Printf("protocol: unparseable response: %v", perr)
 			t.appendAssistant(llm.Assistant(resp.Text))
-			t.appendUser(llm.UserText("[protocol error: your response was not a valid action; reply with exactly one /verb]"))
+			t.appendUser(llm.UserText("[protocol error: your reply was not one valid /-verb turn. Reply with optional quoted speech lines, then exactly ONE verb like /C 512 384, /I \"text\", /X \"command\", /Q \"q\" \"a\" \"b\", /V, /T or /D — no markdown fences, no invented verbs, no unquoted arguments]"))
 			t.noAction++
 			if t.noAction >= 3 {
 				t.noAction = 0

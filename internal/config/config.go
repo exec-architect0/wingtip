@@ -1,6 +1,11 @@
-// Package config handles wingtip's two inference modes and the TOML
-// configuration file, plus the first-run wizard data model. Both modes
-// end at a llama.cpp-compatible server that enforces the GBNF grammar.
+// Package config handles wingtip's three inference modes and the TOML
+// configuration file, plus the first-run wizard data model. The
+// local-server and managed modes end at a llama.cpp-compatible server
+// that enforces the GBNF grammar (verified at startup). The api mode is
+// the opt-in fallback for standard OpenAI-compatible providers without
+// GBNF support: wingtip still parses replies strictly first, recovers
+// common formatting slips leniently, and never executes anything that
+// does not parse — but syntax reliability depends on the model.
 package config
 
 import (
@@ -17,6 +22,7 @@ type Mode string
 const (
 	ModeLocalServer Mode = "local-server" // the user's own llama.cpp-compatible server
 	ModeManaged     Mode = "managed"      // wingtip-managed llama-server
+	ModeAPI         Mode = "api"          // opt-in: any OpenAI-compatible provider (no GBNF)
 )
 
 // Config is the on-disk configuration.
@@ -193,11 +199,22 @@ func (c *Config) Validate() error {
 		if m.Repo != "" && m.Filename == "" {
 			return fmt.Errorf("managed mode needs a filename in the repo")
 		}
+	case ModeAPI:
+		if c.Inference.BaseURL == "" {
+			return fmt.Errorf("api mode needs base_url (e.g. https://api.openai.com/v1)")
+		}
+		if c.Inference.Model == "" {
+			return fmt.Errorf("api mode needs a model name (e.g. gpt-4o)")
+		}
 	default:
 		return fmt.Errorf("unknown inference mode %q", c.Inference.Mode)
 	}
 	return nil
 }
+
+// Grammared reports whether the mode is grammar-enforced on a
+// llama.cpp-compatible server (the default; the api mode is not).
+func (c *Config) Grammared() bool { return c.Inference.Mode != ModeAPI }
 
 // EffectiveContext returns the context window with defaults applied.
 func (c *Config) EffectiveContext() int {

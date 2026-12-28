@@ -101,8 +101,10 @@ type Client struct {
 	APIKey  string
 	Model   string
 	// Grammar is the GBNF text sent as the top-level "grammar" field of
-	// every action request. It is mandatory: wingtip only runs against a
-	// server that enforces it (VerifyGrammar proves that at startup).
+	// every action request. It is mandatory on llama.cpp-family
+	// servers (VerifyGrammar proves that at startup); the opt-in api
+	// mode leaves it empty, sends no grammar and relies on the
+	// strict-first, lenient-fallback client-side parsing.
 	Grammar string
 
 	// ContextWindow is the configured context size used for compaction

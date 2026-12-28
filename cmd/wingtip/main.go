@@ -62,7 +62,7 @@ func main() {
 
 func cmdInit(args []string) error {
 	fs := flag.NewFlagSet("init", flag.ExitOnError)
-	mode := fs.String("mode", "", "inference mode: local-server (your llama.cpp-compatible server) | managed (wingtip runs llama-server)")
+	mode := fs.String("mode", "", "inference mode: local-server (your llama.cpp-compatible server) | managed (wingtip runs llama-server) | api (any OpenAI-compatible provider, no GBNF: syntax depends on the model)")
 	baseURL := fs.String("base-url", "", "model endpoint base URL (local-server)")
 	apiKey := fs.String("api-key", "", "API key of an authenticated self-hosted server (local-server)")
 	model := fs.String("model", "", "model name (local-server)")
@@ -106,9 +106,13 @@ func cmdInit(args []string) error {
 		return err
 	}
 	fmt.Printf("wrote %s\nmode: %s\n", config.Path(), c.Inference.Mode)
-	if c.Inference.Mode == config.ModeManaged {
+	switch c.Inference.Mode {
+	case config.ModeManaged:
 		fmt.Println("\nNext: `wingtip llama init` downloads llama-server and the model;")
-	} else {
+	case config.ModeAPI:
+		fmt.Println("\nNote: api mode has no GBNF grammar enforcement; the /-verb syntax")
+		fmt.Println("depends on the model. For guaranteed syntax use `wingtip llama init`.")
+	default:
 		fmt.Println("\nNext: start your llama-server, then run `wingtip doctor`;")
 	}
 	fmt.Println("`wingtip` starts the agent.")
@@ -157,6 +161,9 @@ func grammarCheck(ctx context.Context) platform.Check {
 			return platform.Check{Name: "gbnf", Detail: "managed llama-server not downloaded yet", OK: false, Fix: "wingtip llama init"}
 		}
 		return platform.Check{Name: "gbnf", Detail: "managed llama-server " + llamacpp.ServerBuild() + " (verified when wingtip starts it)", OK: true}
+	}
+	if c.Inference.Mode == config.ModeAPI {
+		return platform.Check{Name: "gbnf", Detail: "api mode: " + c.Inference.BaseURL + " — grammar not enforced, /-verb syntax depends on the model", OK: true, Fix: "optional: `wingtip llama init` sets up a grammar-guaranteed server"}
 	}
 	client := &llm.Client{
 		BaseURL: c.Inference.BaseURL,
@@ -321,14 +328,25 @@ func engineFor(ctx context.Context, c config.Config) (*llm.Client, *llamacpp.Ser
 		client.BaseURL = srv.BaseURL()
 		client.Model = "local"
 		client.APIKey = ""
+	} else if c.Inference.Mode == config.ModeAPI {
+		// opt-in fallback: a standard OpenAI-compatible provider that
+		// cannot enforce GBNF. No grammar is sent; the agent parses
+		// strictly first and recovers common slips leniently, and a
+		// reply that still does not parse is rejected and fed back
+		// instead of executed.
+		client.Grammar = ""
+		fmt.Fprintf(os.Stderr, "notice: %s is used without GBNF grammar enforcement; the /-verb syntax depends on the model following the instructions (a llama.cpp server guarantees it: `wingtip llama init`)\n", c.Inference.BaseURL)
 	} else if client.BaseURL == "" {
-		return nil, nil, fmt.Errorf("no model endpoint configured; run `wingtip init --mode local-server --base-url URL` or `wingtip llama init`")
+		return nil, nil, fmt.Errorf("no model endpoint configured; run `wingtip init --mode local-server --base-url URL`, `wingtip init --mode api --base-url URL --model NAME` or `wingtip llama init`")
 	}
-	if err := client.VerifyGrammar(ctx); err != nil {
-		if server != nil {
-			server.Stop()
+	// grammar-enforced modes prove enforcement before any task runs
+	if client.Grammar != "" {
+		if err := client.VerifyGrammar(ctx); err != nil {
+			if server != nil {
+				server.Stop()
+			}
+			return nil, nil, err
 		}
-		return nil, nil, err
 	}
 	return client, server, nil
 }

@@ -5,9 +5,10 @@
 //	("speech ")* final
 //
 // where final is one /-verb or a bare speech line closed by a newline.
-// There is no lenient second parser: every action request is grammar
-// constrained on the server, so anything that does not parse is a broken
-// turn and is reported as such.
+// This parser is strict — the only reader for grammar-enforced servers
+// (anything that does not parse is a broken turn). The opt-in api mode
+// (no server-side grammar) additionally calls ParseLenient as a fallback
+// for the common formatting slips of non-grammar models.
 package protocol
 
 import (
@@ -491,4 +492,198 @@ func (m Message) Canonical() string {
 func sanitize(s string) string {
 	r := strings.NewReplacer(`"`, "'", "\n", " ", "\r", "")
 	return r.Replace(s)
+}
+
+// ParseLenient recovers the common formatting slips of models that are
+// NOT grammar-constrained on the server (api mode): it is only a
+// fallback behind the strict parser — a reply that neither parses
+// strictly nor leniently is rejected, never executed.
+//
+// Recovered forms:
+//
+//   - markdown code fences around the whole reply (```lang … ```)
+//   - speech lines without their quotes, on their own line or on the
+//     same line before the verb ("opening settings /C 512 384")
+//   - missing quotes around the /I, /K and /X argument (the rest of the
+//     line becomes the argument)
+//   - /Q with a quoted question and unquoted single-word options
+//
+// Never recovered (rejected so the model is asked again): more than one
+// action verb, invented verbs, speech-only prose with no verb at all,
+// quotes or newlines inside recovered arguments.
+func ParseLenient(raw string) (Message, error) {
+	s := strings.TrimSpace(raw)
+	// strip markdown fences: ``` optional-lang newline … ``` (optionally
+	// repeated per line — the strict grammar never emits them)
+	if strings.HasPrefix(s, "```") {
+		if i := strings.IndexByte(s, '\n'); i >= 0 {
+			s = s[i+1:]
+		} else {
+			s = strings.TrimPrefix(s, "```")
+		}
+		s = strings.TrimSpace(s)
+	}
+	if strings.HasPrefix(s, "```") {
+		if i := strings.IndexByte(s, '\n'); i >= 0 {
+			s = s[i+1:]
+		}
+		s = strings.TrimSpace(s)
+	}
+	s = strings.TrimSuffix(s, "```")
+	if i := strings.LastIndexByte(s, '\n'); i >= 0 && strings.TrimSpace(s[i:]) == "```" {
+		s = s[:i]
+	}
+	s = strings.TrimSpace(s)
+
+	// one verb line, everything before it is speech
+	verbAt := findVerb(s)
+	if verbAt < 0 {
+		// a bare quoted speech line is a legitimate final answer (the
+		// grammar closes it with a newline; a plain-text API reply may
+		// have lost it). Unquoted prose is still rejected.
+		if m, err := Parse(s); err == nil {
+			return m, nil
+		}
+		if m, err := Parse(s + "\n"); err == nil && m.Action == nil {
+			return m, nil
+		}
+		return Message{}, fmt.Errorf("no /-verb found in the reply")
+	}
+	speech := s[:verbAt]
+	action := s[verbAt:]
+
+	msg := Message{Raw: raw}
+	// speech lines may be quoted or not; they may not contain quotes
+	for _, line := range strings.Split(speech, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if i := strings.IndexByte(line, '"'); i >= 0 {
+			// a quoted line: let the strict reader keep its content
+			rest, text, ok := readSay(line + " ")
+			if !ok || strings.TrimSpace(rest) != "" {
+				return Message{}, fmt.Errorf("malformed speech line %q", clamp(line, 40))
+			}
+			line = text
+		}
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		msg.Speech = append(msg.Speech, line)
+	}
+
+	// the action line: strict first, then quote repair
+	if m, err := Parse(action); err == nil {
+		msg.Action = m.Action
+		return msg, nil
+	}
+	act, err := repairAction(action)
+	if err != nil {
+		return Message{}, err
+	}
+	msg.Action = act
+	return msg, nil
+}
+
+// findVerb returns the index of the line-start (or mid-line, after a
+// space) where the one action verb begins, or −1.
+func findVerb(s string) int {
+	verbChars := func(i int) bool {
+		return i+1 < len(s) && s[i] == '/' && isVerb2(s[i:i+2])
+	}
+	// prefer a verb at the start of a line
+	off := 0
+	for _, line := range strings.Split(s, "\n") {
+		if strings.HasPrefix(line, "/") && isVerb2(first2(line)) {
+			return off
+		}
+		off += len(line) + 1
+	}
+	// then a verb mid-line, preceded by whitespace
+	for i := 1; i < len(s); i++ {
+		if (s[i-1] == ' ' || s[i-1] == '\t') && verbChars(i) &&
+			(i+2 == len(s) || s[i+2] == ' ' || s[i+2] == '\t' || s[i+2] == '"') {
+			return i
+		}
+	}
+	if strings.HasPrefix(s, "/") {
+		return 0
+	}
+	return -1
+}
+
+func isVerb2(two string) bool {
+	switch two {
+	case "/C", "/2", "/R", "/M", "/G", "/S", "/I", "/K", "/X", "/V", "/W", "/P", "/Q", "/T", "/D":
+		return true
+	}
+	return false
+}
+
+func first2(s string) string {
+	if len(s) >= 2 {
+		return s[:2]
+	}
+	return s
+}
+
+// repairAction adds the quotes a non-grammar model forgot around the
+// /I, /K and /X arguments, and around unquoted single-word /Q options.
+func repairAction(s string) (*Action, error) {
+	s = strings.TrimSpace(s)
+	if !strings.HasPrefix(s, "/") {
+		return nil, fmt.Errorf("expected a /verb, found %q", clamp(s, 30))
+	}
+	verb := verb2(s)
+	rest := s[2:]
+	switch verb {
+	case "/I", "/K", "/X":
+		arg := strings.TrimSpace(rest)
+		if arg == "" {
+			return nil, fmt.Errorf("%s needs a quoted argument", verb)
+		}
+		if strings.ContainsAny(arg, "\"\n\r") {
+			return nil, fmt.Errorf("%s argument must be quoted and may not contain quotes", verb)
+		}
+		if act, err := Parse(verb + " \"" + arg + "\""); err == nil {
+			return act.Action, nil
+		}
+		return nil, fmt.Errorf("cannot repair %s argument %q", verb, clamp(arg, 40))
+	case "/Q":
+		// quoted question + rest: options as unquoted single words
+		f := strings.Fields(strings.TrimSpace(rest))
+		if len(f) == 0 || !strings.HasPrefix(f[0], "\"") {
+			return nil, errors.New("/Q needs a quoted question")
+		}
+		q, r, err := readArg(rest)
+		if err != nil {
+			return nil, err
+		}
+		opts := strings.Fields(strings.TrimSpace(r))
+		if len(opts) < 2 || len(opts) > 4 {
+			return nil, fmt.Errorf("/Q needs 2..4 options, got %d", len(opts))
+		}
+		for _, o := range opts {
+			if strings.ContainsAny(o, "\"\n\r") {
+				return nil, errors.New("/Q options must be single unquoted words or quoted")
+			}
+		}
+		b := verb + " \"" + q + "\""
+		for _, o := range opts {
+			b += " \"" + o + "\""
+		}
+		if act, err := Parse(b); err == nil {
+			return act.Action, nil
+		}
+		return nil, errors.New("cannot repair the /Q line")
+	default:
+		// numeric and bare verbs: the strict parser already tolerates
+		// plain spacing; anything else is a genuine protocol error
+		if m, err := Parse(s); err == nil {
+			return m.Action, nil
+		}
+		return nil, fmt.Errorf("cannot repair %q", clamp(s, 40))
+	}
 }
