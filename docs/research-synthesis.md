@@ -30,7 +30,7 @@ Skydive is a mode of the ChatGPT desktop app (macOS first; Windows rolling out a
 
 ### Speed claims for calibration
 
-"Over 10× faster than ChatGPT's previous computer use"; response latency "17× (Default) / 26× (Fastest) faster"; typical task ~2 min vs ~11 min. Real-world pace is bounded by app and website response times — the agent must *wait for the world*, which is exactly why wingtip's `@W` (watch-until-change) and settle windows matter more than raw model speed.
+"Over 10× faster than ChatGPT's previous computer use"; response latency "17× (Default) / 26× (Fastest) faster"; typical task ~2 min vs ~11 min. Real-world pace is bounded by app and website response times — the agent must *wait for the world*, which is exactly why wingtip's `/W` (watch-until-change) and settle windows matter more than raw model speed.
 
 ## 2. NVIDIA NOCA (briefly — ideas only)
 
@@ -38,7 +38,7 @@ NOCA (Apache-2.0) is a computer-use agent and CLI for desktop/browser/terminal w
 
 1. **Observation-bound actions.** NOCA ties actions to what was actually observed on the target. wingtip generalizes this into the **pre-click diff check**: before executing a click, the exact target box is re-diffed against the frame the model made its decision on; if that spot changed while the model was generating, the stale click is cancelled and the model re-looks. Clicking blind is structurally impossible.
 2. **Action transactions + reconciliation, not replay.** NOCA groups actions and reconciles state after interruption instead of replaying them. wingtip logs every executed action into context before replanning (barge-in, takeover, error) so nothing double-submits, and rebuilds the plan against the freshly observed screen.
-3. **Exact-call approvals.** NOCA's configurable tool approvals map to wingtip's `@X` shell gate: read-only allowlisted commands auto-run; destructive/privileged/unknown commands require an explicit interactive confirmation with timeout-deny.
+3. **Exact-call approvals.** NOCA's configurable tool approvals map to wingtip's `/X` shell gate: read-only allowlisted commands auto-run; destructive/privileged/unknown commands require an explicit interactive confirmation with timeout-deny.
 4. **Audit trail.** Every action is journaled with timestamps and outcomes, inspectable after the run.
 
 Discarded on purpose: the sandbox/VM isolation model (wingtip runs *with the user, on the user's own desktop*, guarded by pre-click diffs, takeover, and the shell gate — not against an isolated lab target), the HTTPS controller services, MCP servers, and the X11-only assumption.
@@ -47,12 +47,12 @@ Discarded on purpose: the sandbox/VM isolation model (wingtip runs *with the use
 
 | Finding | wingtip decision |
 | --- | --- |
-| Live-feel is the product | Two independent loops; inner loop streams one action per turn with settle windows; `@W` watches screen changes and wakes on interrupt; tooltip speech keeps the user continuously informed |
+| Live-feel is the product | Two independent loops; inner loop streams one action per turn with settle windows; `/W` watches screen changes and wakes on interrupt; tooltip speech keeps the user continuously informed |
 | User > agent, always | Hardware takeover guard (evdev, X11 fallback) pauses the inner loop on *any physical* input; two-stage barge-in (VAD → confirmed STT) aborts streams and timers |
-| Visible intent | Click-through cursor tooltip near the pointer with every model line, plus a minimal floating pill + chat; `@Q` choice cards for questions |
-| Sensitive-action review | `@X` gate (allowlist / denylist / confirm), timeout-deny; nothing elevated ever runs |
+| Visible intent | Click-through cursor tooltip near the pointer with every model line, plus a minimal floating pill + chat; `/Q` choice cards for questions |
+| Sensitive-action review | `/X` gate (allowlist / denylist / confirm), timeout-deny; nothing elevated ever runs |
 | Cloud lock-in is the weakness | Three inference modes: any cloud key, any existing local server, managed `llama-server` — same protocol either way |
-| Speed is bounded by the world | `@W` wait-until-change, settle-until-stable, screen-diff gating (no unchanged frame is ever re-sent) |
+| Speed is bounded by the world | `/W` wait-until-change, settle-until-stable, screen-diff gating (no unchanged frame is ever re-sent) |
 | Privacy | Fully local mode: frames never leave the machine; local STT/TTS; no telemetry |
 | Linux desktop fragmentation | Clean `CaptureBackend` / `InputBackend` / `OverlayBackend` / `TakeoverMonitor` / `AudioBackend` interfaces, auto-detected per session (Wayland portal, wlroots screencopy, XShm/XTest), `wingtip doctor` with exact fix commands |
 | Bloat is the other weakness | Pure Go single binary; no Electron; ~15–30 MB idle RSS; no tight pixel-poll loops; static GBNF keeps tokens (and KV cache) hot |

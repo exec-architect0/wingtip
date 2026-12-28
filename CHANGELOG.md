@@ -2,6 +2,34 @@
 
 All notable changes to wingtip are documented here. Format follows Keep a Changelog; versions are semantic.
 
+## [0.2.0] — 2026-12-28
+
+The local-first release: the protocol moved to slash verbs, the vision loop stopped wasting frames, the voice stack grew real echo cancellation and end-to-end barge-in, GNOME capture and the native chat window shipped.
+
+### Added
+- GTK4 chat window and status pill behind the `gtk` build tag: transcript, input entry, pause/resume/stop, `/Q` choice cards and `/X` command confirmations as card rows, live pill text. Bound with purego dlopen — the flavor still builds with `CGO_ENABLED=0` and falls back to the terminal chat whenever the desktop stack is missing. `chat = "auto"|"gtk"|"tui"` in the config; `wingtip doctor` reports the front end.
+- GNOME screen capture: portal ScreenCast streams (node id, geometry, `pipewire-serial`) consumed through the portal's private PipeWire socket by a libpipewire client behind the `desktop` build tag (cgo); mutter's padded buffers are honored via the VideoCrop meta, and the pure build reports the limit honestly. Wayland input uses the real stream geometry.
+- `/V` (peek): one fresh screenshot on the next turn. Together with the new zero-waste vision policy — pure speech ends the task, a `/X` turn sends zero screenshots the next turn, `/V` bypasses the diff gate exactly once — unchanged frames never reach the model.
+- Voice model downloads: `wingtip voice init` fetches sherpa-onnx's Parakeet TDT 0.6B v3 int8 (flat release layout, `--encoder/--decoder/--joiner/--tokens`) and a piper voice; piper plays raw PCM at the model's own rate, resampled onto the 16 kHz mic clock for the canceller.
+- Real echo cancellation: a frequency-domain block NLMS (512 ms, 8192 taps) fed by the TTS engine's own output tap as reference, FFT cross-correlation delay estimation (±400 ms), double-talk freeze and headphone-coherence passthrough, with a synthesized-PCM fallback when no speaker stream is readable.
+- Two-stage barge-in, end to end: voice activity holds the agent (`Hold()`, plus a hold generation counter so an interrupted turn can never act after release); confirmed speech interrupts the stream with the transcript; false alarms and every error path release the hold exactly once (per-utterance `sync.Once`).
+- Tooltip router: readable hold timers without TTS, silent replacement of routine updates while busy, urgent events (`/T` `/Q` `/D`, errors) bypass coalescing, `/D` interrupts speech; `Duck`/`Unduck` for barge-in.
+- X11: the real pointer position and screen geometry (`QueryPointer`/`Geometry`) instead of a hardcoded 1920×1080; the takeover guard ignores the input device wingtip itself creates (EVIOCGNAME).
+- Wayland uinput: real double click, right click, drags and key combos.
+
+### Changed
+- The action protocol switched from `@`-verbs to `/`-verbs (`/C /2 /R /M /G /S /I /K /X /V /W /P /Q /T /D`): speech lines are always quoted, so a `/` inside speech (paths, fractions) reads naturally and can never be read as an action.
+- The default `chat` config is `auto`: the GTK chat when the desktop stack is present, the terminal otherwise.
+
+### Fixed
+- The llama.cpp release unpacker restores SONAME symlinks (`libllama.so.1 → libllama.so.1.2.0`) and hard links the archives ship; they were silently dropped, which left the loader unable to resolve the binary's NEEDED entries ("exit status 127"). `Start` also sets `LD_LIBRARY_PATH` on the unpacked build directory.
+- A hold released between dispatch and execution can no longer let an interrupted turn act: the dispatch re-checks the hold generation after waking.
+- Ubuntu's libpipewire-0.3.pc carries `-fno-strict-overflow`, which cgo refuses; `make build-desktop` and the CI job allow it through `CGO_CFLAGS_ALLOW`.
+- llama-server release archive: the whole build is unpacked flat beside its libraries; exit 127 on launch is gone (verified in CI against the current llama.cpp release, from download through grammar probes and sampled constrained turns).
+
+### CI
+- The desktop job vets and builds all three flavors, runs the pipewire tests and a GTK smoke test against the real GTK4 under Xvfb; the real-llama job exercises downloader, launcher, GBNF probes and grammar-constrained turns against the current llama.cpp release.
+
 ## [0.1.0] — 2026-12-25
 
 First public release: the complete engine, protocol, backends, and packaging.

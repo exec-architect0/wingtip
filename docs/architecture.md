@@ -1,6 +1,6 @@
 # wingtip architecture
 
-*Version 0.1.0.*
+*Version 0.2.0.*
 
 ## The two independent loops
 
@@ -17,11 +17,11 @@
 │ INNER LOOP (task loop — runs only while a task is active)         │
 │  capture → screen-diff gate → stream LLM → parse →                │
 │  [pre-click diff check] → execute action → settle → repeat        │
-│  exits on @D, task failure, or cancel                              │
+│  exits on /D, task failure, or cancel                              │
 └──────────────────────────────────────────────────────────────────┘
 ```
 
-Both loops are goroutine groups under `context.Context`; cancellation is race-free and instant (the HTTP stream abort, `@W`/`@P` timers, and TTS all watch the same context).
+Both loops are goroutine groups under `context.Context`; cancellation is race-free and instant (the HTTP stream abort, `/W`/`/P` timers, and TTS all watch the same context).
 
 - **Action-before-settle:** after firing an action, wingtip waits a 150–300 ms settle window (or until 2 quick consecutive frames match) before the next capture — animations and page fades are not misread as failed clicks.
 - **Pre-click diff (observation-bound action):** before a click, the exact target box is re-diffed against the frame the model saw. Changed → the click is cancelled, the model is told the screen moved, and gets a fresh frame.
@@ -45,17 +45,17 @@ Frames are downsampled to a 160×100 grayscale thumbnail:
 
 ```
 cmd/wingtip          CLI entry (run, doctor, init, update, uninstall, voice)
-internal/protocol    strict @-verb parser + the embedded GBNF grammar
-internal/llm         OpenAI-compatible streaming client (vision parts, grammar, @T)
-internal/agent       outer/inner loops, anti-loop, @T/@D, @W/@P, compaction
+internal/protocol    strict /-verb parser + the embedded GBNF grammar
+internal/llm         OpenAI-compatible streaming client (vision parts, grammar, /T)
+internal/agent       outer/inner loops, anti-loop, /T /D /W /P, compaction
 internal/diff        thumbnailing, masking, thresholds, change detection
-internal/shell       @X gate: shell lexer, read-only binaries, argument policies, credential paths, runner
+internal/shell       /X gate: shell lexer, read-only binaries, argument policies, credential paths, runner
 internal/capture     CaptureBackend: x11-shm, wayland screencopy/ext-image-copy, portal
 internal/input       InputBackend: xtest, uinput, portal RemoteDesktop
 internal/overlay     OverlayBackend: X11 override-redirect tooltip, Wayland layer-shell/xdg
 internal/takeover    evdev + X11 XRecord hardware takeover monitors
 internal/voice       VAD, STT (sherpa-onnx), TTS (piper), in-app AEC, barge-in
-internal/ui          GTK chat/pill/choice-cards (build tag gtk) + TUI fallback
+internal/ui          GTK chat/pill/choice-cards (build tag gtk, purego dlopen) + TUI fallback; the speech router
 internal/bus         typed event bus connecting loops, UI, voice
 internal/platform    session/compositor/DPI detection; wingtip doctor
 internal/config      3-mode inference config + first-run wizard
@@ -101,10 +101,10 @@ Selection happens in `internal/platform` from `WAYLAND_DISPLAY` / `XDG_SESSION_T
 
 ## Threading & cancellation summary
 
-Every long operation takes a `context.Context`. The task loop uses a derived context cancelled by: `@D`, error, user stop, takeover-pause, or outer-loop interrupt. Barge-in aborts the in-flight HTTP stream via its context and cancels `@W`/`@P` timers through the same cancel chain — verified in tests (`TestBargeInAbortsStreamAndTimers`).
+Every long operation takes a `context.Context`. The task loop uses a derived context cancelled by: `/D`, error, user stop, takeover-pause, or outer-loop interrupt. Barge-in aborts the in-flight HTTP stream via its context and cancels `/W`/`/P` timers through the same cancel chain — verified in tests (`TestBargeInAbortsStreamAndTimers`).
 
 ## Self-update & packaging
 
-- Single static binary (headless flavor: `CGO_ENABLED=0`); GTK flavor links system GTK4 for the full chat window. No Python, no Node.
+- Three flavors from one code base: the default build is a single static binary (`CGO_ENABLED=0`, terminal chat); the `gtk` flavor adds the GTK4 chat window and pill by dlopening the system libraries at run time through purego — still `CGO_ENABLED=0`; the `desktop` flavor additionally links libpipewire for GNOME's portal screen capture. No Python, no Node.
 - `wingtip update`: resolve latest release → download → verify SHA256SUMS → atomically swap the running binary (write temp, chmod, rename over old, exec-restart) → keep config/data untouched.
 - `wingtip uninstall`: removes binary, `~/.config/wingtip`, `~/.local/share/wingtip`, `~/.cache/wingtip` (asks first; `--yes` to skip).

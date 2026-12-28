@@ -1,8 +1,8 @@
-# The `@X` shell gate
+# The `/X` shell gate
 
 *What runs on its own, what asks first, and how the gate decides.*
 
-`@X "command"` is wingtip's only built-in tool besides the desktop verbs. It runs a command line through `sh -c` on the local machine, behind a gate that sorts every line into one of two verdicts:
+`/X "command"` is wingtip's only built-in tool besides the desktop verbs. It runs a command line through `sh -c` on the local machine, behind a gate that sorts every line into one of two verdicts:
 
 - **Auto** — the line can only read. It runs without asking.
 - **Ask** — everything else. The user confirms in the chat window (or the terminal); no answer within two minutes is a denial. Nothing is ever run with `sudo`, and no command is ever allowed to escalate.
