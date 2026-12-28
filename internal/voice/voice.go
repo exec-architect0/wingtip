@@ -1,7 +1,8 @@
 // Package voice implements wingtip's voice stack: a pure-Go VAD gate,
 // two-stage barge-in (VAD soft-pause → STT confirms real human speech →
-// abort streams and timers), in-app NLMS acoustic echo cancellation on
-// the mic + TTS reference streams (no virtual audio devices), and
+// abort streams and timers), in-app frequency-domain
+// acoustic echo cancellation on the mic + TTS reference streams
+// (no virtual audio devices), and
 // pluggable STT/TTS engines (sherpa-onnx Parakeet + piper by default,
 // running as subprocesses so the core stays pure Go and static).
 package voice
@@ -125,93 +126,6 @@ func (r *Resampler) Process(in []int16) []int16 {
 		}
 		r.pos--
 		r.prev = cur
-	}
-	return out
-}
-
-// AEC is a block-NLMS echo canceller running on the app's own mic and
-// TTS reference streams — in-process, no virtual PipeWire/PulseAudio
-// devices, no system audio changes.
-//
-// The reference ring is fed by AddRef (TTS output, resampled to the
-// 16 kHz mic clock) or the immediate ref argument of Cancel; the filter
-// spans Order samples of echo path, which covers the speaker→mic
-// acoustic delay plus one frame of arrival skew.
-type AEC struct {
-	// Order is the adaptive filter length in samples (10 ms per 160).
-	Order int
-	// Mu is the NLMS step size (0 < Mu ≤ 2; 0.5 is a safe default).
-	Mu float64
-
-	w   []float64
-	ref []float64
-	rs  Resampler
-	mu  sync.Mutex
-}
-
-// NewAEC builds the canceller: 1600 taps = 100 ms of echo path.
-func NewAEC() *AEC { return &AEC{Order: 1600, Mu: 0.5} }
-
-// AddRef feeds TTS output at rate Hz into the reference ring. Safe for
-// concurrent use with Cancel (the mic loop and the TTS tap run on
-// different goroutines).
-func (a *AEC) AddRef(pcm []int16, rate int) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.rs.From != rate || a.rs.To != SampleRate {
-		a.rs = Resampler{From: rate, To: SampleRate}
-	}
-	a.ref = append(a.ref, i2f(a.rs.Process(pcm))...)
-	a.trim()
-}
-
-func (a *AEC) trim() {
-	if len(a.ref) > a.Order*2 {
-		a.ref = a.ref[len(a.ref)-a.Order*2:]
-	}
-}
-
-// Cancel removes the reference (TTS) signal from the mic frame and
-// adapts the filter. A non-nil ref appends it to the ring first
-// (aligned streams); nil uses what AddRef has fed so far. Returns the
-// cleaned frame.
-func (a *AEC) Cancel(ref, mic []int16) []int16 {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if a.Order <= 0 {
-		return mic
-	}
-	if len(a.w) != a.Order {
-		a.w = make([]float64, a.Order)
-	}
-	if ref != nil {
-		a.ref = append(a.ref, i2f(ref)...)
-		a.trim()
-	}
-	if len(a.ref) < a.Order {
-		// not enough history to model the path yet: pass through
-		return mic
-	}
-	out := make([]int16, len(mic))
-	for i, s := range mic {
-		n := len(a.ref)
-		// estimated echo: the newest reference samples are the echo of
-		// the recent past the filter spans
-		var est, pwr float64
-		for j := 0; j < a.Order; j++ {
-			x := a.ref[n-1-j]
-			est += a.w[j] * x
-			pwr += x * x
-		}
-		e := float64(s) - est
-		out[i] = f2i(clamp16(e))
-		// NLMS weight update toward the error (stable for 0 < Mu < 2)
-		if pwr > 1e-6 {
-			g := a.Mu / pwr
-			for j := 0; j < a.Order; j++ {
-				a.w[j] += g * e * a.ref[n-1-j]
-			}
-		}
 	}
 	return out
 }

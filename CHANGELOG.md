@@ -1,6 +1,7 @@
-# Changelog
+## [Unreleased]
 
-All notable changes to wingtip are documented here. Format follows Keep a Changelog; versions are semantic.
+### Added
+- Real echo cancellation: a partitioned-block frequency-domain NLMS (MDF, 512 ms / 8192 taps after alignment) fed by the TTS engine's own output tap as reference — still fully in-process, no virtual PipeWire/PulseAudio devices. FFT cross-correlation estimates the reference→mic lag over 0–600 ms of combined player buffering and acoustic latency and re-aligns the filter when it drifts, so speaker echo is cancelled past the 187 ms real-world mic latency (unit-tested at 200 ms and 562 ms, including a mid-run delay change). A normalized-correlation double-talk detector freezes adaptation while the user speaks (the near-end survives the cancellation, unit-tested), a coherence-gated postfilter mops up the residue a linear filter cannot model (speaker exciters, late reverb), and with headphones the mic passes through untouched.
 
 ## [0.2.0] — 2026-12-28
 
@@ -11,7 +12,7 @@ The local-first release: the protocol moved to slash verbs, the vision loop stop
 - GNOME screen capture: portal ScreenCast streams (node id, geometry, `pipewire-serial`) consumed through the portal's private PipeWire socket by a libpipewire client behind the `desktop` build tag (cgo); mutter's padded buffers are honored via the VideoCrop meta, and the pure build reports the limit honestly. Wayland input uses the real stream geometry.
 - `/V` (peek): one fresh screenshot on the next turn. Together with the new zero-waste vision policy — pure speech ends the task, a `/X` turn sends zero screenshots the next turn, `/V` bypasses the diff gate exactly once — unchanged frames never reach the model.
 - Voice model downloads: `wingtip voice init` fetches sherpa-onnx's Parakeet TDT 0.6B v3 int8 (flat release layout, `--encoder/--decoder/--joiner/--tokens`) and a piper voice; piper plays raw PCM at the model's own rate, resampled onto the 16 kHz mic clock for the canceller.
-- Real echo cancellation: a frequency-domain block NLMS (512 ms, 8192 taps) fed by the TTS engine's own output tap as reference, FFT cross-correlation delay estimation (±400 ms), double-talk freeze and headphone-coherence passthrough, with a synthesized-PCM fallback when no speaker stream is readable.
+- Echo cancellation groundwork: a 1600-tap (100 ms) time-domain NLMS fed by the TTS engine's own output tap as reference. Honest limits: it cannot cancel speaker echo past ~100 ms of combined latency, and real desktop latency is larger — the frequency-domain canceller with delay estimation lands in the next release.
 - Two-stage barge-in, end to end: voice activity holds the agent (`Hold()`, plus a hold generation counter so an interrupted turn can never act after release); confirmed speech interrupts the stream with the transcript; false alarms and every error path release the hold exactly once (per-utterance `sync.Once`).
 - Tooltip router: readable hold timers without TTS, silent replacement of routine updates while busy, urgent events (`/T` `/Q` `/D`, errors) bypass coalescing, `/D` interrupts speech; `Duck`/`Unduck` for barge-in.
 - X11: the real pointer position and screen geometry (`QueryPointer`/`Geometry`) instead of a hardcoded 1920×1080; the takeover guard ignores the input device wingtip itself creates (EVIOCGNAME).

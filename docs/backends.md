@@ -43,5 +43,5 @@ Detects and prints: session type, compositor, DPI/scale, chosen backends, portal
 
 1. **Interactive portal consent dialogs** — the first-run GNOME/KDE screen-share approval (restore-token grant) on a real desktop.
 2. **Real-compositor capture** — screencopy/ext-image-copy-capture on Sway/Hyprland/Plasma 6.1+ (CI verifies the protocol against the mock compositor; the one-time real-desktop smoke test is: `wingtip doctor` shows a capture backend, run a short task).
-3. **Real-microphone AEC** — the pure-Go NLMS canceller is unit-tested against synthesized echo; acoustic conditions vary. `wingtip doctor --voice` guidance is printed by `wingtip voice init`.
+3. **Real-microphone AEC** — the pure-Go frequency-domain canceller is unit-tested against synthesized echo paths (multipath, 200–562 ms latency, double talk, headphone passthrough); acoustic conditions vary. `wingtip doctor --voice` guidance is printed by `wingtip voice init`.
 4. **uinput device creation** — needs real `/dev/uinput`.

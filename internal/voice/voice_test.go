@@ -117,7 +117,7 @@ func TestAECAddRefResamplesToMicClock(t *testing.T) {
 	}
 	a.AddRef(tts, 22050)
 	a.mu.Lock()
-	got := len(a.ref)
+	got := len(a.ref) - a.preRoll // minus the pipeline pre-roll zeros
 	a.mu.Unlock()
 	// 480 + 100 ms resampled to 16 kHz = 480 + 1600
 	if got < 2080-1 || got > 2080+1 {
