@@ -75,6 +75,10 @@ type Actor struct {
 	// request timeout.
 	ownerCh chan *dbus.Signal
 
+	// ScreenCast availability (checked once, mu-guarded)
+	castChecked bool
+	castOK      bool
+
 	// virtual pointer position for RELATIVE motion (input-only sessions
 	// have no stream, so the core rejects every absolute coordinate:
 	// check_position requires the point to fall inside a stream). The
@@ -243,18 +247,23 @@ func (a *Actor) startSession(restore string) (uint32, error) {
 	}
 
 	// 3. ScreenCast.SelectSources on the same session (combined flow;
-	// persist_mode=2 so consent is granted once, not re-asked)
-	opts := map[string]dbus.Variant{
-		"types":        dbus.MakeVariant(uint32(1)), // monitor
-		"multiple":     dbus.MakeVariant(false),
-		"persist_mode": dbus.MakeVariant(uint32(2)),
-	}
-	if restore != "" {
-		opts["restore_token"] = dbus.MakeVariant(restore)
-	}
-	if _, err := a.requestOn(session, ifaceCast+".SelectSources", opts); err != nil {
-		// RemoteDesktop-only flows (input without capture) stay usable
-		_ = err
+	// persist_mode=2 so consent is granted once, not re-asked). Only
+	// when the portal actually exports the ScreenCast interface — a
+	// RemoteDesktop-only portal must not be poked with ScreenCast
+	// calls (a real 1.21 core segfaulted in that path).
+	if a.castAvailable() {
+		opts := map[string]dbus.Variant{
+			"types":        dbus.MakeVariant(uint32(1)), // monitor
+			"multiple":     dbus.MakeVariant(false),
+			"persist_mode": dbus.MakeVariant(uint32(2)),
+		}
+		if restore != "" {
+			opts["restore_token"] = dbus.MakeVariant(restore)
+		}
+		if _, err := a.requestOn(session, ifaceCast+".SelectSources", opts); err != nil {
+			// RemoteDesktop-only flows (input without capture) stay usable
+			_ = err
+		}
 	}
 
 	// 4. Start — returns devices (+ streams for combined sessions); the
@@ -283,6 +292,28 @@ func (a *Actor) startSession(restore string) (uint32, error) {
 	}
 	devices, _ := startRes["devices"].Value().(uint32)
 	return devices, nil
+}
+
+// castAvailable reports whether the portal exports the ScreenCast
+// interface, checked once per Actor (the interface set does not change
+// while a portal lives). A portal without ScreenCast is a legitimate
+// configuration — RemoteDesktop input plus compositor-protocol capture
+// — and must not receive ScreenCast calls.
+func (a *Actor) castAvailable() bool {
+	a.mu.Lock()
+	if a.castChecked {
+		a.mu.Unlock()
+		return a.castOK
+	}
+	a.mu.Unlock()
+	// reading the interface's version property is the availability
+	// probe libportal-style clients use
+	_, err := a.conn.Object(portalBusName, portalPath).GetProperty(ifaceCast + ".version")
+	ok := err == nil
+	a.mu.Lock()
+	a.castChecked, a.castOK = true, ok
+	a.mu.Unlock()
+	return ok
 }
 
 // StartSessionInputOnly runs the MINIMAL RemoteDesktop flow:

@@ -37,13 +37,6 @@ trap cleanup EXIT
 "$GO" build -o "$WORK/stub-backend" ./internal/portal/testdata/stub-backend/
 
 mkdir -p "$WORK/portals" "$WORK/config"
-cat > "$WORK/portals/wingtiptest.portal" <<'EOF'
-[portal]
-Name=wingtiptest
-DBusName=org.freedesktop.impl.portal.desktop.wingtiptest
-Interfaces=org.freedesktop.impl.portal.RemoteDesktop;org.freedesktop.impl.portal.ScreenCast;
-UseIn=wingtiptest
-EOF
 export XDG_DESKTOP_PORTAL_DIR="$WORK/portals"
 export XDG_CURRENT_DESKTOP=wingtiptest
 export XDG_CONFIG_HOME="$WORK/config"
@@ -52,6 +45,22 @@ run_scenario() {
   local mode=$1
   echo "=== scenario: $mode"
   rm -f "$WORK/stub.log" "$WORK/crash.marker"
+  # the .portal file must TELL THE TRUTH about what the stub exports:
+  # declaring an interface the backend does not implement makes the
+  # core export a frontend whose backend calls fail — a real 1.21
+  # core segfaults on that path (CI caught it; the older local core
+  # only logged). nosc = a genuinely RemoteDesktop-only portal.
+  INTERFACES="org.freedesktop.impl.portal.RemoteDesktop;"
+  if [ "$mode" != nosc ]; then
+    INTERFACES="org.freedesktop.impl.portal.RemoteDesktop;org.freedesktop.impl.portal.ScreenCast;"
+  fi
+  cat > "$WORK/portals/wingtiptest.portal" <<EOF
+[portal]
+Name=wingtiptest
+DBusName=org.freedesktop.impl.portal.desktop.wingtiptest
+Interfaces=$INTERFACES
+UseIn=wingtiptest
+EOF
   # the STUB reads WINGTIP_STUB_MODE/STATE from ITS environment — set
   # them before the stub process is ever started
   export WINGTIP_STUB_MODE="$mode"
