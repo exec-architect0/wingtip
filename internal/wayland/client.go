@@ -490,6 +490,16 @@ func (c *Client) HasExtCopy() bool { return c.extCopyID != 0 }
 // HasLayerShell reports wlr-layer-shell availability.
 func (c *Client) HasLayerShell() bool { return c.layerShellID != 0 }
 
+// Globals returns every interface the compositor advertised, with its
+// advertised version — the full capability picture (diagnostics and
+// the live-compositor tests use it to see exactly what a real
+// compositor offers, not what we assume it does).
+func (c *Client) Globals() []Global {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]Global(nil), c.globals...)
+}
+
 // --- SHM helpers ---------------------------------------------------------
 
 // ShmPool is a wl_shm pool backed by a memfd + mmap.

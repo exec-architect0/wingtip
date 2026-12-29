@@ -25,6 +25,8 @@ package main
 import (
 	"fmt"
 	"os"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/godbus/dbus/v5"
@@ -62,6 +64,19 @@ func markCrashed() {
 // the harness can trigger on them (and tests can assert what the
 // portal actually delivered to the backend).
 type logger struct{ f *os.File }
+
+// event logs a wire-level event with typed key/values (the harness
+// asserts exact injection coordinates from these lines).
+func (l *logger) event(event string, kv ...any) {
+	if l.f == nil {
+		return
+	}
+	line := `{"event":"` + event + `"`
+	for i := 0; i+1 < len(kv); i += 2 {
+		line += fmt.Sprintf(",%q:%v", kv[i], kv[i+1])
+	}
+	_, _ = l.f.WriteString(line + "}\n")
+}
 
 func (l *logger) record(event string, opts map[string]dbus.Variant) {
 	if l.f == nil {
@@ -132,15 +147,41 @@ func (s *rdStub) Start(handle, session dbus.ObjectPath, appID, parentWindow stri
 			"restore_token": dbus.MakeVariant("12345678-1234-1234-1234-123456789abc"),
 		}, nil
 	}
-	// combined-session Start: devices AND streams, like KDE/GNOME
+	// combined-session Start: devices AND streams. With
+	// WINGTIP_STUB_NODE_ID the stream targets a REAL node on the real
+	// pipewire daemon (an SPA videotestsrc the harness starts): the
+	// portal core grants that node's permissions in
+	// OpenPipeWireRemote, and the client's cgo pipewire capture
+	// receives REAL frames — the exact software path a desktop uses.
+	node := uint32(1)
+	serial := uint64(42)
+	w, h := 800, 600
+	if v := os.Getenv("WINGTIP_STUB_NODE_ID"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			node = uint32(n)
+		}
+		serial = 0 // target by node id: the harness source has no serial
+		w, h = 640, 480
+	}
+	if s := os.Getenv("WINGTIP_STUB_STREAM_SIZE"); s != "" {
+		if sw, sh, found := strings.Cut(s, "x"); found {
+			if a, e1 := strconv.Atoi(sw); e1 == nil {
+				if b, e2 := strconv.Atoi(sh); e2 == nil {
+					w, h = a, b
+				}
+			}
+		}
+	}
 	stream := streamEntry{
-		Node: 1,
+		Node: node,
 		Props: map[string]dbus.Variant{
-			"position":        dbus.MakeVariant(xy{0, 0}),
-			"size":            dbus.MakeVariant(xy{800, 600}),
-			"source_type":     dbus.MakeVariant(uint32(1)), // monitor
-			"pipewire-serial": dbus.MakeVariant(uint64(42)),
+			"position":    dbus.MakeVariant(xy{0, 0}),
+			"size":        dbus.MakeVariant(xy{int32(w), int32(h)}),
+			"source_type": dbus.MakeVariant(uint32(1)), // monitor
 		},
+	}
+	if serial > 0 {
+		stream.Props["pipewire-serial"] = dbus.MakeVariant(serial)
 	}
 	return 0, map[string]dbus.Variant{
 		"devices":       dbus.MakeVariant(uint32(7)), // keyboard|pointer|touchscreen
@@ -149,22 +190,26 @@ func (s *rdStub) Start(handle, session dbus.ObjectPath, appID, parentWindow stri
 	}, nil
 }
 
-func (s *rdStub) NotifyPointerMotion(session dbus.ObjectPath, opts map[string]dbus.Variant, dx, dy float64) *dbus.Error {
+func (s *rdStub) NotifyPointerMotionAbsolute(session dbus.ObjectPath, opts map[string]dbus.Variant, stream uint32, x, y float64) *dbus.Error {
+	s.log.event("notify_motion_absolute", "stream", stream, "x", x, "y", y)
 	return nil
 }
-func (s *rdStub) NotifyPointerMotionAbsolute(session dbus.ObjectPath, opts map[string]dbus.Variant, stream uint32, x, y float64) *dbus.Error {
+func (s *rdStub) NotifyPointerMotion(session dbus.ObjectPath, opts map[string]dbus.Variant, dx, dy float64) *dbus.Error {
+	s.log.event("notify_motion_relative", "dx", dx, "dy", dy)
 	return nil
 }
 func (s *rdStub) NotifyPointerButton(session dbus.ObjectPath, opts map[string]dbus.Variant, button int32, state uint32) *dbus.Error {
+	s.log.event("notify_button", "button", button, "state", state)
+	return nil
+}
+func (s *rdStub) NotifyKeyboardKeycode(session dbus.ObjectPath, opts map[string]dbus.Variant, keycode int32, state uint32) *dbus.Error {
+	s.log.event("notify_keycode", "keycode", keycode, "state", state)
 	return nil
 }
 func (s *rdStub) NotifyPointerAxis(session dbus.ObjectPath, opts map[string]dbus.Variant, dx, dy float64) *dbus.Error {
 	return nil
 }
 func (s *rdStub) NotifyPointerAxisDiscrete(session dbus.ObjectPath, opts map[string]dbus.Variant, axis uint32, steps int32) *dbus.Error {
-	return nil
-}
-func (s *rdStub) NotifyKeyboardKeycode(session dbus.ObjectPath, opts map[string]dbus.Variant, keycode int32, state uint32) *dbus.Error {
 	return nil
 }
 func (s *rdStub) NotifyKeyboardKeysym(session dbus.ObjectPath, opts map[string]dbus.Variant, keysym int32, state uint32) *dbus.Error {

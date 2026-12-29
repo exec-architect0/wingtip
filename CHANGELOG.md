@@ -1,3 +1,18 @@
+## [0.2.9] — 2026-12-29
+
+The full-stack release. For the first time, wingtip's ENTIRE Wayland path runs start to finish in CI against real KDE/FreeDesktop software: real kwin (Plasma 6.3.6, --virtual), a real pipewire daemon with a real SPA video source, real wireplumber as session manager, the real xdg-desktop-portal core, and the real wingtip binary executing a task through its terminal chat — every startup stage asserted, input coordinates verified on the portal wire, and the cgo PipeWire capture client receiving REAL video frames. The cgo capture path had never executed in any test before; running it for the first time found four real bugs, all fixed here.
+
+### Fixed — portal capture (found by the full-stack run, all real on Plasma)
+- **The node-id target used a property modern servers ignore.** Pre-v6 portals give only a node id; it was passed as TARGET_OBJECT (which matches by name/serial, never an id) — the link was never created and the stream sat suspended with zero frames forever. The id now goes through pw_stream_connect's target argument, the canonical form.
+- **The client sent no format filter.** Portals that only enumerate formats (rather than fixing one, as kwin does) left the negotiation with no driver to complete it: suspended forever, silently. wingtip now sends its raw-video EnumFormat (BGRx/RGBx/BGRA/RGBA/RGB/BGR) on connect.
+- **24-bit RGB/BGR frames are captured.** Sources offering plain RGB (X11-backed portals, SPA test sources) were refused as "unsupported pixel format"; the capture now handles 3-byte pixels end to end (the format constants were also corrected against spa_video_format — RGB is 15, not 3).
+- **The buffer-negotiation pod no longer uses CHOICE macros**: SPA_POD_CHOICE_RANGE_Int/CHOICE_FLAGS segfault inside the pod builder of current SPA builds (reproduced in pure C, isolated by bisection); plain SPA_POD_Int values negotiate identically and are what the end-to-end run now proves good.
+
+### Added — the full-stack harness
+- scripts/run-full-stack-e2e.sh + internal/e2ewayland: phase A asserts REAL frames (non-uniform video data), a second capture, the layer-shell overlay on real kwin, and exact input coordinates/keycodes on the portal wire; phase B runs the real binary (config → GBNF verify → consent → capture connect → tooltip → chat) and drives a scripted grammar-strict task to completion, printing the full transcript and the backend wire log.
+- A new CI job installs kwin-wayland, pipewire, wireplumber, xdg-desktop-portal and libpipewire-0.3-dev from apt and runs the whole thing on every push.
+- llmtest.NewOn: the scripted model server can bind a fixed address (the standalone mock-model binary behind phase B).
+
 ## [0.2.8] — 2026-12-29
 
 The kwin release. After the consent flow finally worked on a real Plasma desktop, wingtip froze one call later: `wayland.NewOverlay` waited forever for kwin's first layer-surface configure. This release reproduces that freeze on real Plasma in this repo's test environment, proves the root cause, fixes it — and puts a real KDE kwin into CI permanently, so "works in tests, breaks on my Plasma" stops being possible for this class.

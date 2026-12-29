@@ -153,6 +153,28 @@ jobs:
               go test -count=1 -v -run TestLive ./internal/wayland/
           '
 
+  e2e-full-stack:
+    name: FULL-STACK on real Plasma (kwin + pipewire + wireplumber + portal + binary)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with: { go-version: '1.27' }
+      # THE complete run: the real wingtip binary, start to finish,
+      # against real KDE/FreeDesktop software — the cgo PipeWire
+      # capture client, the portal consent flow, layer-shell overlay on
+      # kwin, input injection on the portal wire, and a task driven
+      # through the terminal chat. Every component from apt; nothing
+      # stand-in. This is the job that would have caught every capture
+      # bug shipped before v0.2.9 (wrong NODE_TARGET key, missing
+      # format filter, 24-bit refusal, CHOICE-pod crashes).
+      - name: install the real Plasma stack
+        run: sudo apt-get update && sudo apt-get install -y \
+          kwin-wayland pipewire wireplumber xdg-desktop-portal dbus \
+          libpipewire-0.3-dev pkg-config
+      - name: full-stack run (phase A assertions + phase B binary)
+        run: dbus-run-session -- scripts/run-full-stack-e2e.sh
+
   e2e-real-portal:
     name: portal flow against the REAL xdg-desktop-portal
     runs-on: ubuntu-latest
