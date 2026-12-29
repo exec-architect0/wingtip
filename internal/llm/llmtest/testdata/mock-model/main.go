@@ -31,6 +31,19 @@ func scripts(scenario string) []llmtest.Script {
 			{Text: "\"voice run: typing the requested text\" /I \"hello e2e\"\n"},
 			{Text: "\"voice run complete: every step of your task is finished\" /D\n"},
 		}
+	case "compact":
+		// the auto-compaction run: turn 1 pushes the estimate past 80%
+		// of the small configured window, so the agent fires the
+		// context-compaction pass between turns — the second script is
+		// consumed by THAT free-text request (no grammar; a valid
+		// four-label summary), and the task then continues on the
+		// compacted transcript to completion.
+		return []llmtest.Script{
+			{Text: "\"compact run: clicking\" /C 250 250\n"},
+			{Text: "GOAL: click the square, then type hello e2e, then finish\nDONE: /C 250 250 executed\nSTATE: the desktop is visible\nOPEN: type the text, then end with /D\n"},
+			{Text: "\"compact run: continuing after the context summary\" /I \"hello e2e\"\n"},
+			{Text: "\"compact run complete\" /D\n"},
+		}
 	default: // fullstack
 		return []llmtest.Script{
 			{Text: "\"full stack: clicking\" /C 250 250\n"},

@@ -1,3 +1,17 @@
+## [0.2.11] — 2026-12-29
+
+The context release. Two things: the system prompt got a review pass (four traps for small local models, all fixed), and the auto-compaction mechanism — which existed but had never once executed in any test — now runs for real in the e2e harness and CI, on a task whose context genuinely fills up.
+
+### Fixed — the system prompt, after review
+- **The markdown-fence "invalid" example was a valid turn.** The invalid-replies list showed a bare `/C 512 384` with no backticks (they cannot live inside the Go raw string that holds the prompt), so the list literally forbade a correct reply. It now shows the actually-fenced form — ```/C 512 384``` — via string concatenation.
+- **The `/V` example carried a parenthetical** (`(after a /X turn:)`) that weak models in api mode would echo into their replies. Dropped; the vision-loop bullets already explain when to send /V.
+- **`/S` and `/K` had no semantics documented.** The prompt now states the scroll sign convention (positive dy scrolls down, ~100 per wheel click — verified against both the X11 and portal implementations) and gives /K examples with the named-key list (`/K "ctrl+l"`, `/K "Return"`, enter esc tab space backspace delete home end pageup pagedown arrows f1..f35 — the actual keysym table).
+- **Bare speech vs `/D` disambiguated**: bare speech is a plain final answer; `"summary" /D` ends an executed task and cuts off any speech still playing (which is what the code does — /D routes through the interrupting completion speak).
+
+### Fixed — auto-compaction (existed since v0.2.3; first real execution now)
+- **The e2e mock rejected the compaction reply.** `Strict` validated every scripted reply as a grammar turn — including replies to free-text requests (the @T reasoning pass, compaction), which the mock 500'd. The check now applies only to grammar-constrained requests, matching the mock's own documentation: a real grammar server cannot produce anything else, and free-text requests legitimately get plain text.
+- **The harness gained a `compact` mode** (`scripts/run-full-stack-e2e.sh compact`): the binary runs with `context_window = 1500` (each screenshot estimates ~1200 tokens), so the context genuinely fills mid-task. Asserted end to end: the compaction pass fires (agent log), the free-text summarize request reaches the model, the four-label `[CONTEXT SUMMARY]` replaces the history for later turns (model request log), and the task runs to completion on the compacted transcript — click, typing, done, on the real Plasma/portal stack. A new CI step runs it on every push.
+
 ## [0.2.10] — 2026-12-29
 
 The voice release. After v0.2.9 got wingtip all the way to a working session on real Plasma, the next real-world report was: consent ✓, capture ✓, tooltip ✓, chat open ✓, `mic>` transcripts appear when you speak — and then nothing. The entire voice loop had never executed in any test. It does now, end to end, against real software: a pipewire loopback node as the virtual microphone, the harness speaking a task out loud with piper (the same engine wingtip speaks with), wingtip's production pw-record capturing it, the real VAD → AEC → barge-in chain, the real sherpa-onnx Parakeet model transcribing it, the transcript becoming the task, the agent executing it on the real Plasma/portal stack, and the model's replies spoken back through the same loopback — where the AEC must cancel wingtip's own voice or the run fails. The first execution of that loop found real bugs; all are fixed and pinned by the new CI job.

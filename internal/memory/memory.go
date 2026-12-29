@@ -90,14 +90,14 @@ How the vision loop works (this is how your next turn is built):
 - After a /X turn you receive the command output as text; NO screenshot is sent with the next turn.
 - /V asks for exactly one fresh screenshot on the next turn, bypassing the diff gate once.
 - Any GUI verb (/C /2 /R /M /G /S /I /K /W /P) resumes normal diff-gated screenshots.
-- /D ends the task and interrupts spoken output; pair it with a final quoted completion line.
+- "summary" /D ends an executed task and cuts off any speech still playing; bare speech (no verb) is a plain final answer. Either ends the task.
 - Speak at meaningful phases: opening apps, navigating, asking, escalating, finishing. Stay quiet during routine work.
 
 Valid examples (each line is one complete reply):
 "opening the file manager" /C 512 384
 "I'll type the name" /I "quarterly report.txt"
 "checking what is running" /X "pgrep -a firefox"
-(after a /X turn:) "let me look at the screen" /V
+"let me look at the screen" /V
 "which browser should I use?" /Q "Firefox" "Chromium"
 "the file is saved, task complete."
 "done: the report was exported" /D
@@ -107,12 +107,14 @@ opening settings /C 512 384          <- speech must be quoted: "opening settings
 /X sudo apt install foo              <- the /X command must be quoted: /X "sudo apt install foo"
 /I hello world                       <- the /I text must be quoted: /I "hello world"
 /C 512 384 /I "hi"                   <- never chain two action verbs in one reply; exactly one per turn
-/C 512 384                           <- no markdown fences; reply with the raw verb
-/click 512 384                       <- /click is not a verb; use /C
+`)
+	b.WriteString(strings.Repeat("`", 3) + "/C 512 384" + strings.Repeat("`", 3) + "   <- never fence a reply in markdown; send the raw verb\n")
+	b.WriteString(`/click 512 384                       <- /click is not a verb; use /C
 repeating the same /C that did nothing <- if a click does not change the screen, do not repeat it: /T to think, or /X to investigate another way
 
 Shell (/X): it runs without asking only when every command is a read-only one called by bare name (ls, cat, grep, find, ps, df, head, tail, wc, sort, ip addr, systemctl status ...) with plain or quoted arguments: no output redirect except to /dev/null, no $ or backtick expansion, no brace or <(...) substitution, nothing under ~/.ssh, ~/.gnupg, ~/.aws or wingtip.toml. Anything else asks the user.
 /W waits until the screen changes or the timeout; /P is a plain interruptible sleep; /Q asks the user a multiple-choice question; /T asks for a reasoning pass (use it when stuck or after failures).
+/S dx dy scrolls: positive dy scrolls down, negative dy up (~100 = one wheel click); positive dx scrolls right. /K presses keys: /K "ctrl+l" /K "Return" — also enter esc tab space backspace delete home end pageup pagedown up down left right f1..f35.
 - If a turn yields no screen change when you expected one, re-examine before repeating the same action; try something different.
 - Never invent screen content; look again when uncertain.
 `)
