@@ -1,3 +1,20 @@
+## [0.2.7] — 2026-12-29
+
+The freeze release. A real Plasma desktop: the consent dialog appears, wingtip goes silent on a blank prompt, no window, no terminal chat, and Ctrl+C does nothing. One unbounded call explained all three symptoms — and the honest answer to "why does testing never catch this" is written into the fixes: this path had never executed in any test environment, nothing bounded it, and nothing logged it. Now all three are structural impossibilities.
+
+### Fixed — the silent freeze
+- **The PipeWire handover is bounded and cancellable.** `OpenPipeWireRemote` was a plain D-Bus call with no deadline; xdg-desktop-portal-kde intermittently never answers it after consent (its own PipeWire handshake stalls). It now runs under a 15-second deadline AND the run context, and the failure tells the user exactly what to do: restart the portal services, with the command printed. The in-flight call is abandoned cleanly; the session stays valid.
+- **Ctrl+C always terminates wingtip — guaranteed.** SIGINT cancels the run context, but nothing between the consent dialog and the chat front end ever selected on it, so a wedged backend left the process unkillable short of SIGKILL. An exit watchdog now arms at startup: on interrupt it begins shutdown, and if a backend is still stuck after three seconds it forces the exit and says why. Three unit tests pin the guarantee (forces after grace, silent on clean shutdown, silent without interrupt).
+- **Startup is never silent again.** One stderr line per stage — config loaded, consent granted, capture protocol selected, PipeWire connecting, stream connected, tooltip ready, chat front end opening. A future hang names the stage it froze at, on any machine, in any bug report.
+
+### Fixed — testing (the deeper regressions this round exposed)
+- The in-process mock portal never answered `org.freedesktop.DBus.Properties`, so every `Connect()` burned its full 5-second interface-readiness window — 30 seconds of suite time that also masked slow-connect regressions. The mock is now protocol-faithful (Properties answered like a real core); the suite is back to half a second.
+- The hanging-backend test leaked its bus-name ownership into the next test (its delayed error reply poisoned the streams test); it now restores a clean portal and its late reply is an error, never a bogus fd.
+
+### Added — sustainable coverage for the freeze class
+- `TestOpenPipeWireRemoteBoundedOnHangingBackend`: a portal that never answers the PipeWire handover (the exact KDE stall) must fail within the deadline with the staged, actionable message — always-run, in CI on every push.
+- The exit-watchdog tests; staged startup logging as the standing observability contract.
+
 ## [0.2.6] — 2026-12-29
 
 The partial-grant release. A real KDE desktop reported: consent dialog appeared, input was granted — and wingtip died at capture with no ScreenCast stream. Three of this release's four client bugs were in the combined-session consent flow itself, and every one of them was found by extending the real-portal matrix with the exact reported scenario.
