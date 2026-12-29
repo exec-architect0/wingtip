@@ -280,6 +280,25 @@ func (c *Client) bind(g Global, want uint32) (uint32, error) {
 	return id, nil
 }
 
+// bindAt binds global g as the ALREADY-CREATED object id with its event
+// handler ALREADY REGISTERED. Compositors may emit events spontaneously
+// the instant an object is bound — wl_output sends geometry/mode/scale
+// on bind — and a handler installed after the bind request is on the
+// wire races the compositor's first event: the RunLoop dispatches it
+// before Register runs and silently drops it (events for unregistered
+// ids are ignored). On fast machines that race fired sporadically and
+// a client connected without ever learning its output size — the
+// "second connection saw no output mode" flake that hit two
+// consecutive release tag runs.
+func (c *Client) bindAt(g Global, want uint32, id uint32, iface string, h ObjectHandler) error {
+	ver := g.Version
+	if ver > want {
+		ver = want
+	}
+	c.conn.Register(id, iface, h)
+	return c.conn.Request(c.regID, registryBind, g.Name, g.Interface, int32(ver), ObjectRef(id))
+}
+
 func (c *Client) find(iface string) (Global, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -344,14 +363,15 @@ func (c *Client) bindCore() error {
 	}
 	c.mu.Unlock()
 	for _, g := range outputs {
-		id, err := c.bind(g, 2)
-		if err != nil {
-			return err
-		}
+		id := c.conn.NewID()
 		c.outputIDs = append(c.outputIDs, id)
 		c.outputs = append(c.outputs, outputInfo{scale: 1})
 		idx := len(c.outputs) - 1
-		c.conn.Register(id, "wl_output", func(opcode uint16, r *Reader, _ []*os.File) {
+		// the handler is registered BEFORE the bind request is sent:
+		// wl_output emits geometry/mode/scale spontaneously on bind,
+		// and an event dispatched ahead of Register would be silently
+		// dropped — the client would never learn its output size
+		if err := c.bindAt(g, 2, id, "wl_output", func(opcode uint16, r *Reader, _ []*os.File) {
 			switch opcode {
 			case outputEvMode:
 				flags := r.Uint32()
@@ -371,7 +391,9 @@ func (c *Client) bindCore() error {
 				c.outputs[idx].scale = s
 				c.mu.Unlock()
 			}
-		})
+		}); err != nil {
+			return err
+		}
 	}
 	// optional protocols
 	if g, ok := c.find("zwlr_screencopy_manager_v1"); ok {
