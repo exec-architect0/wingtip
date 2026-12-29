@@ -169,9 +169,9 @@ jobs:
       # bug shipped before v0.2.9 (wrong NODE_TARGET key, missing
       # format filter, 24-bit refusal, CHOICE-pod crashes).
       - name: install the real Plasma stack
-        run: sudo apt-get update && sudo apt-get install -y \
-          kwin-wayland pipewire wireplumber xdg-desktop-portal dbus \
-          libpipewire-0.3-dev pkg-config
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y kwin-wayland pipewire wireplumber xdg-desktop-portal dbus libpipewire-0.3-dev pkg-config
       - name: full-stack run (phase A assertions + phase B binary)
         run: dbus-run-session -- scripts/run-full-stack-e2e.sh
 

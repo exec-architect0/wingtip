@@ -38,30 +38,6 @@ func supportedFormat(f uint32) bool {
 	return false
 }
 
-// pack24ToRGBA converts a packed 24-bit RGB/BGR frame (3 bytes per
-// pixel, stride-padded rows) into an RGBA image — the format X11-backed
-// portals and SPA video sources negotiate.
-func pack24ToRGBA(pix []byte, w, h, stride int, bgr bool) *image.RGBA {
-	img := image.NewRGBA(image.Rect(0, 0, w, h))
-	for row := 0; row < h; row++ {
-		src := row * stride
-		dst := row * img.Stride
-		if src+3*w > len(pix) {
-			break
-		}
-		for col := 0; col < w; col++ {
-			s := src + col*3
-			r, g, b := pix[s], pix[s+1], pix[s+2]
-			if bgr {
-				r, g, b = pix[s+2], pix[s+1], pix[s]
-			}
-			img.Pix[dst], img.Pix[dst+1], img.Pix[dst+2], img.Pix[dst+3] = r, g, b, 0xff
-			dst += 4
-		}
-	}
-	return img
-}
-
 // pack32ToRGBA converts one packed 32-bit frame (any of RGBx/BGRx/
 // RGBA/BGRA) into an RGBA image. bgr reports the byte order: BGRx/BGRA
 // store blue first, RGBx/RGBA red first. alpha carries the source
