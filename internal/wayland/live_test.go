@@ -136,3 +136,19 @@ func TestLiveOverlay(t *testing.T) {
 	}
 	t.Log("layer-shell overlay works against the real compositor")
 }
+
+// TestLiveGlobalsDump prints every global a REAL compositor advertises
+// — the ground truth the capability decisions are made against.
+func TestLiveGlobalsDump(t *testing.T) {
+	if os.Getenv("WINGTIP_TEST_LIVE_WAYLAND") == "" {
+		t.Skip("set WINGTIP_TEST_LIVE_WAYLAND=1 with a live WAYLAND_DISPLAY to run")
+	}
+	c, err := ConnectClient("")
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	defer c.Close()
+	for _, g := range c.Globals() {
+		t.Logf("global: %-50s v%d", g.Interface, g.Version)
+	}
+}

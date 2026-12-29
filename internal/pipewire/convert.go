@@ -24,13 +24,15 @@ const (
 	spaVideoBGRx    = 8
 	spaVideoRGBA    = 11
 	spaVideoBGRA    = 12
+	spaVideoRGB     = 15
+	spaVideoBGR     = 16
 )
 
 // supportedFormat reports whether the negotiated video format is one
 // this package can convert.
 func supportedFormat(f uint32) bool {
 	switch f {
-	case spaVideoRGBx, spaVideoBGRx, spaVideoRGBA, spaVideoBGRA:
+	case spaVideoRGBx, spaVideoBGRx, spaVideoRGBA, spaVideoBGRA, spaVideoRGB, spaVideoBGR:
 		return true
 	}
 	return false

@@ -93,6 +93,14 @@ package pipewire
 //		c->format = raw->format;
 //		c->bpp = 4;
 //		break;
+//	case SPA_VIDEO_FORMAT_RGB:
+//	case SPA_VIDEO_FORMAT_BGR:
+//		// 24-bit packed RGB: what X11-backed portals (and SPA test
+//		// sources) offer — refusing it once meant "no intersection
+//		// with the source's formats" and a silent zero-frame stream
+//		c->format = raw->format;
+//		c->bpp = 3;
+//		break;
 //	default:
 //		if (c->state >= 0)
 //			c->state = -1;
@@ -107,13 +115,16 @@ package pipewire
 //	uint8_t pod_buf[1024];
 //	struct spa_pod_builder b = SPA_POD_BUILDER_INIT(pod_buf, sizeof(pod_buf));
 //	const struct spa_pod *params[1];
+//	// plain Int pods: the CHOICE_RANGE_Int/CHOICE_FLAGS vararg macros
+//	// segfault inside this SPA build's pod builder (reproduced in pure
+//	// C); a plain value negotiates identically — the source takes it
+//	// as a fixed count/type
 //	params[0] = spa_pod_builder_add_object(&b,
 //			SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
-//			SPA_PARAM_BUFFERS_buffers,
-//				SPA_POD_CHOICE_RANGE_Int(8, 2, 32),
+//			SPA_PARAM_BUFFERS_buffers, SPA_POD_Int(8),
 //			SPA_PARAM_BUFFERS_dataType,
-//				SPA_POD_CHOICE_FLAGS((1 << SPA_DATA_MemPtr) |
-//						     (1 << SPA_DATA_MemFd)));
+//				SPA_POD_Int((1 << SPA_DATA_MemPtr) |
+//					    (1 << SPA_DATA_MemFd)));
 //	pw_stream_update_params(c->stream, params, 1);
 // }
 //
@@ -215,12 +226,17 @@ package pipewire
 //		snprintf(err, errlen, "pipewire: out of memory");
 //		goto fail;
 //	}
-//	// target the portal's stream: the serial survives node id reuse
+//	// Target the portal's stream. The SERIAL path uses TARGET_OBJECT
+//	// (matches by object.serial — portal v6+). The NODE-ID path passes
+//	// the id as pw_stream_connect's target argument: the deprecated
+//	// node.target property is ignored by modern servers, and
+//	// TARGET_OBJECT matches by NAME or serial, never a numeric id — a
+//	// pre-v6 portal (only node ids) once produced an autoconnect with
+//	// no target: the link was never created and the stream sat
+//	// suspended with zero frames forever.
 //	if (use_serial && serial > 0)
 //		pw_properties_setf(props, PW_KEY_TARGET_OBJECT, "%llu",
 //				(unsigned long long)serial);
-//	else
-//		pw_properties_setf(props, PW_KEY_TARGET_OBJECT, "%u", node);
 //
 //	c->stream = pw_stream_new(c->core, "wingtip", props);
 //	if (c->stream == NULL) {
@@ -231,9 +247,30 @@ package pipewire
 //	// pw_stream_new_simple would bind to the context's default core;
 //	// the portal remote lives on the fd-connected one
 //	pw_stream_add_listener(c->stream, &c->stream_listener, &stream_events, c);
-//	if (pw_stream_connect(c->stream, PW_DIRECTION_INPUT, PW_ID_ANY,
+//	// Send OUR format filter on connect. Real portal backends fix a
+//	// format themselves, but the protocol equally allows sources that
+//	// only ENUMERATE formats — with no filter from either side the
+//	// negotiation never completes and the stream sits suspended with
+//	// zero frames forever. A raw-video EnumFormat (the four packings
+//	// the converter handles, any size) completes the handshake either
+//	// way.
+//	uint8_t pod_buf[1024];
+//	struct spa_pod_builder pb = SPA_POD_BUILDER_INIT(pod_buf, sizeof(pod_buf));
+//	struct spa_pod *fmt_pod = spa_pod_builder_add_object(&pb,
+//			SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat,
+//			SPA_FORMAT_mediaType,    SPA_POD_Id(SPA_MEDIA_TYPE_video),
+//			SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
+//			SPA_FORMAT_VIDEO_format, SPA_POD_CHOICE_ENUM_Id(7,
+//					SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRx,
+//					SPA_VIDEO_FORMAT_RGBx, SPA_VIDEO_FORMAT_BGRA,
+//					SPA_VIDEO_FORMAT_RGBA, SPA_VIDEO_FORMAT_RGB,
+//					SPA_VIDEO_FORMAT_BGR),
+//			0);
+//	const struct spa_pod *connect_params[1] = { fmt_pod };
+//	if (pw_stream_connect(c->stream, PW_DIRECTION_INPUT,
+//			use_serial ? PW_ID_ANY : node,
 //			PW_STREAM_FLAG_AUTOCONNECT |
-//			PW_STREAM_FLAG_MAP_BUFFERS, NULL, 0) < 0) {
+//			PW_STREAM_FLAG_MAP_BUFFERS, connect_params, 1) < 0) {
 //		pw_thread_loop_unlock(c->loop);
 //		snprintf(err, errlen, "pipewire: cannot connect stream");
 //		goto fail;
@@ -455,6 +492,8 @@ func (cap *Capture) frame() (*agent.Frame, error) {
 		img = pack32ToRGBA(cap.buf, cap.w, cap.h, cap.stride, true, cap.format == spaVideoBGRA)
 	case spaVideoRGBx, spaVideoRGBA:
 		img = pack32ToRGBA(cap.buf, cap.w, cap.h, cap.stride, false, cap.format == spaVideoRGBA)
+	case spaVideoRGB, spaVideoBGR:
+		img = pack24ToRGBA(cap.buf, cap.w, cap.h, cap.stride, cap.format == spaVideoBGR)
 	}
 	return &agent.Frame{Image: img, W: cap.w, H: cap.h, When: time.Now()}, nil
 }
@@ -477,4 +516,28 @@ func (cap *Capture) Close() {
 		C.pw_capture_free(cap.c)
 		cap.c = nil
 	})
+}
+
+// pack24ToRGBA converts a packed 24-bit RGB/BGR frame (3 bytes per
+// pixel, stride-padded rows) into an RGBA image — the format X11-backed
+// portals and SPA video sources negotiate.
+func pack24ToRGBA(pix []byte, w, h, stride int, bgr bool) *image.RGBA {
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for row := 0; row < h; row++ {
+		src := row * stride
+		dst := row * img.Stride
+		if src+3*w > len(pix) {
+			break
+		}
+		for col := 0; col < w; col++ {
+			s := src + col*3
+			r, g, b := pix[s], pix[s+1], pix[s+2]
+			if bgr {
+				r, g, b = pix[s+2], pix[s+1], pix[s]
+			}
+			img.Pix[dst], img.Pix[dst+1], img.Pix[dst+2], img.Pix[dst+3] = r, g, b, 0xff
+			dst += 4
+		}
+	}
+	return img
 }

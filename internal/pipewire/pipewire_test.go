@@ -64,9 +64,17 @@ func TestSupportedFormats(t *testing.T) {
 			t.Fatalf("format %d must be supported", f)
 		}
 	}
-	for _, f := range []uint32{spaVideoUnknown, 1, 2, 3, 15, 16} {
+	// 24-bit RGB (15) and BGR (16) ARE supported since the full-stack
+	// run proved X11-backed portals offer them; YUV and unknown are not
+	for _, f := range []uint32{spaVideoUnknown, 1, 2, 3, 4, 5} {
 		if supportedFormat(f) {
 			t.Fatalf("format %d must not be supported", f)
 		}
 	}
+	for _, f := range []uint32{spaVideoRGB, spaVideoBGR} {
+		if !supportedFormat(f) {
+			t.Fatalf("24-bit format %d must be supported", f)
+		}
+	}
+
 }

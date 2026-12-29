@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -90,53 +91,75 @@ type Server struct {
 func New(scripts ...Script) *Server {
 	s := &Server{scripts: scripts}
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(r.Body)
-		rec := decode(body)
-		s.mu.Lock()
-		s.requests = append(s.requests, rec)
-		script := Script{}
-		switch {
-		case rec.Grammar != "" && s.RejectGrammar != 0:
-			script.Status = s.RejectGrammar
-			script.Body = `{"error":{"message":"this server has no grammar support"}}`
-		case rec.Grammar == CanaryGrammar && !s.Grammarless:
-			script.Text = "WINGTIP-GBNF-OK" // the grammar forces this
-		case rec.Grammar != "" && s.BadGrammarStatus != 0:
-			script.Status = s.BadGrammarStatus
-			script.Body = `{"error":{"message":"grammar parse error"}}`
-		case rec.Grammar != "" && rec.MaxTokens == 1:
-			// wingtip's grammar-acceptance probe: the grammar compiled
-			// and one token is enough (no script consumed)
-		default:
-			s.callCount++
-			idx := s.callCount - 1
-			if len(s.scripts) > 0 {
-				if idx < len(s.scripts) {
-					script = s.scripts[idx]
-				} else {
-					script = s.scripts[len(s.scripts)-1]
-				}
-			}
-			if s.Strict && script.Status == 0 && !s.Grammarless {
-				if _, err := protocol.Parse(script.Text); err != nil {
-					s.mu.Unlock()
-					http.Error(w, "scripted reply is not a turn the wingtip grammar allows: "+err.Error(), http.StatusInternalServerError)
-					return
-				}
-			}
-		}
-		s.mu.Unlock()
-		if script.Status != 0 {
-			w.WriteHeader(script.Status)
-			fmt.Fprint(w, script.Body)
-			return
-		}
-		w.Header().Set("Content-Type", "text/event-stream")
-		streamOut(w, script)
-	})
+	mux.HandleFunc("POST /v1/chat/completions", s.handle)
 	s.srv = httptest.NewServer(mux)
 	return s
+}
+
+// NewOn is New bound to a fixed address: the standalone mock-model
+// binary for full-stack e2e runs needs a predictable endpoint for the
+// real wingtip binary's config.
+func NewOn(addr string, scripts ...Script) (*Server, error) {
+	l, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	s := &Server{scripts: scripts}
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v1/chat/completions", s.handle)
+	srv := httptest.NewUnstartedServer(mux)
+	srv.Listener = l
+	srv.Start()
+	s.srv = srv
+	return s, nil
+}
+
+// handle is the scripted endpoint (shared by New and NewOn).
+func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
+
+	body, _ := io.ReadAll(r.Body)
+	rec := decode(body)
+	s.mu.Lock()
+	s.requests = append(s.requests, rec)
+	script := Script{}
+	switch {
+	case rec.Grammar != "" && s.RejectGrammar != 0:
+		script.Status = s.RejectGrammar
+		script.Body = `{"error":{"message":"this server has no grammar support"}}`
+	case rec.Grammar == CanaryGrammar && !s.Grammarless:
+		script.Text = "WINGTIP-GBNF-OK" // the grammar forces this
+	case rec.Grammar != "" && s.BadGrammarStatus != 0:
+		script.Status = s.BadGrammarStatus
+		script.Body = `{"error":{"message":"grammar parse error"}}`
+	case rec.Grammar != "" && rec.MaxTokens == 1:
+		// wingtip's grammar-acceptance probe: the grammar compiled
+		// and one token is enough (no script consumed)
+	default:
+		s.callCount++
+		idx := s.callCount - 1
+		if len(s.scripts) > 0 {
+			if idx < len(s.scripts) {
+				script = s.scripts[idx]
+			} else {
+				script = s.scripts[len(s.scripts)-1]
+			}
+		}
+		if s.Strict && script.Status == 0 && !s.Grammarless {
+			if _, err := protocol.Parse(script.Text); err != nil {
+				s.mu.Unlock()
+				http.Error(w, "scripted reply is not a turn the wingtip grammar allows: "+err.Error(), http.StatusInternalServerError)
+				return
+			}
+		}
+	}
+	s.mu.Unlock()
+	if script.Status != 0 {
+		w.WriteHeader(script.Status)
+		fmt.Fprint(w, script.Body)
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	streamOut(w, script)
 }
 
 func streamOut(w http.ResponseWriter, script Script) {
