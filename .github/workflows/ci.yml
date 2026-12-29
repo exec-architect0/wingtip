@@ -195,6 +195,56 @@ jobs:
       - name: full-stack run (phase A assertions + phase B binary)
         run: dbus-run-session -- env PORTAL_BIN=/tmp/xdp-plain/usr/libexec/xdg-desktop-portal scripts/run-full-stack-e2e.sh
 
+  e2e-voice:
+    name: VOICE end-to-end (spoken task → real STT → agent → spoken replies)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with: { go-version: '1.27' }
+      # THE voice loop, no stand-ins anywhere: a real pipewire loopback is
+      # the virtual microphone, the harness speaks the task with piper
+      # (the same engine wingtip speaks with), wingtip's production
+      # pw-record captures it, the real VAD/AEC/barge-in chain runs, the
+      # real sherpa-onnx Parakeet model transcribes it, the transcript
+      # becomes the task, the agent executes it on the real Plasma stack
+      # (real kwin + real portal), and the model's replies are spoken
+      # back through the same loopback — so the AEC must cancel
+      # wingtip's own voice or the run fails with a self-interrupt.
+      # This is the run that reproduces the "I speak, mic> appears, and
+      # then nothing" class end to end.
+      - name: install the real Plasma stack
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y kwin-wayland pipewire wireplumber dbus libpipewire-0.3-dev pkg-config python3
+      # same portal pin as the full-stack job: Ubuntu's portal build
+      # segfaults at Start on Azure runner hardware (see e2e-real-portal)
+      - name: pin the Debian stable portal, disable bus activation
+        run: |
+          sudo rm -f /usr/share/dbus-1/services/org.freedesktop.portal.*.service \
+                     /usr/share/dbus-1/services/org.freedesktop.impl.portal.*.service
+          POOL=https://deb.debian.org/debian/pool/main/x/xdg-desktop-portal
+          ok=""
+          for f in xdg-desktop-portal_1.20.3+ds-1_amd64.deb xdg-desktop-portal_1.20.2-1_amd64.deb; do
+            if curl -sfL -o /tmp/xdp.deb "$POOL/$f"; then echo "pinned $f"; ok=1; break; fi
+          done
+          if [ -z "$ok" ]; then
+            echo "could not pin a Debian portal build"; exit 1
+          fi
+          mkdir -p /tmp/xdp-plain && dpkg -x /tmp/xdp.deb /tmp/xdp-plain
+          ldd /tmp/xdp-plain/usr/libexec/xdg-desktop-portal | grep 'not found' && exit 1 || true
+      # the voice engines + models are immutable URLs — cache the layout
+      # (piper binary + amy voice + sherpa CLI + Parakeet STT model,
+      # ~800MB cold, ~0s warm)
+      - uses: actions/cache@v4
+        with:
+          path: /tmp/voicemodels
+          key: voicemodels-v1
+      - name: fetch the voice engines and models (idempotent)
+        run: scripts/fetch-voice-models.sh /tmp/voicemodels
+      - name: voice run (spoken task, real STT, agent, spoken replies)
+        run: dbus-run-session -- env PORTAL_BIN=/tmp/xdp-plain/usr/libexec/xdg-desktop-portal scripts/run-full-stack-e2e.sh voice
+
   e2e-real-portal:
     name: portal flow against the REAL xdg-desktop-portal
     runs-on: ubuntu-latest

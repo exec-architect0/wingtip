@@ -18,12 +18,26 @@
 #          driven through its terminal chat, every startup stage
 #          asserted, transcript printed in full.
 #
+# scripts/run-full-stack-e2e.sh voice  — the VOICE end-to-end run:
+# phase B is driven entirely through the MICROPHONE. A null-audio-sink
+# in the real pipewire graph is the virtual speaker+mic: the harness
+# synthesizes real speech (piper, the same engine wingtip speaks with)
+# and plays it into the sink; wingtip's real pw-record captures the
+# sink's monitor; the real VAD/AEC/barge-in chain runs; the real
+# sherpa-onnx STT engine transcribes it; the transcript becomes the
+# task; the agent executes it on the real stack; the model's replies
+# are spoken back through the real audio graph (landing on the same
+# monitor — so the AEC must cancel wingtip's own voice or the run
+# self-interrupts). Voice models must be laid out first — see
+# scripts/fetch-voice-models.sh.
+#
 # CI (all components from apt):
 #   dbus-run-session -- scripts/run-full-stack-e2e.sh
 # Local (extracted Plasma stack in the sandbox): same command — the
 # script auto-detects the extraction under /tmp/kwin.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+MODE=${1:-fullstack}
 
 GO=${GO:-go}
 WORK=${WORK:-$(mktemp -d)}
@@ -117,6 +131,75 @@ context.objects = [
 ]
 EOF
 export PIPEWIRE_CONFIG_DIR="$WORK/pw"
+
+# ---- voice mode: the virtual microphone + the real voice engines
+# The null-audio-sink is a REAL pipewire graph object: whatever plays
+# into it appears on its monitor, and pw-record (wingtip's production
+# recorder) captures that monitor as the default source. The agent's
+# own TTS also plays into it (the default sink), so the mic genuinely
+# hears wingtip's voice — the AEC path runs for real.
+if [ "$MODE" = voice ]; then
+  VOICE_MODELS=${VOICE_MODELS:-/tmp/voicemodels}
+  PIPER_DIR="$VOICE_MODELS/piper"
+  STT_DIR="$VOICE_MODELS/sherpa-parakeet"
+  STT_BIN_DIR=$(dirname "$(command -v sherpa-onnx-offline || echo "$VOICE_MODELS/sherpa-cli-bin/sherpa-onnx-offline")")
+  for f in "$STT_DIR/encoder.int8.onnx" "$STT_DIR/decoder.int8.onnx" \
+           "$STT_DIR/joiner.int8.onnx" "$STT_DIR/tokens.txt" \
+           "$PIPER_DIR/piper" "$PIPER_DIR/en_US-amy-medium.onnx" \
+           "$PIPER_DIR/en_US-amy-medium.onnx.json" "$STT_BIN_DIR/sherpa-onnx-offline"; do
+    [ -e "$f" ] || FAIL "voice model missing: $f (scripts/fetch-voice-models.sh)"
+  done
+  # the cache layout internal/voice expects: UserCacheDir()/wingtip/voice
+  VOICE_CACHE="$WORK/voice-cache"
+  mkdir -p "$VOICE_CACHE/wingtip/voice"
+  ln -sfn "$STT_DIR" "$VOICE_CACHE/wingtip/voice/sherpa-parakeet"
+  ln -sfn "$PIPER_DIR" "$VOICE_CACHE/wingtip/voice/piper"
+  export XDG_CACHE_HOME="$VOICE_CACHE"
+  export LD_LIBRARY_PATH="$PIPER_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  # shims log wingtip's real audio subprocesses, then exec the real
+  # tools — wire-level proof the mic opened and the TTS played
+  SHIM_DIR="$WORK/shim"; mkdir -p "$SHIM_DIR"
+  export WINGTIP_SHIM_LOG="$WORK/voiceshim.log"
+  : > "$WINGTIP_SHIM_LOG"
+  REAL_PW_PLAY=$(command -v pw-play || echo /tmp/kwin/ux/usr/bin/pw-play)
+  REAL_PW_REC=$(command -v pw-record || echo /tmp/kwin/ux/usr/bin/pw-record)
+  cat > "$SHIM_DIR/pw-play" <<EOF
+#!/bin/sh
+echo "pw-play \$*" >> "\$WINGTIP_SHIM_LOG"
+exec "$REAL_PW_PLAY" "\$@"
+EOF
+  cat > "$SHIM_DIR/pw-record" <<EOF
+#!/bin/sh
+echo "pw-record \$*" >> "\$WINGTIP_SHIM_LOG"
+exec "$REAL_PW_REC" "\$@"
+EOF
+  chmod +x "$SHIM_DIR/pw-play" "$SHIM_DIR/pw-record"
+  export PATH="$SHIM_DIR:$STT_BIN_DIR:$PIPER_DIR:$PATH"
+  cat > "$WORK/pw/pipewire.conf.d/20-e2e-mic.conf" <<'EOF'
+# the virtual microphone, the sanctioned pipewire pattern: the loopback
+# module turns a virtual SINK into a virtual SOURCE. The harness plays
+# speech into the sink; wingtip's pw-record captures the source.
+context.modules = [
+  { name = libpipewire-module-loopback
+    args = {
+      node.description = "e2e voice"
+      capture.props = {
+        node.name = "e2e-mic"
+        node.description = "e2e virtual speaker"
+        media.class = "Audio/Sink"
+        audio.position = [ MONO ]
+      }
+      playback.props = {
+        node.name = "e2e-mic-source"
+        node.description = "e2e virtual microphone"
+        media.class = "Audio/Source"
+        audio.position = [ MONO ]
+      }
+    }
+  }
+]
+EOF
+fi
 # a stale socket or an orphan daemon from a previous run must never be
 # mistaken for this run's daemon (portal pattern end-anchored: see the
 # cleanup trap for why a bare -f would kill the CI wrapper itself)
@@ -132,10 +215,26 @@ for i in $(seq 1 50); do if [ -S "$XDG_RUNTIME_DIR/pipewire-0" ]; then break; fi
 # portal capture stream to its source node — without it the link is
 # never created and no frames ever flow. Same software here.
 WP_BIN=${WP_BIN:-$(command -v wireplumber || echo /tmp/kwin/ux/usr/bin/wireplumber)}
+WP_ARGS=""
 if [ -d /tmp/kwin/ux ]; then
   export WIREPLUMBER_MODULE_DIR=/tmp/kwin/ux/usr/lib/x86_64-linux-gnu/wireplumber-0.5
+  export WIREPLUMBER_DATA_DIR=/tmp/kwin/ux/usr/share/wireplumber
+  # the extracted binary's built-in conf/script paths point at /usr/share,
+  # which does not exist here — without the explicit -c (and DATA_DIR)
+  # wireplumber dies instantly and the audio graph never gets its links.
+  # (Video capture survives without a session manager — the node-id
+  # target links directly — but audio stream linking needs one.)
+  WP_ARGS="-c /tmp/kwin/ux/usr/share/wireplumber/wireplumber.conf"
 fi
-"$WP_BIN" >"$WORK/wp.log" 2>&1 &
+"$WP_BIN" $WP_ARGS >"$WORK/wp.log" 2>&1 &
+WP_PID=$!
+sleep 4
+# wireplumber exits instantly on config/module errors — a dead session
+# manager must fail the run, not silently degrade it
+if ! kill -0 "$WP_PID" 2>/dev/null; then
+  cat "$WORK/wp.log"
+  FAIL "wireplumber (session manager) died at startup"
+fi
 sleep 2
 NODE=""
 for i in $(seq 1 50); do
@@ -145,6 +244,43 @@ for i in $(seq 1 50); do
 done
 [ -n "$NODE" ] || { echo "PWCLI sees:"; "$PWCLI_BIN" ls Node 2>&1 | head; echo "processes:"; ps aux | grep pipewire | grep -v grep; echo "runtime dir: $XDG_RUNTIME_DIR"; ls -la "$XDG_RUNTIME_DIR" | head; FAIL "no e2e-video-src node in the real daemon"; }
 echo "== pipewire: real daemon up, video node id $NODE"
+
+# voice mode: the loopback's source must be the default source (wingtip's
+# pw-record captures the default) and its sink the default target
+# (wingtip's TTS plays to the default sink — deliberately feeding the
+# same loopback, so the AEC has real work: the mic genuinely hears
+# wingtip's own voice).
+if [ "$MODE" = voice ]; then
+  WPCTL=${WPCTL:-$(command -v wpctl || echo /tmp/kwin/ux/usr/bin/wpctl)}
+  PWDUMP=${PWDUMP:-$(command -v pw-dump || echo /tmp/kwin/ux/usr/bin/pw-dump)}
+  SINK_ID=""; SRC_ID=""
+  for i in $(seq 1 60); do
+    # resolve node ids by node.name (wpctl status shows only display
+    # descriptions, which drift)
+    IDS=$(python3 - "$PWDUMP" <<'PYEOF' 2>/dev/null
+import json, subprocess, sys
+dump = subprocess.run([sys.argv[1]], capture_output=True, text=True).stdout
+for o in json.loads(dump or "[]"):
+    if o.get("type") != "PipeWire:Interface:Node":
+        continue
+    name = ((o.get("info") or {}).get("props") or {}).get("node.name", "")
+    if name == "e2e-mic":
+        print("SINK", o["id"])
+    if name == "e2e-mic-source":
+        print("SOURCE", o["id"])
+PYEOF
+)
+    SINK_ID=$(awk '$1=="SINK"{print $2}' <<<"$IDS")
+    SRC_ID=$(awk '$1=="SOURCE"{print $2}' <<<"$IDS")
+    [ -n "$SINK_ID" ] && [ -n "$SRC_ID" ] && break
+    sleep 0.25
+  done
+  [ -n "$SINK_ID" ] && [ -n "$SRC_ID" ] \
+    || { "$WPCTL" status 2>&1 || true; FAIL "virtual mic nodes (e2e-mic / e2e-mic-source) never appeared in the real graph"; }
+  "$WPCTL" set-default "$SINK_ID" || FAIL "wpctl set-default sink"
+  "$WPCTL" set-default "$SRC_ID" || FAIL "wpctl set-default source"
+  echo "== voice: virtual speaker+mic up (sink $SINK_ID, source $SRC_ID)"
+fi
 
 # ---- 2. real kwin (Plasma)
 rm -f "$XDG_RUNTIME_DIR/kwin-e2e"*
@@ -183,6 +319,11 @@ echo "== portal: real core up, instant consent via stub backend"
 
 # ---- 4. the mock model server
 export WINGTIP_MOCK_PORT=18081
+if [ "$MODE" = voice ]; then
+  export WINGTIP_MOCK_SCENARIO=voice
+  export WINGTIP_MOCK_LOG="$WORK/mock-requests.log"
+  : > "$WORK/mock-requests.log"
+fi
 "$WORK/mock-model" >"$WORK/mock.out" 2>&1 &
 for i in $(seq 1 30); do if grep -q MOCK_URL "$WORK/mock.out" 2>/dev/null; then break; fi; sleep 0.2; done
 MOCK_URL=$(grep -oE 'http://[^ ]+' "$WORK/mock.out" | head -1)
@@ -200,7 +341,7 @@ WINGTIP_TEST_FULL_E2E=1 WINGTIP_STUB_NODE_ID="$NODE" WINGTIP_STUB_LOG="$WORK/stu
   || FAIL "phase A"
 
 # ---- Phase B: the REAL BINARY, start to finish
-echo "== PHASE B: the wingtip binary, start to finish"
+echo "== PHASE B: the wingtip binary, start to finish ($( [ "$MODE" = voice ] && echo 'driven by the microphone' || echo 'terminal chat' ))"
 cat > "$WORK/home/.config/wingtip/wingtip.toml" <<EOF
 [inference]
 mode = "local-server"
@@ -213,6 +354,13 @@ chat = "tui"
 [agent]
 no_takeover = true
 EOF
+if [ "$MODE" = voice ]; then
+  cat >> "$WORK/home/.config/wingtip/wingtip.toml" <<'EOF'
+
+[voice]
+enabled = true
+EOF
+fi
 export HOME="$WORK/home"
 export XDG_CONFIG_HOME="$WORK/home/.config"
 # fresh stub log for phase B: restart the backend (the portal re-resolves
@@ -222,11 +370,38 @@ rm -f "$WORK/stub.log"
 "$WORK/stub-backend" "$WORK/stub.log" &
 for i in $(seq 1 50); do if gdbus wait --session --timeout 1 "$STUB_NAME" 2>/dev/null; then break; fi; sleep 0.2; done
 
+# voice mode: the SPOKEN TASK. piper — the same engine wingtip itself
+# speaks with — synthesizes it; pw-play plays it into the default sink,
+# whose monitor wingtip's pw-record is capturing. The spoken words are
+# the ONLY input: nothing is ever typed.
+if [ "$MODE" = voice ]; then
+  (
+    for i in $(seq 1 200); do
+      if grep -q "chat: opening the front end" "$WORK/wingtip.err" 2>/dev/null; then
+        break
+      fi
+      sleep 0.5
+    done
+    sleep 3   # let pw-record open the monitor first
+    echo "click the square" | "$PIPER_DIR/piper" \
+      --model "$PIPER_DIR/en_US-amy-medium.onnx" --output_file "$WORK/task.wav" \
+      >>"$WORK/piper-synth.log" 2>&1
+    "$SHIM_DIR/pw-play" --target e2e-mic "$WORK/task.wav" >>"$WORK/piper-synth.log" 2>&1
+    echo "voice: spoke the task into the virtual mic" >> "$WORK/piper-synth.log"
+  ) &
+  SPEAKER_PID=$!
+fi
+
 set +e
-( echo "click the square, then type hello, then finish"; sleep 50 ) | \
-  timeout 65 "$WORK/wingtip" >"$WORK/transcript.out" 2>"$WORK/wingtip.err"
+if [ "$MODE" = voice ]; then
+  ( sleep 400 ) | timeout 300 "$WORK/wingtip" >"$WORK/transcript.out" 2>"$WORK/wingtip.err"
+else
+  ( echo "click the square, then type hello, then finish"; sleep 50 ) | \
+    timeout 65 "$WORK/wingtip" >"$WORK/transcript.out" 2>"$WORK/wingtip.err"
+fi
 RC=$?
 set -e
+[ -n "${SPEAKER_PID:-}" ] && kill "$SPEAKER_PID" 2>/dev/null || true
 echo "---- wingtip exit: $RC"
 echo "-------- STARTUP LOG (stderr) --------"
 cat "$WORK/wingtip.err"
@@ -234,6 +409,14 @@ echo "-------- TRANSCRIPT (stdout) --------"
 cat "$WORK/transcript.out"
 echo "-------- STUB BACKEND WIRE LOG --------"
 cat "$WORK/stub.log" 2>/dev/null || echo "(empty)"
+if [ "$MODE" = voice ]; then
+  echo "-------- VOICE SHIM LOG (real subprocess calls) --------"
+  cat "$WORK/voiceshim.log" 2>/dev/null || echo "(empty)"
+  echo "-------- MOCK MODEL REQUEST LOG --------"
+  cat "$WORK/mock-requests.log" 2>/dev/null || echo "(empty)"
+  echo "-------- PIPER/PLAYBACK LOG --------"
+  cat "$WORK/piper-synth.log" 2>/dev/null || echo "(empty)"
+fi
 echo "---------------------------------------"
 
 for want in \
@@ -246,5 +429,38 @@ for want in \
 done
 grep -q '"event":"notify_button"\|"event":"notify_keycode"\|"event":"notify_motion_absolute"' "$WORK/stub.log" \
   || FAIL "no input injection reached the portal backend"
-grep -q "full stack" "$WORK/transcript.out" || FAIL "task never produced output"
-echo "FULL-STACK E2E: PASSED — real kwin, real pipewire frames, real portal, real binary"
+
+if [ "$MODE" = voice ]; then
+  # 1. the real STT chain heard the spoken task (mic> prints on stdout)
+  grep -qi "mic> .*squar" "$WORK/transcript.out" \
+    || FAIL "the spoken task never became a mic> transcript (VAD/STT chain)"
+  # 2. the transcript became THE task objective sent to the model
+  python3 - "$WORK/mock-requests.log" <<'PYEOF' \
+    || FAIL "the spoken transcript never reached the model as the task objective"
+import json, sys
+msgs = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+ok = any(m.get("role") == "user" and "TASK OBJECTIVE:" in m.get("text", "")
+         and "squar" in m.get("text", "").lower()
+         for req in msgs for m in req)
+sys.exit(0 if ok else 1)
+PYEOF
+  # 3. the agent ran the task to completion on the real stack
+  grep -q "▶ task:" "$WORK/transcript.out" || FAIL "no task ever started from the spoken input"
+  grep -q "+ /C 250 250" "$WORK/transcript.out" || FAIL "the /C action never executed"
+  grep -q '+ /I "hello e2e"' "$WORK/transcript.out" || FAIL "the /I typing action never executed"
+  grep -q "ok  done:" "$WORK/transcript.out" || FAIL "the spoken task never completed"
+  # 4. the mic really opened and the replies really played
+  grep -q "pw-record" "$WORK/voiceshim.log" || FAIL "wingtip never opened the microphone (pw-record)"
+  grep -q "pw-play --rate" "$WORK/voiceshim.log" || FAIL "wingtip never spoke (pw-play)"
+  # 5. AEC: every task must trace back to a human mic> line — wingtip's
+  # own spoken replies land on the same virtual mic, and a task that
+  # appears without a transcript means the agent heard itself
+  N_TASKS=$(grep -c "▶ task:" "$WORK/transcript.out")
+  N_MIC=$(grep -c "^mic> " "$WORK/transcript.out")
+  [ "$N_TASKS" -le "$N_MIC" ] || FAIL "$N_TASKS tasks from $N_MIC spoken utterances (AEC/barge-in self-hear)"
+  echo "FULL-STACK VOICE E2E: PASSED — spoken task → real STT → agent → real stack → spoken replies, no self-interrupt"
+else
+  grep -q "full stack" "$WORK/transcript.out" || FAIL "task never produced output"
+  grep -q '+ /I "hello e2e"' "$WORK/transcript.out" || FAIL "the /I typing action never executed"
+  echo "FULL-STACK E2E: PASSED — real kwin, real pipewire frames, real portal, real binary"
+fi

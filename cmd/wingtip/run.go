@@ -143,6 +143,11 @@ type frontEnd interface {
 	Confirm(ctx context.Context, command string, risk shell.Risk) bool
 	Ask(ctx context.Context, question string, options []string) (int, bool)
 	Serve(ctx context.Context, ag *agent.Agent) error
+	// Label names the front end in the startup log: with chat="auto"
+	// the conversation can land in a GTK window or the terminal, and a
+	// user staring at an empty terminal needs to be told WHERE it went
+	// before they conclude wingtip hung.
+	Label() string
 }
 
 // buildAgent assembles the engine deps, the speech router and the
@@ -244,7 +249,7 @@ func registerOutcomeRecorder(ag *agent.Agent, dirs memory.Dirs) {
 // serveLoop runs the agent behind the selected front end. With the
 // GUI the terminal stays free for stderr; the terminal chat owns stdin.
 func serveLoop(ctx context.Context, ag *agent.Agent, fe frontEnd) error {
-	startLog("chat: opening the front end…")
+	startLog("chat: opening the front end (%s)…", fe.Label())
 	go func() {
 		if err := ag.Run(ctx); err != nil {
 			fmt.Fprintf(os.Stderr, "wingtip: agent loop: %v\n", err)
@@ -356,8 +361,14 @@ func (t *termUI) Ask(ctx context.Context, q string, opts []string) (int, bool) {
 	return -1, false
 }
 
-// Serve reads stdin until :quit or the end of the input. Without input
-// the session goes on: the native GUI can still answer prompts.
+// Serve reads stdin until :quit, the end of the input, or ctx ends.
+// Without input the session goes on: the native GUI can still answer
+// prompts. The scan runs in its own goroutine because a Read on a
+// never-EOF stdin (a pipe, an idle terminal) cannot be cancelled —
+// Serve itself must still return the moment the run context ends, or
+// every shutdown trips the exit watchdog's "backend not responding"
+// force-exit (observed live in the voice e2e run: clean exit took the
+// full 3 s grace and blamed a stuck backend that was only stdin).
 func (t *termUI) Serve(ctx context.Context, ag *agent.Agent) error {
 	sc := bufio.NewScanner(os.Stdin)
 	sc.Buffer(make([]byte, 0, 8192), 1<<20)
@@ -365,27 +376,39 @@ func (t *termUI) Serve(ctx context.Context, ag *agent.Agent) error {
 	defer cancel()
 	go printEvents(events)
 	fmt.Println("wingtip listening. Type a task, or: :stop :pause :resume :quit")
-	for sc.Scan() {
-		line := sc.Text()
-		if t.answer(line) {
-			continue
+	lines := make(chan string)
+	go func() {
+		for sc.Scan() {
+			lines <- sc.Text()
 		}
-		switch line {
-		case ":quit":
+		close(lines)
+	}()
+	for {
+		select {
+		case <-ctx.Done():
 			return nil
-		case ":stop":
-			ag.StopTask()
-		case ":pause":
-			ag.Pause()
-		case ":resume":
-			ag.Resume()
-		case "":
-		default:
-			ag.Submit(line)
+		case line, ok := <-lines:
+			if !ok {
+				return nil
+			}
+			if t.answer(line) {
+				continue
+			}
+			switch line {
+			case ":quit":
+				return nil
+			case ":stop":
+				ag.StopTask()
+			case ":pause":
+				ag.Pause()
+			case ":resume":
+				ag.Resume()
+			case "":
+			default:
+				ag.Submit(line)
+			}
 		}
 	}
-	<-ctx.Done()
-	return nil
 }
 
 // newTTSEngine builds the configured TTS.
@@ -492,3 +515,6 @@ type slogLogger struct{}
 
 func (slogLogger) Printf(f string, v ...any) { fmt.Fprintf(os.Stderr, f+"\n", v...) }
 func (slogLogger) Println(v ...any)          { fmt.Fprintln(os.Stderr, v...) }
+
+// Label names the terminal front end in the startup log.
+func (t *termUI) Label() string { return "terminal chat" }

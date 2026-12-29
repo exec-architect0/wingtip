@@ -578,7 +578,7 @@ func NewBargeIn(stt STTEngine, onConfirmed func(string)) *BargeIn {
 		VAD:                NewVAD(),
 		OnConfirmed:        onConfirmed,
 		HoldFrames:         3,   // ~90 ms of speech → hold
-		SilenceFrames:      5,   // ~150 ms pause → the utterance ends
+		SilenceFrames:      10,  // ~300 ms pause → the utterance ends
 		MinSpeechFrames:    8,   // ~240ms of speech → worth transcribing
 		MaxUtteranceFrames: 100, // ~3s per utterance
 	}
