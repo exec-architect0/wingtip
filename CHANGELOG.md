@@ -1,3 +1,20 @@
+## [0.2.12] — 2026-12-30
+
+The negotiation release. The v0.2.11 field report: startup all green, first task — `x failed: capture failed 3 times: pipewire: stream failed`. Root-caused from kwin 6.3.6's own screencast source code: wingtip's PipeWire consumer answered every producer with two plain-Int pods — buffers=8 and a fixed dataType mask — and pipewire's pod filter intersects two plain Ints ONLY on exact equality. kwin offers a buffers CHOICE_RANGE(3,2,4) and a CHOICE_FLAGS dataType that is DmaBuf-ONLY on every GPU desktop: no intersection, the link dies with "error alloc buffers: Invalid argument", the stream errors. The e2e never caught it because its capture source was an SPA test source whose ranges happened to contain 8 — the source, the one component that stood in for kwin, was the bug. That gap is now closed with a source built from kwin's own negotiation code.
+
+### Fixed — the capture negotiation (root-caused from kwin 6.3.6's screencaststream.cpp)
+- **The buffers-count pod is now CHOICE_RANGE(4,2,4)** (built with the pod-builder push API — the CHOICE vararg macros still segfault this SPA build): a fixed count of 8 could never intersect kwin's 2..4 range. This alone broke EVERY kwin desktop, GPU or not.
+- **The dataType pod is now CHOICE_FLAGS MemPtr|MemFd|DmaBuf**: a fixed MemPtr|MemFd mask ANDs to zero against kwin's DmaBuf-only mask on every machine with a GPU. wingtip now accepts DMA-BUF frames.
+- **fd-carried buffers are read via mmap**: kwin allocates its screencast buffers as an fd with the data pointer NULL and only SPA_DATA_FLAG_READWRITE (not MAPPABLE — pipewire's MAP_BUFFERS maps nothing), so the consumer must map the fd itself: dmabuf on GPU desktops, memfd otherwise. Page-aligned, PROT_READ, unmapped after the copy; a non-mappable fd is now reported as exactly that.
+- **Four more negotiated formats**: xRGB, xBGR, ARGB, ABGR (kwin picks among all eight 32-bit packings by GPU format). The converter now addresses channels by per-format byte offsets — one code path for all eight, each pinned by a pixel-exact unit test against the memory layout proven live by the SMPTE probe.
+- **The grab no longer erases the real error**: the "stream failed" string overwrote the server's actual message (the reason this bug needed a debugging round at all). The true reason now flows through — this session's log went from `pipewire: stream failed` to `pipewire: stream: error alloc buffers: Invalid argument`, which named the bug.
+- **Startup is honest**: "portal stream connected" is printed only after the negotiation actually completes (PAUSED/STREAMING), or the real error fails startup within 3 seconds — instead of claiming success and dying at the first task.
+
+### Added — the kwin contract, pinned forever
+- `internal/pipewire/testdata/kwinmock-src`: a PipeWire source replicating kwin 6.3.6's screencast negotiation exactly, built from kwin's source: DMA-BUF EnumFormat pods FIRST (modifier CHOICE flagged MANDATORY|DONT_FIXATE so it survives the consumer's fixation), the shm format only as the last alternative, DmaBuf-ONLY buffers on the GPU branch, fd-carried frames with READWRITE flags, and the SMPTE bars as content so byte order is verifiable. `WINGTIP_KWINMOCK_MODE` selects the branch.
+- `scripts/run-kwinmock-test.sh` + a new CI job drive the production capture client against BOTH branches (memfd, dmabuf) on every push. With the pre-fix consumer this test fails with the server's real error; with the fix both branches negotiate cleanly. Where the environment's graph cycles, the SMPTE assertions also cover the fd read path end to end.
+- The e2e's frame check grew teeth: the capture is verified against the SMPTE color bars (known channel values at known positions) — a channel-swap bug used to pass the old "non-uniform pixels" check silently.
+
 ## [0.2.11] — 2026-12-29
 
 The context release. Two things: the system prompt got a review pass (four traps for small local models, all fixed), and the auto-compaction mechanism — which existed but had never once executed in any test — now runs for real in the e2e harness and CI, on a task whose context genuinely fills up.

@@ -8,8 +8,10 @@ package pipewire
 // #include <stdlib.h>
 // #include <string.h>
 // #include <errno.h>
+// #include <unistd.h>
 // #include <pthread.h>
 // #include <time.h>
+// #include <sys/mman.h>
 // #include <pipewire/pipewire.h>
 // #include <spa/param/video/format-utils.h>
 // #include <spa/buffer/meta.h>
@@ -90,6 +92,10 @@ package pipewire
 //	case SPA_VIDEO_FORMAT_RGBx:
 //	case SPA_VIDEO_FORMAT_BGRA:
 //	case SPA_VIDEO_FORMAT_RGBA:
+//	case SPA_VIDEO_FORMAT_xRGB:
+//	case SPA_VIDEO_FORMAT_xBGR:
+//	case SPA_VIDEO_FORMAT_ARGB:
+//	case SPA_VIDEO_FORMAT_ABGR:
 //		c->format = raw->format;
 //		c->bpp = 4;
 //		break;
@@ -114,17 +120,34 @@ package pipewire
 //
 //	uint8_t pod_buf[1024];
 //	struct spa_pod_builder b = SPA_POD_BUILDER_INIT(pod_buf, sizeof(pod_buf));
-//	const struct spa_pod *params[1];
-//	// plain Int pods: the CHOICE_RANGE_Int/CHOICE_FLAGS vararg macros
-//	// segfault inside this SPA build's pod builder (reproduced in pure
-//	// C); a plain value negotiates identically — the source takes it
-//	// as a fixed count/type
-//	params[0] = spa_pod_builder_add_object(&b,
-//			SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
-//			SPA_PARAM_BUFFERS_buffers, SPA_POD_Int(8),
-//			SPA_PARAM_BUFFERS_dataType,
-//				SPA_POD_Int((1 << SPA_DATA_MemPtr) |
-//					    (1 << SPA_DATA_MemFd)));
+//	// Buffers count and dataType are CHOICE pods built with the push
+//	// API: the CHOICE_RANGE_Int/CHOICE_FLAGS vararg macros segfault
+//	// inside this SPA build's pod builder (reproduced in pure C), and
+//	// a plain Int pod is NOT equivalent — the pod filter intersects
+//	// two plain Ints only on EXACT equality, so a fixed count of 8
+//	// can never match kwin's 2..4 range, and a fixed MemPtr|MemFd
+//	// mask ANDs to zero against kwin's DmaBuf-only mask on every GPU
+//	// desktop: the v0.2.11 "stream failed" class, root-caused from
+//	// kwin 6.3.6's own negotiation code. CHOICE_RANGE(4,2,4) matches
+//	// kwin's own offer; the flags mask ANDs to whatever both sides
+//	// can do, DmaBuf included.
+//	struct spa_pod_frame fb, fc;
+//	spa_pod_builder_push_object(&b, &fb, SPA_TYPE_OBJECT_ParamBuffers,
+//			SPA_PARAM_Buffers);
+//	spa_pod_builder_prop(&b, SPA_PARAM_BUFFERS_buffers, 0);
+//	spa_pod_builder_push_choice(&b, &fc, SPA_CHOICE_Range, 0);
+//	spa_pod_builder_int(&b, 4); // default
+//	spa_pod_builder_int(&b, 2); // min
+//	spa_pod_builder_int(&b, 4); // max
+//	spa_pod_builder_pop(&b, &fc);
+//	spa_pod_builder_prop(&b, SPA_PARAM_BUFFERS_dataType, 0);
+//	spa_pod_builder_push_choice(&b, &fc, SPA_CHOICE_Flags, 0);
+//	spa_pod_builder_int(&b, (1 << SPA_DATA_MemPtr) |
+//			      (1 << SPA_DATA_MemFd) |
+//			      (1 << SPA_DATA_DmaBuf));
+//	spa_pod_builder_pop(&b, &fc);
+//	const struct spa_pod *params[1] = {
+//		spa_pod_builder_pop(&b, &fb) };
 //	pw_stream_update_params(c->stream, params, 1);
 // }
 //
@@ -134,45 +157,83 @@ package pipewire
 //	if (b == NULL)
 //		return;
 //	struct spa_buffer *buf = b->buffer;
-//	if (buf->n_datas >= 1 && buf->datas[0].data != NULL && c->bpp > 0) {
+//	if (buf->n_datas >= 1 && c->bpp > 0) {
 //		struct spa_data *d = &buf->datas[0];
-//		uint32_t src_stride = d->chunk->stride;
-//		uint32_t w = c->width, h = c->height, x0 = 0, y0 = 0;
-//		// mutter pads its buffers; the VideoCrop meta carries the
-//		// region that actually holds the picture
-//		struct spa_meta_region *crop = spa_buffer_find_meta_data(buf,
-//				SPA_META_VideoCrop, sizeof(*crop));
-//		if (crop != NULL && crop->region.size.width > 0 &&
-//		    crop->region.size.width <= c->width &&
-//		    crop->region.size.height <= c->height) {
-//			x0 = crop->region.position.x;
-//			y0 = crop->region.position.y;
-//			w = crop->region.size.width;
-//			h = crop->region.size.height;
+//		// kwin's screencast buffers arrive as an fd with data NULL
+//		// (kwin sets only SPA_DATA_FLAG_READWRITE, not MAPPABLE, so
+//		// pipewire's MAP_BUFFERS maps nothing): dmabuf on GPU
+//		// desktops, memfd otherwise. Map it ourselves — PROT_READ,
+//		// page-aligned like pipewire's own map_data — and unmap
+//		// after the copy.
+//		uint8_t *mm = NULL;
+//		size_t mm_len = 0;
+//		const uint8_t *src = d->data;
+//		if (src == NULL && d->fd >= 0) {
+//			long pg = sysconf(_SC_PAGESIZE);
+//			size_t mapoff = d->mapoffset & ~((size_t)pg - 1);
+//			size_t mlen = (d->mapoffset - mapoff) + d->maxsize;
+//			mm_len = (mlen + (size_t)pg - 1) & ~((size_t)pg - 1);
+//			mm = mmap(NULL, mm_len, PROT_READ, MAP_SHARED,
+//					d->fd, (off_t)mapoff);
+//			if (mm == MAP_FAILED) {
+//				pthread_mutex_lock(&c->lock);
+//				if (c->state >= 0)
+//					c->state = -1;
+//				snprintf(c->error, sizeof(c->error),
+//					"buffer fd not mappable: %s",
+//					strerror(errno));
+//				pthread_mutex_unlock(&c->lock);
+//				pthread_cond_broadcast(&c->cond);
+//				pw_stream_queue_buffer(c->stream, b);
+//				return;
+//			}
+//			src = mm + (d->mapoffset - mapoff);
 //		}
-//		if (src_stride == 0)
-//			src_stride = w * c->bpp;
-//		size_t dst_stride = (size_t)w * c->bpp;
-//		size_t need = dst_stride * h;
-//		pthread_mutex_lock(&c->lock);
-//		if (c->frame_cap < need) {
-//			free(c->frame);
-//			c->frame = malloc(need);
-//			c->frame_cap = c->frame ? need : 0;
+//		if (src != NULL) {
+//			uint32_t src_stride = d->chunk->stride;
+//			uint32_t w = c->width, h = c->height, x0 = 0, y0 = 0;
+//			// mutter pads its buffers; the VideoCrop meta carries
+//			// the region that actually holds the picture
+//			struct spa_meta_region *crop =
+//				spa_buffer_find_meta_data(buf,
+//					SPA_META_VideoCrop, sizeof(*crop));
+//			if (crop != NULL && crop->region.size.width > 0 &&
+//			    crop->region.size.width <= c->width &&
+//			    crop->region.size.height <= c->height) {
+//				x0 = crop->region.position.x;
+//				y0 = crop->region.position.y;
+//				w = crop->region.size.width;
+//				h = crop->region.size.height;
+//			}
+//			if (src_stride == 0)
+//				src_stride = w * c->bpp;
+//			size_t dst_stride = (size_t)w * c->bpp;
+//			size_t need = dst_stride * h;
+//			pthread_mutex_lock(&c->lock);
+//			if (c->frame_cap < need) {
+//				free(c->frame);
+//				c->frame = malloc(need);
+//				c->frame_cap = c->frame ? need : 0;
+//			}
+//			if (c->frame != NULL) {
+//				const uint8_t *s = src +
+//					(size_t)y0 * src_stride +
+//					(size_t)x0 * c->bpp;
+//				for (uint32_t row = 0; row < h; row++)
+//					memcpy(c->frame + row * dst_stride,
+//					       s + (size_t)row * src_stride,
+//					       dst_stride);
+//				c->out_width = w; c->out_height = h;
+//				c->out_stride = dst_stride;
+//				c->has_frame = 1; c->has_new = 1; c->seq++;
+//				if (c->state == 0)
+//					c->state = 1;
+//			}
+//			pthread_mutex_unlock(&c->lock);
+//			pthread_cond_broadcast(&c->cond);
 //		}
-//		if (c->frame != NULL) {
-//			const uint8_t *src = (const uint8_t *)d->data +
-//				(size_t)y0 * src_stride + (size_t)x0 * c->bpp;
-//			for (uint32_t row = 0; row < h; row++)
-//				memcpy(c->frame + row * dst_stride,
-//				       src + (size_t)row * src_stride, dst_stride);
-//			c->out_width = w; c->out_height = h; c->out_stride = dst_stride;
-//			c->has_frame = 1; c->has_new = 1; c->seq++;
-//			if (c->state == 0)
-//				c->state = 1;
-//		}
-//		pthread_mutex_unlock(&c->lock);
-//		pthread_cond_broadcast(&c->cond);
+//		if (mm != NULL)
+//			munmap(mm, mm_len);
 //	}
 //	pw_stream_queue_buffer(c->stream, b);
 // }
@@ -260,11 +321,13 @@ package pipewire
 //			SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat,
 //			SPA_FORMAT_mediaType,    SPA_POD_Id(SPA_MEDIA_TYPE_video),
 //			SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
-//			SPA_FORMAT_VIDEO_format, SPA_POD_CHOICE_ENUM_Id(7,
+//			SPA_FORMAT_VIDEO_format, SPA_POD_CHOICE_ENUM_Id(11,
 //					SPA_VIDEO_FORMAT_BGRx, SPA_VIDEO_FORMAT_BGRx,
 //					SPA_VIDEO_FORMAT_RGBx, SPA_VIDEO_FORMAT_BGRA,
 //					SPA_VIDEO_FORMAT_RGBA, SPA_VIDEO_FORMAT_RGB,
-//					SPA_VIDEO_FORMAT_BGR),
+//					SPA_VIDEO_FORMAT_BGR, SPA_VIDEO_FORMAT_xRGB,
+//					SPA_VIDEO_FORMAT_xBGR, SPA_VIDEO_FORMAT_ARGB,
+//					SPA_VIDEO_FORMAT_ABGR),
 //			0);
 //	const struct spa_pod *connect_params[1] = { fmt_pod };
 //	if (pw_stream_connect(c->stream, PW_DIRECTION_INPUT,
@@ -319,7 +382,12 @@ package pipewire
 //	pthread_mutex_lock(&c->lock);
 //	while (!c->has_new) {
 //		if (c->state < 0) {
-//			snprintf(c->error, sizeof(c->error), "stream failed");
+//			// c->error already holds the REAL reason from
+//			// on_state_changed ("stream: <server message>") or
+//			// on_param_changed ("unsupported pixel format N") —
+//			// overwriting it here once turned every negotiation
+//			// failure into an undiagnosable "stream failed" and
+//			// cost a whole debugging round on a real desktop
 //			pthread_mutex_unlock(&c->lock);
 //			return -1;
 //		}
@@ -349,6 +417,48 @@ package pipewire
 //
 // static const char *pw_capture_error(pw_capture *c) {
 //	return c->error;
+// }
+//
+// // pw_capture_wait_ready waits (bounded) for the negotiation to leave
+// // the CONNECTING state: PAUSED/STREAMING means format and buffers are
+// // agreed, ERROR carries the server's real reason. Returns 0 ready,
+// // 1 still negotiating at the deadline, -1 failed (c->error says why).
+// // A consumer that skips this reports "connected" at startup and then
+// // dies at the first grab with a useless "stream failed" — the exact
+// // v0.2.11 field report.
+// static int pw_capture_wait_ready(pw_capture *c, int timeout_ms) {
+//	struct timespec deadline;
+//	clock_gettime(CLOCK_REALTIME, &deadline);
+//	deadline.tv_sec += timeout_ms / 1000;
+//	deadline.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
+//	if (deadline.tv_nsec >= 1000000000) {
+//		deadline.tv_sec++;
+//		deadline.tv_nsec -= 1000000000;
+//	}
+//	for (;;) {
+//		const char *err = NULL;
+//		enum pw_stream_state st =
+//			pw_stream_get_state(c->stream, &err);
+//		if (st == PW_STREAM_STATE_ERROR) {
+//			pthread_mutex_lock(&c->lock);
+//			if (c->state >= 0)
+//				c->state = -1;
+//			snprintf(c->error, sizeof(c->error), "stream: %s",
+//					err ? err : "unknown error");
+//			pthread_mutex_unlock(&c->lock);
+//			return -1;
+//		}
+//		if (st == PW_STREAM_STATE_PAUSED ||
+//		    st == PW_STREAM_STATE_STREAMING)
+//			return 0;
+//		struct timespec now;
+//		clock_gettime(CLOCK_REALTIME, &now);
+//		if (now.tv_sec > deadline.tv_sec ||
+//		    (now.tv_sec == deadline.tv_sec &&
+//		     now.tv_nsec > deadline.tv_nsec))
+//			return 1;
+//		usleep(20000);
+//	}
 // }
 //
 // static void pw_capture_free(pw_capture *c) {
@@ -432,6 +542,20 @@ func New(fd uintptr, serial uint64, node uint32) (*Capture, error) {
 	if c == nil {
 		return nil, errors.New(C.GoString(&errbuf[0]))
 	}
+	// fail LOUD and EARLY when negotiation breaks: without this the
+	// startup log claims "portal stream connected" the instant the
+	// connect request is sent and the real failure surfaces minutes
+	// later as "capture failed 3 times". 3s is generous for a healthy
+	// link (format+buffers complete in well under a second) and short
+	// enough to feel instant at startup; still-negotiating at the
+	// deadline is not an error (a slow session manager can finish
+	// later — the grab handles the wait).
+	switch C.pw_capture_wait_ready(c, 3000) {
+	case -1:
+		msg := C.GoString(C.pw_capture_error(c))
+		C.pw_capture_free(c)
+		return nil, fmt.Errorf("pipewire: %s", msg)
+	}
 	return &Capture{c: c}, nil
 }
 
@@ -488,12 +612,10 @@ func (cap *Capture) frame() (*agent.Frame, error) {
 	}
 	var img *image.RGBA
 	switch cap.format {
-	case spaVideoBGRx, spaVideoBGRA:
-		img = pack32ToRGBA(cap.buf, cap.w, cap.h, cap.stride, true, cap.format == spaVideoBGRA)
-	case spaVideoRGBx, spaVideoRGBA:
-		img = pack32ToRGBA(cap.buf, cap.w, cap.h, cap.stride, false, cap.format == spaVideoRGBA)
 	case spaVideoRGB, spaVideoBGR:
 		img = pack24ToRGBA(cap.buf, cap.w, cap.h, cap.stride, cap.format == spaVideoBGR)
+	default:
+		img = pack32ToRGBA(cap.buf, cap.w, cap.h, cap.stride, cap.format)
 	}
 	return &agent.Frame{Image: img, W: cap.w, H: cap.h, When: time.Now()}, nil
 }
