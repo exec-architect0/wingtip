@@ -5,6 +5,7 @@
 package portal
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -536,23 +537,54 @@ func pairOf(v dbus.Variant) (int, int) {
 	return int(x), int(y)
 }
 
+// openPipeWireTimeout bounds the PipeWire handover. This was once a
+// plain D-Bus call with no deadline: xdg-desktop-portal-kde
+// intermittently never answers it after consent (its own PipeWire
+// handshake stalls), and wingtip then sat silent with the SIGINT
+// context cancelled but nobody selecting on it — a frozen terminal and
+// a dead Ctrl+C on the real desktop that no test environment could
+// see, because no test ever bounded this call.
+var openPipeWireTimeout = 15 * time.Second
+
 // OpenPipeWireRemote returns a connected socket to the portal's private
 // PipeWire instance — the ScreenCast stream nodes are reachable only
 // there. The fd should be the transport of a new PipeWire connection.
 func (a *Actor) OpenPipeWireRemote() (*os.File, error) {
+	return a.OpenPipeWireRemoteCtx(context.Background())
+}
+
+// OpenPipeWireRemoteCtx is OpenPipeWireRemote under a context AND a
+// hard deadline: a portal that never hands the socket over must fail
+// loudly with an actionable message, not hang the startup silently.
+// The in-flight D-Bus call is abandoned on timeout (godbus drops the
+// reply); the portal session stays valid.
+func (a *Actor) OpenPipeWireRemoteCtx(ctx context.Context) (*os.File, error) {
 	a.mu.Lock()
 	session := a.session
 	a.mu.Unlock()
 	if session == "" {
 		return nil, fmt.Errorf("portal: no session")
 	}
-	var fd dbus.UnixFD
-	if err := a.conn.Object(portalBusName, portalPath).
-		Call(ifaceCast+".OpenPipeWireRemote", 0, session, map[string]dbus.Variant{}).
-		Store(&fd); err != nil {
-		return nil, fmt.Errorf("portal: OpenPipeWireRemote: %w", err)
+	ch := make(chan *dbus.Call, 1)
+	a.conn.Object(portalBusName, portalPath).
+		Go(ifaceCast+".OpenPipeWireRemote", 0, ch, session, map[string]dbus.Variant{})
+	ctx, cancel := context.WithTimeout(ctx, openPipeWireTimeout)
+	defer cancel()
+	select {
+	case call := <-ch:
+		if call.Err != nil {
+			return nil, fmt.Errorf("portal: OpenPipeWireRemote: %w", call.Err)
+		}
+		var fd dbus.UnixFD
+		if err := call.Store(&fd); err != nil {
+			return nil, fmt.Errorf("portal: OpenPipeWireRemote: %w", err)
+		}
+		return os.NewFile(uintptr(fd), "pipewire-remote"), nil
+	case <-ctx.Done():
+		return nil, fmt.Errorf(
+			"the portal never handed over the PipeWire socket (a known xdg-desktop-portal-kde stall after consent) "+
+				"— restart it and try again: systemctl --user restart xdg-desktop-portal xdg-desktop-portal-kde: %w", ctx.Err())
 	}
-	return os.NewFile(uintptr(fd), "pipewire-remote"), nil
 }
 
 // ProbeSession performs a full side-effect-free round trip against the

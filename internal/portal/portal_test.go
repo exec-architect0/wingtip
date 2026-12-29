@@ -2,8 +2,10 @@ package portal
 
 import (
 	"os"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/godbus/dbus/v5"
 )
@@ -21,6 +23,7 @@ type mockPortal struct {
 	pwFiles        []*os.File
 	closed         int
 	noStreams      bool // a partial grant: devices, no screen
+	hangPWR        bool // OpenPipeWireRemote never replies (the KDE stall)
 }
 
 const mockBusName = "org.freedesktop.portal.Desktop"
@@ -33,8 +36,33 @@ func (m *mockPortal) export(conn *dbus.Conn) error {
 	if err := conn.Export(m, portalPath, ifaceCast); err != nil {
 		return err
 	}
+	// every REAL portal core implements Properties; the mock not doing
+	// so made each Connect burn its full 5 s interface-readiness window
+	// (the mock answering Peer.Ping but never the version probe)
+	if err := conn.Export(mockProperties{}, portalPath, "org.freedesktop.DBus.Properties"); err != nil {
+		return err
+	}
 	_, err := conn.RequestName(mockBusName, dbus.NameFlagReplaceExisting)
 	return err
+}
+
+// mockProperties answers the client's interface probes exactly like a
+// real portal: RemoteDesktop/ScreenCast version 2.
+type mockProperties struct{}
+
+func (mockProperties) Get(iface, prop string) (dbus.Variant, *dbus.Error) {
+	if strings.HasSuffix(prop, "version") {
+		return dbus.MakeVariant(uint32(2)), nil
+	}
+	return dbus.Variant{}, dbus.NewError("org.freedesktop.DBus.Error.InvalidArgs", []any{"no such property " + prop})
+}
+
+func (mockProperties) GetAll(iface string) (map[string]dbus.Variant, *dbus.Error) {
+	return map[string]dbus.Variant{"version": dbus.MakeVariant(uint32(2))}, nil
+}
+
+func (mockProperties) Set(iface, prop string, val dbus.Variant) *dbus.Error {
+	return dbus.NewError("org.freedesktop.DBus.Error.InvalidArgs", []any{"read-only"})
 }
 
 // mockSession implements org.freedesktop.portal.Session: the ONE
@@ -144,6 +172,19 @@ func (m *mockPortal) Start(session dbus.ObjectPath, parent string, options map[s
 // OpenPipeWireRemote hands out a live fd (a pipe end stands in for the
 // portal's private PipeWire socket).
 func (m *mockPortal) OpenPipeWireRemote(session dbus.ObjectPath, options map[string]dbus.Variant) (dbus.UnixFD, *dbus.Error) {
+	m.mu.Lock()
+	hang := m.hangPWR
+	m.mu.Unlock()
+	if hang {
+		// the real-world stall: xdg-desktop-portal-kde sometimes never
+		// answers this call after consent. The client MUST come back
+		// on its own deadline — this sleep only needs to outlive the
+		// test's 500 ms deadline. Should the client (wrongly) wait it
+		// out, hand back an ERROR, never a bogus fd.
+		time.Sleep(3 * time.Second)
+		return 0, dbus.NewError("org.freedesktop.portal.Error.Failed",
+			[]any{"handover finally failed"})
+	}
 	f, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
 	if err != nil {
 		return 0, dbus.MakeFailedError(err)
@@ -241,6 +282,56 @@ func TestPartialGrantNeverPersistsToken(t *testing.T) {
 	}
 	if tok := savedToken(); tok != "" {
 		t.Fatalf("input-only grant persisted token %q — it would auto-restore 'no screen' on every future run", tok)
+	}
+}
+
+// TestOpenPipeWireRemoteBoundedOnHangingBackend pins the fix for the
+// real-desktop freeze: a portal that never answers the PipeWire
+// handover (the known xdg-desktop-portal-kde stall) must yield a
+// STAGED, actionable error within the deadline — never a silent hang
+// with a dead Ctrl+C.
+func TestOpenPipeWireRemoteBoundedOnHangingBackend(t *testing.T) {
+	if emitConn == nil {
+		t.Skip("no session bus")
+	}
+	mock := &mockPortal{hangPWR: true}
+	if err := mock.export(emitConn); err != nil {
+		t.Skipf("no session bus: %v", err)
+	}
+	a, err := Connect()
+	if err != nil {
+		t.Skipf("portal unreachable: %v", err)
+	}
+	defer a.Close()
+	if _, err := a.StartSession(); err != nil {
+		t.Fatalf("StartSession: %v", err)
+	}
+
+	// shrink the deadline for the test (production: 15 s)
+	orig := openPipeWireTimeout
+	openPipeWireTimeout = 500 * time.Millisecond
+	defer func() { openPipeWireTimeout = orig }()
+
+	start := time.Now()
+	_, err = a.OpenPipeWireRemote()
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("a hanging handover must fail, not succeed")
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("client waited %v — the handover must be bounded (deadline 500 ms)", elapsed)
+	}
+	msg := err.Error()
+	for _, want := range []string{"PipeWire socket", "systemctl --user restart"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("error must tell the user what to do (missing %q): %v", want, msg)
+		}
+	}
+	// restore a CLEAN portal for the tests that follow: the hanging
+	// mock owns the bus name now, and its delayed error reply once
+	// leaked into the next test's handover
+	if err := (&mockPortal{}).export(emitConn); err != nil {
+		t.Fatalf("restoring the clean mock: %v", err)
 	}
 }
 

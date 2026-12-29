@@ -46,35 +46,41 @@ func runWayland(ctx context.Context, c config.Config, client *llm.Client) error 
 	if err != nil {
 		return err
 	}
+	startLog("consent: input granted (stream size %dx%d)", streamSize[0], streamSize[1])
 
 	// capture: compositor protocols first, portal ScreenCast (GNOME and
 	// friends) as the fallback — riding the input session's stream
 	var capturer agent.Capturer
 	switch {
 	case wl.HasScreencopy():
+		startLog("capture: wlr-screencopy (compositor protocol)")
 		capturer = wayland.NewScreencopyCapturer(wl)
 	case wl.HasExtCopy():
+		startLog("capture: ext-image-copy-capture (compositor protocol)")
 		capturer = wayland.NewExtCopyCapturer(wl)
 	default:
 		p, ok := actor.(*portal.Actor)
 		if !ok {
 			return fmt.Errorf("no capture protocol on this compositor (need wlr-screencopy, ext-image-copy-capture, or a portal ScreenCast session)")
 		}
-		pc, err := portalCapture(p)
+		startLog("capture: connecting to the portal's PipeWire stream…")
+		pc, err := portalCapture(ctx, p)
 		if err != nil {
 			return fmt.Errorf("portal capture: %w", err)
 		}
 		defer pc.Close()
 		capturer = pc
+		startLog("capture: portal stream connected")
 	}
 
 	// overlay: layer-shell tooltip where supported
 	var overlay ui.Overlay
 	ov, err := wayland.NewOverlay(wl)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "wingtip: tooltip unavailable on this compositor (continuing without it): %v\n", err)
+		startLog("tooltip: unavailable on this compositor (continuing without it): %v", err)
 		overlay = nil // graceful: no tooltip on this compositor — but say so
 	} else {
+		startLog("tooltip: ready")
 		overlay = ov
 	}
 

@@ -24,8 +24,44 @@ import (
 	"github.com/exec-architect0/wingtip/internal/x11"
 )
 
+// startLog reports startup progress to stderr — unconditionally. A
+// startup step that hangs must never be silent: with one line per
+// stage, a frozen wingtip names the stage it froze at.
+func startLog(format string, v ...any) {
+	fmt.Fprintf(os.Stderr, "wingtip: "+format+"\n", v...)
+}
+
+// armExitWatchdog guarantees Ctrl+C ALWAYS terminates wingtip. SIGINT
+// cancels the run context, but a backend wedged in a call that never
+// selects on it (an unbounded D-Bus reply, a stuck cgo wait) used to
+// leave the process unkillable short of SIGKILL. After the grace
+// period the watchdog forces the exit and says why.
+func armExitWatchdog(ctx context.Context, grace time.Duration, force func(string)) (disarm func()) {
+	stopped := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			startLog("interrupt received — shutting down…")
+			select {
+			case <-stopped:
+			case <-time.After(grace):
+				force("shutdown is stuck (a backend is not responding) — forcing exit; please report this with the last startup line above")
+			}
+		case <-stopped:
+		}
+	}()
+	return func() { close(stopped) }
+}
+
 // runAgent wires the full stack per the detected session and config.
 func runAgent(ctx context.Context, args []string) error {
+	// the one guarantee the user must never lose: Ctrl+C terminates
+	disarm := armExitWatchdog(ctx, 3*time.Second, func(msg string) {
+		startLog("%s", msg)
+		os.Exit(130)
+	})
+	defer disarm()
+
 	c, err := config.Load()
 	if err != nil {
 		return err
@@ -49,6 +85,7 @@ func runAgent(ctx context.Context, args []string) error {
 	}
 
 	// 3. backends by session
+	startLog("startup: config loaded, session %s, model %s", sess.Type, c.Inference.BaseURL)
 	runErr := error(nil)
 	switch sess.Type {
 	case platform.SessionX11:
@@ -207,6 +244,7 @@ func registerOutcomeRecorder(ag *agent.Agent, dirs memory.Dirs) {
 // serveLoop runs the agent behind the selected front end. With the
 // GUI the terminal stays free for stderr; the terminal chat owns stdin.
 func serveLoop(ctx context.Context, ag *agent.Agent, fe frontEnd) error {
+	startLog("chat: opening the front end…")
 	go func() {
 		if err := ag.Run(ctx); err != nil {
 			fmt.Fprintf(os.Stderr, "wingtip: agent loop: %v\n", err)
