@@ -244,6 +244,12 @@ jobs:
         run: scripts/fetch-voice-models.sh /tmp/voicemodels
       - name: voice run (spoken task, real STT, agent, spoken replies)
         run: dbus-run-session -- env PORTAL_BIN=/tmp/xdp-plain/usr/libexec/xdg-desktop-portal scripts/run-full-stack-e2e.sh voice
+      # the AUTO-COMPACTION run: a small context window so the context
+      # genuinely fills mid-task; the compaction pass must fire, the
+      # four-label summary must replace the history, and the task must
+      # finish on the compacted transcript.
+      - name: auto-compaction run (context fills, compaction fires, task finishes)
+        run: dbus-run-session -- env PORTAL_BIN=/tmp/xdp-plain/usr/libexec/xdg-desktop-portal scripts/run-full-stack-e2e.sh compact
 
   e2e-real-portal:
     name: portal flow against the REAL xdg-desktop-portal

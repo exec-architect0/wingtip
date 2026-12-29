@@ -18,6 +18,15 @@
 #          driven through its terminal chat, every startup stage
 #          asserted, transcript printed in full.
 #
+# scripts/run-full-stack-e2e.sh compact  — the AUTO-COMPACTION run:
+# phase B runs with a small context_window (1500 tokens; each
+# screenshot estimates ~1200) so the agent's context really fills up
+# mid-task. The compaction pass must fire (a free-text summarize
+# request to the model), the four-label summary must replace the
+# history, and the task must run to completion on the compacted
+# transcript — asserted from the agent's log, the model's request
+# log, and the terminal transcript.
+#
 # scripts/run-full-stack-e2e.sh voice  — the VOICE end-to-end run:
 # phase B is driven entirely through the MICROPHONE. A null-audio-sink
 # in the real pipewire graph is the virtual speaker+mic: the harness
@@ -72,6 +81,7 @@ PORTAL_BIN=${PORTAL_BIN:-}
 if [ -z "$PORTAL_BIN" ]; then
   for c in "$(command -v xdg-desktop-portal || true)" \
            /tmp/xdp/ux/usr/libexec/xdg-desktop-portal \
+           /tmp/kwin/ux/usr/libexec/xdg-desktop-portal \
            /usr/libexec/xdg-desktop-portal \
            /usr/lib/xdg-desktop-portal/xdg-desktop-portal; do
     if [ -n "$c" ] && [ -x "$c" ]; then PORTAL_BIN="$c"; break; fi
@@ -319,8 +329,11 @@ echo "== portal: real core up, instant consent via stub backend"
 
 # ---- 4. the mock model server
 export WINGTIP_MOCK_PORT=18081
-if [ "$MODE" = voice ]; then
-  export WINGTIP_MOCK_SCENARIO=voice
+case "$MODE" in
+  voice)   export WINGTIP_MOCK_SCENARIO=voice ;;
+  compact) export WINGTIP_MOCK_SCENARIO=compact ;;
+esac
+if [ "$MODE" != fullstack ]; then
   export WINGTIP_MOCK_LOG="$WORK/mock-requests.log"
   : > "$WORK/mock-requests.log"
 fi
@@ -342,11 +355,18 @@ WINGTIP_TEST_FULL_E2E=1 WINGTIP_STUB_NODE_ID="$NODE" WINGTIP_STUB_LOG="$WORK/stu
 
 # ---- Phase B: the REAL BINARY, start to finish
 echo "== PHASE B: the wingtip binary, start to finish ($( [ "$MODE" = voice ] && echo 'driven by the microphone' || echo 'terminal chat' ))"
+# compact mode: a small context window so the auto-compaction pass fires
+# for real mid-task (images estimate ~1200 tokens, so turn 1 already
+# crosses 80% of 1500) — exactly the "context coming close to full"
+# condition on a small local VLM, compressed.
+CTX_LINE=""
+[ "$MODE" = compact ] && CTX_LINE="context_window = 1500"
 cat > "$WORK/home/.config/wingtip/wingtip.toml" <<EOF
 [inference]
 mode = "local-server"
 base_url = "$MOCK_URL"
 model = "mock-vision"
+$CTX_LINE
 
 [ui]
 chat = "tui"
@@ -412,10 +432,12 @@ cat "$WORK/stub.log" 2>/dev/null || echo "(empty)"
 if [ "$MODE" = voice ]; then
   echo "-------- VOICE SHIM LOG (real subprocess calls) --------"
   cat "$WORK/voiceshim.log" 2>/dev/null || echo "(empty)"
-  echo "-------- MOCK MODEL REQUEST LOG --------"
-  cat "$WORK/mock-requests.log" 2>/dev/null || echo "(empty)"
   echo "-------- PIPER/PLAYBACK LOG --------"
   cat "$WORK/piper-synth.log" 2>/dev/null || echo "(empty)"
+fi
+if [ "$MODE" != fullstack ]; then
+  echo "-------- MOCK MODEL REQUEST LOG --------"
+  cat "$WORK/mock-requests.log" 2>/dev/null || echo "(empty)"
 fi
 echo "---------------------------------------"
 
@@ -459,6 +481,26 @@ PYEOF
   N_MIC=$(grep -c "^mic> " "$WORK/transcript.out")
   [ "$N_TASKS" -le "$N_MIC" ] || FAIL "$N_TASKS tasks from $N_MIC spoken utterances (AEC/barge-in self-hear)"
   echo "FULL-STACK VOICE E2E: PASSED — spoken task → real STT → agent → real stack → spoken replies, no self-interrupt"
+elif [ "$MODE" = compact ]; then
+  # 1. the auto-compaction pass fired for real (the agent logs it)
+  grep -q "compacted transcript" "$WORK/wingtip.err" \
+    || FAIL "compaction never fired (context_window=1500, threshold 1200 tokens)"
+  # 2. the compaction request really went to the model (free text, no
+  #    grammar), and the compacted history really served later turns
+  python3 - "$WORK/mock-requests.log" <<'PYEOF' \
+    || FAIL "the compaction pass never reached the model / never replaced the history"
+import json, sys
+reqs = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+texts = [m.get("text", "") for r in reqs for m in r]
+saw_compress = any("Compress the task history" in t for t in texts)
+saw_summary = any("[CONTEXT SUMMARY]" in t for t in texts)
+sys.exit(0 if (saw_compress and saw_summary) else 1)
+PYEOF
+  # 3. the task ran to completion ON the compacted transcript
+  grep -q "+ /C 250 250" "$WORK/transcript.out" || FAIL "the /C action never executed"
+  grep -q '+ /I "hello e2e"' "$WORK/transcript.out" || FAIL "the /I typing action never executed after compaction"
+  grep -q "ok  done:" "$WORK/transcript.out" || FAIL "the task never completed on the compacted history"
+  echo "FULL-STACK COMPACT E2E: PASSED — context filled → compaction fired → summary served the rest of the task → completion"
 else
   grep -q "full stack" "$WORK/transcript.out" || FAIL "task never produced output"
   grep -q '+ /I "hello e2e"' "$WORK/transcript.out" || FAIL "the /I typing action never executed"

@@ -144,7 +144,12 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 				script = s.scripts[len(s.scripts)-1]
 			}
 		}
-		if s.Strict && script.Status == 0 && !s.Grammarless {
+		if s.Strict && script.Status == 0 && !s.Grammarless && rec.Grammar != "" {
+			// only replies to GRAMMAR-CONSTRAINED requests must be
+			// valid turns — a real grammar server cannot produce
+			// anything else. Free-text requests (the @T reasoning
+			// pass, compaction) legitimately get plain text, and the
+			// old check here rejected exactly those with a 500.
 			if _, err := protocol.Parse(script.Text); err != nil {
 				s.mu.Unlock()
 				http.Error(w, "scripted reply is not a turn the wingtip grammar allows: "+err.Error(), http.StatusInternalServerError)
