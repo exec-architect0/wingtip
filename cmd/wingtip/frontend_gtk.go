@@ -88,3 +88,6 @@ func feedGUI(events <-chan bus.Event, g *ui.GTKFrontend) {
 		}
 	}
 }
+
+// Label names the GTK front end in the startup log.
+func (f *gtkFE) Label() string { return "gtk chat window" }

@@ -35,9 +35,9 @@ type Recorded struct {
 
 // RecMessage is a recorded chat message.
 type RecMessage struct {
-	Role   string
-	Text   string
-	Images int
+	Role   string `json:"role"`
+	Text   string `json:"text"`
+	Images int    `json:"images"`
 }
 
 type wireReq struct {
