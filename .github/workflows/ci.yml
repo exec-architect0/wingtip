@@ -172,8 +172,28 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y kwin-wayland pipewire wireplumber xdg-desktop-portal dbus libpipewire-0.3-dev pkg-config
+      # Ubuntu's portal build segfaults at Start on Azure runner hardware
+      # — the full record is in the e2e-real-portal job below. The only
+      # configuration verified green on runners is the Debian STABLE
+      # core with every bus-activated helper service removed; pin
+      # exactly that here too, since this job drives the same core
+      # Start path (plus OpenPipeWireRemote into the real daemon).
+      - name: pin the Debian stable portal, disable bus activation
+        run: |
+          sudo rm -f /usr/share/dbus-1/services/org.freedesktop.portal.*.service \
+                     /usr/share/dbus-1/services/org.freedesktop.impl.portal.*.service
+          POOL=https://deb.debian.org/debian/pool/main/x/xdg-desktop-portal
+          ok=""
+          for f in xdg-desktop-portal_1.20.3+ds-1_amd64.deb xdg-desktop-portal_1.20.2-1_amd64.deb; do
+            if curl -sfL -o /tmp/xdp.deb "$POOL/$f"; then echo "pinned $f"; ok=1; break; fi
+          done
+          if [ -z "$ok" ]; then
+            echo "could not pin a Debian portal build"; exit 1
+          fi
+          mkdir -p /tmp/xdp-plain && dpkg -x /tmp/xdp.deb /tmp/xdp-plain
+          ldd /tmp/xdp-plain/usr/libexec/xdg-desktop-portal | grep 'not found' && exit 1 || true
       - name: full-stack run (phase A assertions + phase B binary)
-        run: dbus-run-session -- scripts/run-full-stack-e2e.sh
+        run: dbus-run-session -- env PORTAL_BIN=/tmp/xdp-plain/usr/libexec/xdg-desktop-portal scripts/run-full-stack-e2e.sh
 
   e2e-real-portal:
     name: portal flow against the REAL xdg-desktop-portal

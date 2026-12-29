@@ -10,7 +10,7 @@ The full-stack release. For the first time, wingtip's ENTIRE Wayland path runs s
 
 ### Added — the full-stack harness
 - scripts/run-full-stack-e2e.sh + internal/e2ewayland: phase A asserts REAL frames (non-uniform video data), a second capture, the layer-shell overlay on real kwin, and exact input coordinates/keycodes on the portal wire; phase B runs the real binary (config → GBNF verify → consent → capture connect → tooltip → chat) and drives a scripted grammar-strict task to completion, printing the full transcript and the backend wire log.
-- A new CI job installs kwin-wayland, pipewire, wireplumber, xdg-desktop-portal and libpipewire-0.3-dev from apt and runs the whole thing on every push.
+- A new CI job installs kwin-wayland, pipewire, wireplumber and libpipewire-0.3-dev from apt and runs the whole thing on every push; the portal core is the Debian stable build (Ubuntu's segfaults at Start on GitHub's runner hardware — the full record is in the e2e-real-portal job), with bus activation disabled so only the harness can start one.
 - llmtest.NewOn: the scripted model server can bind a fixed address (the standalone mock-model binary behind phase B).
 
 ## [0.2.8] — 2026-12-29

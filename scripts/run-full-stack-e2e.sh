@@ -41,7 +41,20 @@ trap cleanup EXIT
 
 # ---- environment: real components from PATH, or the sandbox extraction
 KWIN_BIN=${KWIN_BIN:-$(command -v kwin_wayland || echo /tmp/kwin/ux/usr/bin/kwin_wayland)}
-PORTAL_BIN=${PORTAL_BIN:-$(command -v xdg-desktop-portal || echo /tmp/xdp/ux/usr/libexec/xdg-desktop-portal)}
+# The portal daemon is NOT in PATH on Debian/Ubuntu (it lives in
+# /usr/libexec, only bus-activation references it) — try every known
+# location before failing, so the same script runs on apt runners and
+# against the sandbox extraction.
+PORTAL_BIN=${PORTAL_BIN:-}
+if [ -z "$PORTAL_BIN" ]; then
+  for c in "$(command -v xdg-desktop-portal || true)" \
+           /tmp/xdp/ux/usr/libexec/xdg-desktop-portal \
+           /usr/libexec/xdg-desktop-portal \
+           /usr/lib/xdg-desktop-portal/xdg-desktop-portal; do
+    if [ -n "$c" ] && [ -x "$c" ]; then PORTAL_BIN="$c"; break; fi
+  done
+fi
+[ -n "$PORTAL_BIN" ] || FAIL "no xdg-desktop-portal binary found (set PORTAL_BIN)"
 PW_BIN=${PW_BIN:-$(command -v pipewire || echo /tmp/kwin/ux/usr/bin/pipewire)}
 PWCLI_BIN=${PWCLI_BIN:-$(command -v pw-cli || echo /tmp/kwin/ux/usr/bin/pw-cli)}
 if [ -d /tmp/kwin/ux ]; then
