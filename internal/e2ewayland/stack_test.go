@@ -122,6 +122,12 @@ func TestFullStackCaptureAndInput(t *testing.T) {
 	if !nonUniform(frame.Image) {
 		t.Fatal("frame is uniform — no real video data arrived")
 	}
+	// SMPTE ground truth: the test source renders the SMPTE color bars;
+	// the 7 top-strip bars have KNOWN colors, so this check catches
+	// channel swaps that a mere non-uniform check can never see (a
+	// blue/red swap is plenty "non-uniform"). 75% bars: white, yellow,
+	// cyan, green, magenta, red, blue.
+	smpteProbe(t, frame.Image)
 	// a second capture proves the stream stays live
 	if _, err := cap.Capture(ctx); err != nil {
 		t.Fatalf("second capture: %v", err)
@@ -174,4 +180,42 @@ func nonUniform(img image.Image) bool {
 		}
 	}
 	return false
+}
+
+// smpteExpected is the SMPTE top-strip bar order with their channel
+// relationships (75% amplitude): a channel swap or a wrong byte order
+// in the converter cannot produce this sequence.
+var smpteExpected = []struct {
+	name          string
+	rHi, gHi, bHi bool
+}{
+	{"white", true, true, true},
+	{"yellow", true, true, false},
+	{"cyan", false, true, true},
+	{"green", false, true, false},
+	{"magenta", true, false, true},
+	{"red", true, false, false},
+	{"blue", false, false, true},
+}
+
+// smpteProbe samples the 7 bar centers of the SMPTE top strip and
+// checks the channel pattern of each. It also LOGS the exact sampled
+// RGB triplets — when it fails, the printed values are the ground
+// truth from which the converter's byte order can be corrected.
+func smpteProbe(t *testing.T, img image.Image) {
+	t.Helper()
+	b := img.Bounds()
+	const hi = 100 // 75%-bar channels are ~191, pad/error ~0
+	for i, want := range smpteExpected {
+		x := b.Min.X + int((float64(i)+0.5)*float64(b.Dx())/7.0)
+		y := b.Min.Y + b.Dy()/4
+		r, g, bl, _ := img.At(x, y).RGBA()
+		r8, g8, b8 := uint8(r>>8), uint8(g>>8), uint8(bl>>8)
+		t.Logf("smpte bar %d (%s): sampled RGB=(%d,%d,%d)", i, want.name, r8, g8, b8)
+		rHi, gHi, bHi := r8 >= hi, g8 >= hi, b8 >= hi
+		if rHi != want.rHi || gHi != want.gHi || bHi != want.bHi {
+			t.Errorf("smpte bar %d (%s): got RGB=(%d,%d,%d), want channels hi/hi/hi=(%v,%v,%v)",
+				i, want.name, r8, g8, b8, want.rHi, want.gHi, want.bHi)
+		}
+	}
 }

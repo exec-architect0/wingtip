@@ -251,6 +251,28 @@ jobs:
       - name: auto-compaction run (context fills, compaction fires, task finishes)
         run: dbus-run-session -- env PORTAL_BIN=/tmp/xdp-plain/usr/libexec/xdg-desktop-portal scripts/run-full-stack-e2e.sh compact
 
+  e2e-kwin-contract:
+    name: kwin 6.3.6 screencast contract (both negotiation branches)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with: { go-version: '1.27' }
+      # THE negotiation contract that broke on every real-GPU Plasma
+      # desktop (v0.2.11: "capture failed 3 times: pipewire: stream
+      # failed"): a source built from kwin 6.3.6's own screencast code
+      # offers DMA-BUF pods first (modifier MANDATORY|DONT_FIXATE) and
+      # DmaBuf-ONLY buffers on the GPU branch, 2..4 buffers with a
+      # memfd fallback otherwise. The production capture client must
+      # negotiate BOTH branches cleanly; the pre-fix consumer died with
+      # "error alloc buffers: Invalid argument" in each.
+      - name: install pipewire + wireplumber + session bus
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pipewire wireplumber dbus libpipewire-0.3-dev pkg-config
+      - name: kwin screencast contract, memfd + dmabuf branches
+        run: dbus-run-session -- scripts/run-kwinmock-test.sh
+
   e2e-real-portal:
     name: portal flow against the REAL xdg-desktop-portal
     runs-on: ubuntu-latest
