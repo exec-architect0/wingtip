@@ -41,6 +41,10 @@ type mockCompositor struct {
 	conns      []*net.UnixConn   // live client connections (for Drop)
 	closed     bool
 	frameCount atomic.Int64 // per-frame pixel variation
+	// neverConfigure: accept get_layer_surface but NEVER send the
+	// configure — the exact compositor behavior that froze a real
+	// Plasma startup when the initial wait was unbounded
+	neverConfigure bool
 
 	// screencopy manager version as advertised (1 → no buffer_done
 	// event; the buffer event alone allows the copy). Derived from the
@@ -499,7 +503,11 @@ func (m *mockCompositor) handle(c *net.UnixConn, obj uint32, opcode uint16, body
 			layerID := r.Uint32()
 			m.mu.Lock()
 			m.binds[layerID] = "zwlr_layer_surface_v1"
+			never := m.neverConfigure
 			m.mu.Unlock()
+			if never {
+				return 0 // the silent compositor: no configure, ever
+			}
 			// configure: serial=1, w=0,h=0 (client-driven size)
 			m.sendEvent(c, layerID, layerSurfaceEvConfigure, []uint32{1, 0, 0})
 			return 0

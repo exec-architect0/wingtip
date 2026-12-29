@@ -99,3 +99,40 @@ func TestLiveCompositorHangup(t *testing.T) {
 	}
 	c2.Close()
 }
+
+// TestLiveOverlay drives the REAL compositor's layer-shell path: the
+// exact call that froze a real Plasma startup (NewOverlay waiting
+// forever for the first configure). Against a live compositor every
+// outcome is informative and none may hang: success within the bound,
+// or the bounded "tooltip disabled" error — never silence.
+func TestLiveOverlay(t *testing.T) {
+	if os.Getenv("WINGTIP_TEST_LIVE_WAYLAND") == "" {
+		t.Skip("set WINGTIP_TEST_LIVE_WAYLAND=1 with a live WAYLAND_DISPLAY to run")
+	}
+	c, err := ConnectClient("")
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	defer c.Close()
+	if !c.HasLayerShell() {
+		t.Skipf("compositor has no layer-shell (advertised: screencopy=%v ext=%v)", c.HasScreencopy(), c.HasExtCopy())
+	}
+	ov, err := NewOverlay(c)
+	if err != nil {
+		// a compositor that never configures must fail BOUNDED — the
+		// unbounded version of this wait froze a real Plasma desktop
+		t.Logf("overlay unavailable on this compositor (bounded): %v", err)
+		return
+	}
+	defer ov.Close()
+	if err := ov.Show("live test", 10, 10); err != nil {
+		t.Fatalf("Show against the live compositor: %v", err)
+	}
+	if ov.Bounds().Empty() {
+		t.Fatal("overlay bounds must be visible after Show")
+	}
+	if err := ov.Hide(); err != nil {
+		t.Fatalf("Hide: %v", err)
+	}
+	t.Log("layer-shell overlay works against the real compositor")
+}
