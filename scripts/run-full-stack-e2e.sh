@@ -29,12 +29,21 @@ GO=${GO:-go}
 WORK=${WORK:-$(mktemp -d)}
 echo "HARNESS WORK DIR: $WORK"
 FAIL() { echo "FULL-STACK E2E: FAILED — $1" >&2; exit 1; }
+PORTAL_PID=""
 cleanup() {
   pkill -x wingtip 2>/dev/null || true
-  pkill -f xdg-desktop-portal 2>/dev/null || true
+  # END-ANCHORED on purpose: the CI wrapper carries the portal PATH in
+  # its own command line (dbus-run-session -- env PORTAL_BIN=…/xdg-
+  # desktop-portal scripts/…), and a bare -f pattern matches the WRAPPER
+  # — killing the job itself after the harness already passed (exit 143
+  # on the first runner run). Match only processes whose command line
+  # IS the portal binary, and kill our own instance by pid regardless.
+  pkill -f '/xdg-desktop-portal$' 2>/dev/null || true
+  [ -n "$PORTAL_PID" ] && kill "$PORTAL_PID" 2>/dev/null || true
   pkill -x stub-backend 2>/dev/null || true
   pkill -x kwin_wayland 2>/dev/null || true
   pkill -x pipewire 2>/dev/null || true
+  pkill -x wireplumber 2>/dev/null || true
   pkill -x mock-model 2>/dev/null || true
 }
 trap cleanup EXIT
@@ -109,9 +118,11 @@ context.objects = [
 EOF
 export PIPEWIRE_CONFIG_DIR="$WORK/pw"
 # a stale socket or an orphan daemon from a previous run must never be
-# mistaken for this run's daemon
+# mistaken for this run's daemon (portal pattern end-anchored: see the
+# cleanup trap for why a bare -f would kill the CI wrapper itself)
 pkill -x pipewire 2>/dev/null || true
 pkill -x wireplumber 2>/dev/null || true
+pkill -f '/xdg-desktop-portal$' 2>/dev/null || true
 sleep 0.5
 rm -f "$XDG_RUNTIME_DIR"/pipewire-0*
 "$PW_BIN" >"$WORK/pw.log" 2>&1 &
@@ -165,6 +176,7 @@ gdbus wait --session --timeout 2 "$STUB_NAME" 2>/dev/null || FAIL "stub backend 
 # no bus activation: only the harness starts a portal
 sudo rm -f /usr/share/dbus-1/services/org.freedesktop.portal.Desktop.service 2>/dev/null || rm -f /usr/share/dbus-1/services/org.freedesktop.portal.Desktop.service 2>/dev/null || true
 "$PORTAL_BIN" >"$WORK/xdp.log" 2>&1 &
+PORTAL_PID=$!
 for i in $(seq 1 50); do if gdbus wait --session --timeout 1 org.freedesktop.portal.Desktop 2>/dev/null; then break; fi; sleep 0.2; done
 gdbus wait --session --timeout 2 org.freedesktop.portal.Desktop 2>/dev/null || { cat "$WORK/xdp.log"; FAIL "portal core never came up"; }
 echo "== portal: real core up, instant consent via stub backend"
