@@ -186,6 +186,23 @@ func waylandInput(wl *wayland.Client, captureNeedsPortal bool) (agent.Actor, [2]
 			}
 			portalErr = err
 			p.Close()
+		} else if devices&(portal.DevicePointer) != 0 && captureNeedsPortal && len(p.Streams()) == 0 {
+			// input was granted but NO SCREEN was shared — on this
+			// compositor the portal is also the ONLY capture source,
+			// so the session is useless. Name the real cause (the
+			// combined dialog's screen part was skipped, or source
+			// selection itself failed) and clear the partial grant so
+			// the next run shows the full dialog again.
+			p.Close()
+			if serr := p.SourcesFailure(); serr != nil {
+				return nil, [2]int{}, fmt.Errorf(
+					"the portal consent granted input, but selecting a screen to share failed: %v\n"+
+						"the partial grant was cleared — re-run wingtip and select a screen in the dialog", serr)
+			}
+			return nil, [2]int{}, fmt.Errorf(
+				"the portal consent granted input, but no screen was shared\n" +
+					"re-run wingtip and SELECT A SCREEN (check the screen-sharing option) in the consent dialog\n" +
+					"the partial input-only grant was cleared, so the dialog will re-appear")
 		} else if devices&(portal.DevicePointer) != 0 {
 			// the stream's logical size — what the portal maps absolute
 			// pointer motion onto — from the session's ScreenCast stream

@@ -123,7 +123,10 @@ func (s *rdStub) Start(handle, session dbus.ObjectPath, appID, parentWindow stri
 	// STREAM-LESS so the scenarios pin the input-only degradation
 	// instead of vacuously passing through the streamed path
 	switch mode() {
-	case "failsel", "nosc", "crash":
+	case "failsel", "nosc", "crash", "partial", "selerr":
+		// stream-less. partial = the user allowed input but shared no
+		// screen in the combined dialog (the real-world partial
+		// grant); selerr = source selection itself failed.
 		return 0, map[string]dbus.Variant{
 			"devices":       dbus.MakeVariant(uint32(7)),
 			"restore_token": dbus.MakeVariant("12345678-1234-1234-1234-123456789abc"),
@@ -187,8 +190,14 @@ func (s *scStub) CreateSession(handle, session dbus.ObjectPath, appID string, op
 
 func (s *scStub) SelectSources(handle, session dbus.ObjectPath, appID string, opts map[string]dbus.Variant) (uint32, map[string]dbus.Variant, *dbus.Error) {
 	s.log.record("sc_select_sources", opts)
-	if mode() == "failsel" {
-		return 1, map[string]dbus.Variant{}, nil // source selection refused
+	switch mode() {
+	case "failsel":
+		return 1, map[string]dbus.Variant{}, nil // declined: response code 1
+	case "selerr":
+		// a hard D-Bus method error (backend bug / validation): the
+		// client must RECORD this, not swallow it
+		return 0, nil, dbus.NewError("org.freedesktop.portal.Error.Failed",
+			[]any{"xdg-desktop-portal-kde crashed selecting sources"})
 	}
 	return 0, map[string]dbus.Variant{}, nil
 }

@@ -22,7 +22,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 GO=${GO:-go}
-MODES=${1:-"full slow deny crash failsel nosc corekill"}
+MODES=${1:-"full slow deny crash failsel nosc corekill partial selerr"}
 PORTAL_BIN=${PORTAL_BIN:-$(command -v xdg-desktop-portal || true)}
 if [ -z "$PORTAL_BIN" ]; then
   PORTAL_BIN=/usr/libexec/xdg-desktop-portal

@@ -82,6 +82,9 @@ type Actor struct {
 	// ScreenCast availability (checked once, mu-guarded)
 	castChecked bool
 	castOK      bool
+	// SelectSources error from the last StartSession (nil when the
+	// call was not made or succeeded)
+	sourcesErr error
 
 	// virtual pointer position for RELATIVE motion (input-only sessions
 	// have no stream, so the core rejects every absolute coordinate:
@@ -326,17 +329,30 @@ func (a *Actor) startSession(restore string) (uint32, error) {
 	// RemoteDesktop-only portal must not be poked with ScreenCast
 	// calls (a real 1.21 core segfaulted in that path).
 	if a.castAvailable() {
+		// Combined-session persistence is owned by the RemoteDesktop
+		// half (SelectDevices carries persist_mode + restore_token):
+		// the real core REJECTS restore tokens on the ScreenCast half
+		// of a combined session ("Remote desktop sessions cannot
+		// persist") — a stale token here once hard-failed source
+		// selection and, swallowed, silently degraded the session to
+		// input-only. No persist options on SelectSources, ever.
 		opts := map[string]dbus.Variant{
-			"types":        dbus.MakeVariant(uint32(1)), // monitor
-			"multiple":     dbus.MakeVariant(false),
-			"persist_mode": dbus.MakeVariant(uint32(2)),
-		}
-		if restore != "" {
-			opts["restore_token"] = dbus.MakeVariant(restore)
+			"types":    dbus.MakeVariant(uint32(1)), // monitor
+			"multiple": dbus.MakeVariant(false),
 		}
 		if _, err := a.requestOn(session, ifaceCast+".SelectSources", opts); err != nil {
-			// RemoteDesktop-only flows (input without capture) stay usable
-			_ = err
+			// The REAL core CLOSES the session on any non-zero
+			// SelectSources response (declined dialog, backend error):
+			// Start on the corpse once surfaced as a baffling
+			// "Invalid session". Record the failure, release the
+			// session, and return it — it IS the user's answer (a
+			// code-1 decline classifies as a user denial; everything
+			// else is retryable, and callers decide the fallback).
+			a.mu.Lock()
+			a.sourcesErr = err
+			a.mu.Unlock()
+			a.closePending()
+			return 0, err
 		}
 	}
 
@@ -364,11 +380,27 @@ func (a *Actor) startSession(restore string) (uint32, error) {
 		a.streamW, a.streamH = a.streams[0].W, a.streams[0].H
 	}
 	a.mu.Unlock()
-	if tok, ok := startRes["restore_token"].Value().(string); ok && tok != "" {
+	if streams := a.Streams(); len(streams) == 0 {
+		// An input-only grant must NEVER be persisted: the restore
+		// token would silently auto-restore "no screen selected" on
+		// every future run — the user would never see the screen
+		// selection again while capture stays broken. Clear any
+		// stored token too, so the next run asks fresh.
+		clearToken()
+	} else if tok, ok := startRes["restore_token"].Value().(string); ok && tok != "" {
 		saveToken(tok)
 	}
 	devices, _ := startRes["devices"].Value().(uint32)
 	return devices, nil
+}
+
+// SourcesFailure returns the ScreenCast SelectSources error from the
+// last StartSession, if any — input-only flows tolerate it, but
+// callers whose capture depends on the portal must surface it.
+func (a *Actor) SourcesFailure() error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.sourcesErr
 }
 
 // castAvailable reports whether the portal exports the ScreenCast
@@ -384,9 +416,14 @@ func (a *Actor) castAvailable() bool {
 	}
 	a.mu.Unlock()
 	// reading the interface's version property is the availability
-	// probe libportal-style clients use
+	// probe libportal-style clients use. ONLY an explicit "no such
+	// interface" answer counts as absent — a transport hiccup, a busy
+	// core or an unusual property layout once made this probe fail on
+	// a real desktop and silently skipped the whole ScreenCast half:
+	// the user got an input-only dialog and could never share a
+	// screen. Unknown errors fall back to TRYING ScreenCast.
 	_, err := a.conn.Object(portalBusName, portalPath).GetProperty(ifaceCast + ".version")
-	ok := err == nil
+	ok := err == nil || !strings.Contains(strings.ToLower(err.Error()), "no such interface")
 	a.mu.Lock()
 	a.castChecked, a.castOK = true, ok
 	a.mu.Unlock()

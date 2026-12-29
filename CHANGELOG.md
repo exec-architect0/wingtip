@@ -1,3 +1,22 @@
+## [0.2.6] — 2026-12-29
+
+The partial-grant release. A real KDE desktop reported: consent dialog appeared, input was granted — and wingtip died at capture with no ScreenCast stream. Three of this release's four client bugs were in the combined-session consent flow itself, and every one of them was found by extending the real-portal matrix with the exact reported scenario.
+
+### Fixed — the partial-grant failure chain
+- **An input-only grant is never persisted.** A Start that returns devices but no streams used to save its restore token — which then silently auto-restored "no screen selected" on every future run: the screen-selection dialog would never appear again while capture stayed broken, forever. The token is now cleared on any stream-less grant, so the next run always asks fresh (pinned by the new partial scenario and a mock unit test, including the stale-token-clearing path).
+- **Combined-session persistence belongs to SelectDevices only.** The real core rejects restore tokens on the ScreenCast half of a combined session ("Remote desktop sessions cannot persist") — a stale token hard-failed source selection, which was then swallowed, silently degrading the session to input-only. SelectSources now carries only types/multiple, exactly as the core's own rule demands.
+- **A declined screen part is the user's answer, not "Invalid session".** The core closes the session on any non-zero SelectSources response; the client used to ignore the decline and call Start on the corpse, surfacing a baffling protocol error. The SelectSources failure now surfaces immediately: a code-1 decline classifies as a user denial (never retried — a retry only spams another dialog), everything else as retryable (the input-only recovery path stays available where capture comes from the compositor). The failure is recorded and reachable via `Actor.SourcesFailure()`.
+- **The ScreenCast availability probe can no longer skip the half silently.** Only an explicit "no such interface" counts as absent; any other probe error (transport hiccup, busy core, unusual property layout) now falls back to TRYING ScreenCast — a glitch once skipped the whole half and the user got an input-only dialog with no way to share a screen.
+
+### Fixed — when capture needs the portal
+On compositors that advertise no capture protocol (older Plasma is exactly that), a stream-less session is fatal — and the error now says what actually happened and what to do: whether source selection itself failed (with its reason), or the combined dialog's screen part was skipped, and that the partial grant was cleared so re-running wingtip brings the dialog back.
+
+### Fixed — doctor's capture row stops lying
+The Wayland capture row was hardcoded "✓ screencopy / ext-image-copy-capture" — printed on a kwin with neither protocol while the run died at portal capture. It now reports what the compositor actually advertises (live probe), and when neither protocol exists it says capture depends entirely on the portal granting a screen and points at `wingtip doctor --consent`.
+
+### Added — sustainable coverage for the reported failure class
+Two new real-portal scenarios (nine total), both born from the user report: `partial` (input granted, no screen shared — session succeeds stream-less, token never persists, a stale token is cleared) and `selerr` (source selection hard-fails — the core's sanitized DeclinedError code 2 must classify retryable, and the raw decline must classify as a user denial). Plus an always-run mock unit test pinning the never-persist rule, and a stub-backend mode for each scenario so CI reproduces the desktop behavior on every push.
+
 ## [0.2.5] — 2026-12-29
 
 The hardening release: a repo-wide error-handling pass, then a four-way audit whose findings were all fixed and verified — including two HIGH shell-gate bypasses, an X11 authentication break, a nil-signal crash path, and the AEC's silent-disengagement root cause.

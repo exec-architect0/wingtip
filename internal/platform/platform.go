@@ -163,7 +163,21 @@ func Doctor(sess Session, probe func(string) string) []Check {
 		add("input", "XTest", true, "")
 		add("overlay", "override-redirect + XShape click-through", true, "")
 	case SessionWayland:
-		add("capture", "screencopy / ext-image-copy-capture (compositor protocol)", true, "")
+		// the capture row reflects what the compositor ACTUALLY
+		// advertises (probed live by cmdDoctor) — a hardcoded
+		// "✓ screencopy / ext-image-copy" once printed on a desktop
+		// whose kwin has neither protocol, while the run died at the
+		// portal capture path
+		switch probe("wl_capture") {
+		case "screencopy":
+			add("capture", "wlr-screencopy (compositor protocol)", true, "")
+		case "ext":
+			add("capture", "ext-image-copy-capture (compositor protocol)", true, "")
+		case "none":
+			ok := probe("portal_probe") == "ok"
+			add("capture", "portal ScreenCast (this compositor advertises no capture protocol)", ok,
+				"capture depends entirely on the portal granting a screen — verify with `wingtip doctor --consent`")
+		}
 		// the input row reflects a REAL portal round trip when the
 		// probe ran (cmdDoctor); before, it was hardcoded ✓ while the
 		// actual run failed on the very same machine
