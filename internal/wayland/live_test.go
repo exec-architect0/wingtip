@@ -6,6 +6,29 @@ import (
 	"time"
 )
 
+// waitOutputSize polls a live client for its first decoded output mode.
+// The wire does not promise the mode event has arrived by the time
+// ConnectClient returns: kwin's virtual output has been observed
+// delivering geometry/mode a roundtrip AFTER the bind's sync callback
+// on fresh connections, and an instantaneous check races that — the
+// same suite passed and failed the same commit minutes apart. A
+// roundtrip per iteration flushes anything the compositor queued.
+func waitOutputSize(c *Client) (int, int, bool) {
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if w, h, ok := c.OutputSize(); ok {
+			return w, h, true
+		}
+		if time.Now().After(deadline) {
+			return 0, 0, false
+		}
+		if err := c.roundTrip(); err != nil {
+			return 0, 0, false
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 // TestLiveCompositor connects to a REAL Wayland compositor (whatever
 // WAYLAND_DISPLAY points at) and verifies the core protocol path end to
 // end: registry globals parsed from real wire bytes, core objects bound,
@@ -35,8 +58,9 @@ func TestLiveCompositor(t *testing.T) {
 			t.Errorf("live compositor does not advertise %s", iface)
 		}
 	}
-	// at least one output with a real mode
-	w, h, ok := c.OutputSize()
+	// at least one output with a real mode (polled: the mode event is
+	// not guaranteed to have arrived the instant ConnectClient returns)
+	w, h, ok := waitOutputSize(c)
 	if !ok {
 		t.Errorf("no wl_output mode event decoded from the live compositor")
 	} else if w <= 0 || h <= 0 {
@@ -66,7 +90,7 @@ func TestLiveCompositor(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second connect: %v", err)
 	}
-	if _, _, ok := c2.OutputSize(); !ok {
+	if _, _, ok := waitOutputSize(c2); !ok {
 		t.Errorf("second connection saw no output mode")
 	}
 	c2.Close()
