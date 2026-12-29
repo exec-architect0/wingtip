@@ -1,6 +1,7 @@
 package portal
 
 import (
+	"errors"
 	"os"
 	"strings"
 	"testing"
@@ -71,6 +72,10 @@ func TestRealPortalSession(t *testing.T) {
 		scenarioNoScreenCast(t)
 	case "corekill":
 		scenarioCoreDied(t)
+	case "partial":
+		scenarioPartialGrant(t)
+	case "selerr":
+		scenarioSelectSourcesError(t)
 	default:
 		t.Fatalf("unknown scenario %q", scenario())
 	}
@@ -206,29 +211,27 @@ func scenarioBackendCrash(t *testing.T) {
 	a2.Close()
 }
 
-// scenarioSelectSourcesFailed: source selection is refused. The
-// combined Start still succeeds (the backend answers Start without
-// streams), and the session is usable input-only — the degradation
-// must not lose the input devices.
+// scenarioSelectSourcesFailed: the user DECLINES the screen part of
+// the combined dialog. The real core closes the session on any
+// non-zero SelectSources response, so Start can never succeed — the
+// decline must surface as a user denial (never retried: a retry only
+// spams another dialog), not as a baffling "Invalid session".
 func scenarioSelectSourcesFailed(t *testing.T) {
 	a := waitForPortal(t)
-	devices, err := a.StartSession()
-	if err != nil {
-		t.Fatalf("StartSession with failed source selection: %v", err)
+	_, err := a.StartSession()
+	if err == nil {
+		a.Close()
+		t.Fatal("a declined source selection must fail the session — the core has closed it")
 	}
-	if devices&DevicePointer == 0 {
-		t.Fatalf("input devices lost when sources failed: %d", devices)
+	if !IsUserDenial(err) {
+		t.Fatalf("the declined screen part must classify as a user denial: %v", err)
 	}
-	// the degradation itself: failed source selection must leave the
-	// session stream-less (a phantom-stream regression passed this
-	// scenario untouched before this assert existed)
-	if streams := a.Streams(); len(streams) != 0 {
-		t.Fatalf("failed source selection must degrade to input-only, got streams: %+v", streams)
+	if IsRetryableFailure(err) {
+		t.Fatalf("a user denial must never be retried: %v", err)
 	}
-	if err := a.Click(300, 200); err != nil {
-		t.Fatalf("Click on the degraded session: %v", err)
+	if serr := a.SourcesFailure(); serr == nil {
+		t.Fatal("the SelectSources failure must be recorded")
 	}
-	a.Close()
 }
 
 // scenarioNoScreenCast: a portal without any ScreenCast interface
@@ -252,6 +255,65 @@ func scenarioNoScreenCast(t *testing.T) {
 		t.Fatalf("Click without ScreenCast: %v", err)
 	}
 	a.Close()
+}
+
+// scenarioPartialGrant: the user allows input but shares no screen in
+// the combined dialog — the exact real-world KDE report. The session
+// must succeed with devices and NO streams, the restore token must NOT
+// be persisted (auto-restoring "no screen" would wedge capture
+// forever), and a pre-existing stored token must be cleared so the
+// next run asks fresh.
+func scenarioPartialGrant(t *testing.T) {
+	saveToken("12345678-1234-1234-1234-123456789abc")
+	a := waitForPortal(t)
+	devices, err := a.StartSession()
+	if err != nil {
+		t.Fatalf("partial grant must still start the session: %v", err)
+	}
+	if devices&DevicePointer == 0 {
+		t.Fatalf("devices mask %d lacks pointer", devices)
+	}
+	if streams := a.Streams(); len(streams) != 0 {
+		t.Fatalf("partial grant must have no streams: %+v", streams)
+	}
+	if serr := a.SourcesFailure(); serr != nil {
+		t.Fatalf("source selection succeeded in this scenario: %v", serr)
+	}
+	if tok := savedToken(); tok != "" {
+		t.Fatalf("an input-only grant must never persist its token (got %q) — it would auto-restore 'no screen' forever", tok)
+	}
+	a.Close()
+}
+
+// scenarioSelectSourcesError: the backend hard-fails source selection
+// (a D-Bus method error). The core closes the session all the same,
+// so the failure must surface — classified retryable (not a user
+// denial), carrying the backend's reason, never swallowed into
+// "Invalid session".
+func scenarioSelectSourcesError(t *testing.T) {
+	a := waitForPortal(t)
+	_, err := a.StartSession()
+	if err == nil {
+		a.Close()
+		t.Fatal("a hard source-selection failure must fail the session")
+	}
+	if IsUserDenial(err) {
+		t.Fatalf("a backend crash is not a user denial: %v", err)
+	}
+	if !IsRetryableFailure(err) {
+		t.Fatalf("a backend crash must be retryable-classified: %v", err)
+	}
+	// the CORE converts a backend method error into Response code 2
+	// ("the interaction ended unexpectedly") — the sanitized shape is
+	// what a real desktop sends, so that is what the client must
+	// classify correctly
+	var de *DeclinedError
+	if !errors.As(err, &de) || de.Code != 2 {
+		t.Fatalf("a backend crash must surface as DeclinedError code 2, got %#v", err)
+	}
+	if serr := a.SourcesFailure(); serr == nil {
+		t.Fatal("the SelectSources failure must be recorded")
+	}
 }
 
 // scenarioCoreDied: the CORE portal is killed as it forwards Start.

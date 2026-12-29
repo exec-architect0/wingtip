@@ -20,6 +20,7 @@ type mockPortal struct {
 	lastNotifyArgs []any
 	pwFiles        []*os.File
 	closed         int
+	noStreams      bool // a partial grant: devices, no screen
 }
 
 const mockBusName = "org.freedesktop.portal.Desktop"
@@ -126,11 +127,17 @@ func (m *mockPortal) Start(session dbus.ObjectPath, parent string, options map[s
 			"pipewire-serial": dbus.MakeVariant(uint64(1234)),
 		},
 	}}, dbus.ParseSignatureMust("a(ua{sv})"))
-	go m.emitResponse(handle, 0, map[string]dbus.Variant{
+	results := map[string]dbus.Variant{
 		"devices":       dbus.MakeVariant(uint32(DeviceKeyboard | DevicePointer)),
 		"restore_token": dbus.MakeVariant("mock-restore-token-42"),
-		"streams":       streams,
-	})
+	}
+	m.mu.Lock()
+	noStreams := m.noStreams
+	m.mu.Unlock()
+	if !noStreams {
+		results["streams"] = streams
+	}
+	go m.emitResponse(handle, 0, results)
 	return handle, nil
 }
 
@@ -203,6 +210,38 @@ func itoa(n int) string {
 		n /= 10
 	}
 	return s
+}
+
+// TestPartialGrantNeverPersistsToken pins the self-healing rule with
+// the in-process mock: a Start that grants devices but no streams must
+// leave no stored restore token (and clear one), because auto-restoring
+// an input-only grant would wedge portal capture forever — the exact
+// real-world report that motivated it.
+func TestPartialGrantNeverPersistsToken(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	saveToken("12345678-1234-1234-1234-123456789abc") // a stale grant to clear
+
+	if emitConn == nil {
+		t.Skip("no session bus")
+	}
+	mock := &mockPortal{noStreams: true}
+	if err := mock.export(emitConn); err != nil {
+		t.Skipf("no session bus: %v", err)
+	}
+	a, err := Connect()
+	if err != nil {
+		t.Skipf("portal unreachable: %v", err)
+	}
+	defer a.Close()
+	if _, err := a.StartSession(); err != nil {
+		t.Fatalf("StartSession: %v", err)
+	}
+	if streams := a.Streams(); len(streams) != 0 {
+		t.Fatalf("mock was set to grant no streams: %+v", streams)
+	}
+	if tok := savedToken(); tok != "" {
+		t.Fatalf("input-only grant persisted token %q — it would auto-restore 'no screen' on every future run", tok)
+	}
 }
 
 // TestMain gates the suite on a session bus. When the real-portal test

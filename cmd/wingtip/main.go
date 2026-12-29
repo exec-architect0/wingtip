@@ -24,6 +24,7 @@ import (
 	"github.com/exec-architect0/wingtip/internal/update"
 	"github.com/exec-architect0/wingtip/internal/version"
 	"github.com/exec-architect0/wingtip/internal/voice"
+	"github.com/exec-architect0/wingtip/internal/wayland"
 )
 
 func main() {
@@ -148,6 +149,23 @@ func cmdDoctor(args []string) error {
 		probe = appendProbe(probe, "stt_engine", "sherpa-onnx parakeet")
 	}
 	probe = appendProbe(probe, "chat", ui.ChatBackend())
+	// what the compositor ACTUALLY advertises for capture: the capture
+	// row used to be hardcoded ✓ while kwin had neither protocol
+	if sess.Type == platform.SessionWayland {
+		if wlc, werr := wayland.ConnectClient(""); werr == nil {
+			switch {
+			case wlc.HasScreencopy():
+				probe = appendProbe(probe, "wl_capture", "screencopy")
+			case wlc.HasExtCopy():
+				probe = appendProbe(probe, "wl_capture", "ext")
+			default:
+				probe = appendProbe(probe, "wl_capture", "none")
+			}
+			wlc.Close()
+		} else {
+			probe = appendProbe(probe, "wl_capture", "unknown: "+werr.Error())
+		}
+	}
 	// the one honest portal probe: a real, side-effect-free
 	// CreateSession + Session.Close round trip through the actual
 	// xdg-desktop-portal — no consent dialog involved. A filesystem
