@@ -123,6 +123,36 @@ jobs:
           WINGTIP_TEST_LIVE_WAYLAND=1 WAYLAND_DISPLAY=wayland-test XDG_RUNTIME_DIR=/tmp/xdg-run \
             go test -count=1 -v -run TestLive ./internal/wayland/
 
+  e2e-real-kwin:
+    name: wayland client against real KDE Plasma (kwin --virtual)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with: { go-version: '1.27' }
+      # A REAL Plasma kwin, headless. This job exists because a null
+      # output in get_layer_surface made kwin never send the initial
+      # layer configure — wingtip froze at startup on a real desktop
+      # while every other test environment configured fine. Reproduced
+      # and root-caused with exactly this setup; the live-overlay test
+      # now fails within the bound if any compositor regression of
+      # this class returns.
+      - name: install kwin
+        run: sudo apt-get update && sudo apt-get install -y kwin-wayland dbus
+      - name: live wire + layer-shell overlay against real kwin
+        run: |
+          mkdir -p /tmp/xdg-run && chmod 700 /tmp/xdg-run
+          dbus-run-session -- bash -c '
+            XDG_RUNTIME_DIR=/tmp/xdg-run kwin_wayland --virtual --no-lockscreen --socket=kwin-test >/tmp/kwin.log 2>&1 &
+            for i in $(seq 1 60); do
+              [ -S /tmp/xdg-run/kwin-test ] && break
+              sleep 0.25
+            done
+            [ -S /tmp/xdg-run/kwin-test ] || { echo "kwin never created its socket"; cat /tmp/kwin.log; exit 1; }
+            WINGTIP_TEST_LIVE_WAYLAND=1 WAYLAND_DISPLAY=kwin-test XDG_RUNTIME_DIR=/tmp/xdg-run \
+              go test -count=1 -v -run TestLive ./internal/wayland/
+          '
+
   e2e-real-portal:
     name: portal flow against the REAL xdg-desktop-portal
     runs-on: ubuntu-latest

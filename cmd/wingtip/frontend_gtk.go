@@ -24,6 +24,11 @@ func newFrontend(c config.Config) frontEnd {
 			return &gtkFE{g: g}
 		} else if mode == "gtk" || mode == "gui" {
 			fmt.Fprintf(os.Stderr, "gtk chat unavailable (%v); using the terminal\n", err)
+		} else {
+			// the auto fallback was once silent — a missing GTK library
+			// then looked like wingtip hanging with no window and no
+			// terminal chat
+			fmt.Fprintf(os.Stderr, "gtk chat unavailable (%v); using the terminal chat (install gtk4 for the window)\n", err)
 		}
 	}
 	return &termUI{}

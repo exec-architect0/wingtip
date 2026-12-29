@@ -20,6 +20,13 @@ type ovBuf struct {
 	used    bool          // attached at least once
 }
 
+// overlayConfigureTimeout bounds every wait for a compositor configure
+// — the initial one AND re-maps. The initial wait was once unbounded:
+// a Plasma session that never sent the first configure hung wingtip at
+// startup forever, silently, with the chat front end never reached
+// (the real-world freeze report; the re-map path already had a bound).
+var overlayConfigureTimeout = 3 * time.Second
+
 // Overlay is the click-through cursor tooltip on wlr-layer-shell: a
 // top-layer surface with an empty input region, positioned by margins
 // (screen coordinates), updated through a wl_shm pool holding two
@@ -82,11 +89,30 @@ func NewOverlay(c *Client) (*Overlay, error) {
 			o.mu.Unlock()
 		}
 	})
-	// get_layer_surface(surface, output=nil, layer=Top, "wingtip")
+	// get_layer_surface: BOUND TO A REAL OUTPUT (the first bound one).
+	// The spec allows a null output ("compositor decides"), but passing
+	// null is the prime suspect for Plasma never sending the initial
+	// configure — wingtip knows its output; use it.
+	// get_layer_surface: BOUND TO A REAL OUTPUT (the first bound one).
+	// PROVEN on real Plasma 6.3.6 (kwin --virtual, reproduced in this
+	// repo's test environment): with a null output kwin NEVER sends
+	// the initial configure — wingtip froze at startup exactly there
+	// on a real desktop. With the output bound, the configure arrives
+	// immediately.
+	output := uint32(0)
+	c.mu.Lock()
+	if len(c.outputIDs) > 0 {
+		output = c.outputIDs[0]
+	}
+	c.mu.Unlock()
 	if err := c.Conn().Request(c.layerShellID, layerShellGetLayerSurface,
-		ObjectRef(o.layerS), ObjectRef(o.surface), ObjectRef(0), uint32(LayerTop), "wingtip"); err != nil {
+		ObjectRef(o.layerS), ObjectRef(o.surface), ObjectRef(output), uint32(LayerTop), "wingtip"); err != nil {
 		return nil, err
 	}
+	// set an explicit size BEFORE the first commit: a 0x0 commit is
+	// spec-legal ("client-driven size") but compositors differ on when
+	// they configure a sizeless layer surface — 1x1 forces the answer
+	_ = c.Conn().Request(o.layerS, layerSurfaceSetSize, uint32(1), uint32(1))
 	// initial commit (no buffer) so the compositor sends configure —
 	// and wait for it: committing a buffer before the first configure
 	// is a protocol error on real compositors
@@ -96,6 +122,13 @@ func NewOverlay(c *Client) (*Overlay, error) {
 	select {
 	case <-o.configure:
 		return o, nil
+	case <-time.After(overlayConfigureTimeout):
+		// the compositor never answered the initial commit. Destroy
+		// what we created so later calls cannot touch dead objects.
+		_ = c.Conn().Request(o.layerS, layerSurfaceDestroy)
+		_ = c.Conn().Request(o.region, regionDestroy)
+		_ = c.Conn().Request(o.surface, surfaceDestroy)
+		return nil, fmt.Errorf("compositor sent no tooltip configure within %v (a compositor quirk) — tooltip disabled", overlayConfigureTimeout)
 	case <-c.Conn().Dead():
 		return nil, fmt.Errorf("wayland: layer surface never configured: %w", c.Conn().LastError())
 	}

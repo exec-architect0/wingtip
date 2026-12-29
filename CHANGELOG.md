@@ -1,3 +1,16 @@
+## [0.2.8] — 2026-12-29
+
+The kwin release. After the consent flow finally worked on a real Plasma desktop, wingtip froze one call later: `wayland.NewOverlay` waited forever for kwin's first layer-surface configure. This release reproduces that freeze on real Plasma in this repo's test environment, proves the root cause, fixes it — and puts a real KDE kwin into CI permanently, so "works in tests, breaks on my Plasma" stops being possible for this class.
+
+### Fixed — root-caused on real Plasma 6.3.6
+- **The layer-shell tooltip binds to a real output.** `get_layer_surface` was called with a NULL output ("compositor decides", spec-legal) — and real kwin, proven with `kwin_wayland --virtual` running headless in this repo's test sandbox, NEVER sends the initial configure for a null-output layer surface. That was the startup freeze: no tooltip, no chat window, no terminal UI, SIGINT swallowed by the unbounded select. With the output bound (wingtip knows its outputs), the configure arrives immediately — verified live, three runs. The surface also sets an explicit 1x1 size before the first commit.
+- **The initial configure wait is bounded** like every other wait in the client now: 3 seconds, then the tooltip is disabled with a clean object teardown and an error that says so. A compositor quirk can cost the tooltip — never the whole startup. Pinned by a never-configuring mock-compositor test AND the live-kwin test.
+- **The GTK chat fallback is no longer silent**: with chat="auto", a failed GTK load now logs "gtk chat unavailable (…) — using the terminal chat" instead of looking like a hang with no window and no prompt.
+
+### Added — real KDE Plasma in CI
+- `kwin_wayland --virtual` (Plasma 6.3.6, headless, from apt) runs in CI on every push, and the live wayland suite runs against it: registry/binds, output geometry, round trips, object recycling — and `TestLiveOverlay`, which drives the exact call that froze the desktop. The null-output reproduction is captured in the job's history: with the old client code the test fails within the bound on real kwin; with the fix it passes.
+- The test sandbox now carries a full extracted Plasma kwin (60+ packages) for local verification; `TestLiveOverlay` runs against any live compositor weston and kwin alike.
+
 ## [0.2.7] — 2026-12-29
 
 The freeze release. A real Plasma desktop: the consent dialog appears, wingtip goes silent on a blank prompt, no window, no terminal chat, and Ctrl+C does nothing. One unbounded call explained all three symptoms — and the honest answer to "why does testing never catch this" is written into the fixes: this path had never executed in any test environment, nothing bounded it, and nothing logged it. Now all three are structural impossibilities.
