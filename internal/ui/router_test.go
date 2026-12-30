@@ -88,6 +88,19 @@ func (f *fakeOverlay) shownTexts() []string {
 	return append([]string(nil), f.shown...)
 }
 
+// firstRect polls for the first tooltip rectangle the PRESENT LANE
+// draws. The lane made Show asynchronous, so the rects are written from
+// another goroutine — reading them raw is a data race (the CI race
+// detector caught exactly that), and every read goes through the lock.
+func (f *fakeOverlay) firstRect() (image.Rectangle, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.rects) == 0 {
+		return image.Rectangle{}, false
+	}
+	return f.rects[0], true
+}
+
 // waitShown polls until the present lane drained and the fake overlay
 // recorded the line (or the deadline hits). The compositor lane made
 // Show/Hide asynchronous BY DESIGN — the agent must never block on a
@@ -101,15 +114,6 @@ func waitShown(t *testing.T, ov *fakeOverlay, want string) {
 	if ov.last() != want {
 		t.Fatalf("tooltip %q, want %q", ov.last(), want)
 	}
-}
-
-func waitShownCount(t *testing.T, ov *fakeOverlay, want int) []string {
-	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) && len(ov.shownTexts()) < want {
-		time.Sleep(10 * time.Millisecond)
-	}
-	return ov.shownTexts()
 }
 
 func newTestRouter(tts TTS) (*Router, *fakeOverlay) {
@@ -265,13 +269,16 @@ func TestEdgeFlipApplied(t *testing.T) {
 	})
 	r.Say("tooltip near corner")
 	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) && len(ov.rects) == 0 {
-		time.Sleep(10 * time.Millisecond)
+	rect, ok := image.Rectangle{}, false
+	for time.Now().Before(deadline) && !ok {
+		rect, ok = ov.firstRect()
+		if !ok {
+			time.Sleep(10 * time.Millisecond)
+		}
 	}
-	if len(ov.rects) == 0 {
+	if !ok {
 		t.Fatal("no tooltip shown")
 	}
-	rect := ov.rects[0]
 	if rect.Max.X > 1900 || rect.Max.Y > 1050 {
 		t.Fatalf("tooltip %v overlaps the cursor/corner", rect)
 	}

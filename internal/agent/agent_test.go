@@ -1072,12 +1072,6 @@ func turnHasImage(m llm.Message) bool {
 	return false
 }
 
-func (f *fakeCapture) snapshotCalls() []int {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return []int{f.calls}
-}
-
 // The full two-stage barge-in chain exactly as startVoice wires it:
 // the VAD holds the agent and ducks the speech router at speech onset
 // (stage 1), the STT confirmation interrupts the in-flight turn and
