@@ -21,6 +21,7 @@ func (fakeAgent) Interrupt(string) {}
 func (fakeAgent) Pause()           {}
 func (fakeAgent) Resume()          {}
 func (fakeAgent) StopTask()        {}
+func (fakeAgent) Active() bool     { return false }
 
 func TestGTKSmoke(t *testing.T) {
 	if os.Getenv("DISPLAY") == "" && os.Getenv("WAYLAND_DISPLAY") == "" {

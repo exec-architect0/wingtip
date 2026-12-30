@@ -285,6 +285,12 @@ func printEvents(events <-chan bus.Event) {
 		case bus.Paused:
 			fmt.Println("  · paused (you have control)")
 		case bus.Resumed:
+		case bus.UserSteered:
+			// words that steer the running task are the user's words;
+			// print them exactly like a fresh task's objective
+			fmt.Printf("You: %s\n", v.Text)
+		case bus.Stopped:
+			fmt.Println("  ✓ stopped")
 		}
 	}
 }
@@ -462,6 +468,21 @@ func startVoice(ctx context.Context, c config.Config, ag *agent.Agent, tts ui.TT
 			return fmt.Errorf("sherpa model missing (%s); run `wingtip voice init`", f)
 		}
 	}
+	// Warm the STT engine BEFORE the first word. The recognizer used to
+	// load lazily on the first utterance, so the FIRST spoken line paid
+	// the whole model load — the "insane latency between saying
+	// something and it showing up" report. This also names the active
+	// engine in the startup log: a machine without the shared library
+	// silently fell back to the CLI (a cold ~3 s spawn per line) with
+	// nothing in the log to say so.
+	startLog("stt: warming the speech engine…")
+	go func() {
+		if engine, err := stt.Warm(); err == nil {
+			startLog("stt: %s ready", engine)
+		} else {
+			startLog("stt: CLI fallback (%v) — every line cold-spawns; `wingtip voice init` installs the in-process engine", err)
+		}
+	}()
 	bar := voice.NewBargeIn(stt, func(text string) {
 		router.Unduck() // the reply must be audible again
 		fmt.Printf("mic> %s\n", text)

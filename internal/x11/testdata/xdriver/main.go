@@ -1,10 +1,12 @@
 // Command xdriver drives a real X server through wingtip's own XTEST
-// actor: click, type, press keys. The GUI e2e uses it to type into the
-// wingtip chat window exactly the way a user would.
+// actor: click, type, press keys, move windows. The GUI e2e uses it to
+// type into the wingtip chat window exactly the way a user would.
 //
 //	xdriver click X Y
 //	xdriver type "text"
 //	xdriver key "Return"
+//	xdriver focus <window-id>
+//	xdriver move <window-id> X Y
 package main
 
 import (
@@ -19,7 +21,7 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: xdriver click|type|key|focus|getfocus [arg]")
+		fmt.Fprintln(os.Stderr, "usage: xdriver click|type|key|focus|getfocus|move [args]")
 		os.Exit(1)
 	}
 	conn, err := x11.Connect("")
@@ -83,6 +85,32 @@ func main() {
 	case "key":
 		if err := actor.Key(os.Args[2]); err != nil {
 			fmt.Fprintln(os.Stderr, "xdriver:", err)
+			os.Exit(1)
+		}
+	case "move":
+		// reposition a window (Xvfb runs no WM, so any client may
+		// configure any window — on a real desktop the WM does this on
+		// a title-bar drag). The daily-use suite moves the chat window
+		// and asserts everything still works at the new position.
+		if len(os.Args) < 5 {
+			fmt.Fprintln(os.Stderr, "xdriver: move wants <win> X Y")
+			os.Exit(1)
+		}
+		win, err := strconv.ParseUint(os.Args[2], 0, 64)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "xdriver: move wants a window id:", err)
+			os.Exit(1)
+		}
+		x, err1 := strconv.Atoi(os.Args[3])
+		y, err2 := strconv.Atoi(os.Args[4])
+		if err1 != nil || err2 != nil {
+			fmt.Fprintln(os.Stderr, "xdriver: move wants numeric X Y")
+			os.Exit(1)
+		}
+		mask := uint16(xproto.ConfigWindowX | xproto.ConfigWindowY)
+		if err := xproto.ConfigureWindowChecked(conn.X(), xproto.Window(win),
+			mask, []uint32{uint32(x), uint32(y)}).Check(); err != nil {
+			fmt.Fprintln(os.Stderr, "xdriver: move:", err)
 			os.Exit(1)
 		}
 	default:

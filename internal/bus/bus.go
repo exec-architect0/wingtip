@@ -114,3 +114,21 @@ func (TurnStarted) Kind() string { return "turn.started" }
 type Notice struct{ Text string }
 
 func (Notice) Kind() string { return "task.notice" }
+
+// UserSteered is user words that arrived while a task was already
+// running (or paused): they steer it. Before this event existed those
+// words were appended straight into the task transcript with no
+// signal to any front end — the field report read "the cli keeps
+// showing what i say using mic, but neither bot response nor anything
+// really shows up in the ui". Every word a user says must appear in
+// the conversation.
+type UserSteered struct{ Text string }
+
+func (UserSteered) Kind() string { return "user.steered" }
+
+// Stopped signals the user stopped the running task (Stop button,
+// :stop). It must reach the UIs: without it a stopped task left the
+// chat with no verdict at all.
+type Stopped struct{}
+
+func (Stopped) Kind() string { return "task.stopped" }

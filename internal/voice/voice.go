@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 // Sample rate and frame geometry.
@@ -264,15 +265,42 @@ func (s *SherpaSTT) Files() []string {
 // reloaded 600M parameters from disk for every spoken line, ~10 s of
 // latency). The CLI is the fallback whenever the library is missing,
 // an unsupported ABI, or the in-process path errors at load time.
+//
+// The per-utterance timing goes to the startup log: the field report
+// "insane amounts of latency between saying something and it showing
+// up" was diagnosed from exactly this number, which before now did
+// not exist.
 func (s *SherpaSTT) Transcribe(ctx context.Context, pcm []int16) (string, error) {
 	if len(pcm) == 0 {
 		return "", nil
 	}
+	start := time.Now()
 	if nat, err := getSherpaNative(s); err == nil {
-		return nat.Transcribe(pcm)
+		text, terr := nat.Transcribe(pcm)
+		sttLog("stt: %d ms (in-process)", time.Since(start).Milliseconds())
+		return text, terr
 	}
-	// fall through to the CLI (the load error is logged once, at init)
-	return s.transcribeCLI(ctx, pcm)
+	text, err := s.transcribeCLI(ctx, pcm)
+	sttLog("stt: %d ms (CLI fallback — run `wingtip voice init` for the in-process engine)", time.Since(start).Milliseconds())
+	return text, err
+}
+
+// Warm loads the in-process recognizer NOW instead of on the first
+// utterance. Without this the very FIRST spoken line paid the whole
+// model load (dlopen + recognizer init, seconds to tens of seconds on
+// a laptop) — the exact "insane latency the first time i say
+// something" report. The returned engine string names what is live.
+func (s *SherpaSTT) Warm() (string, error) {
+	nat, err := getSherpaNative(s)
+	if err != nil {
+		return "", err
+	}
+	return "in-process (sherpa-onnx " + nat.ver + ")", nil
+}
+
+// sttLog writes one startup-log line; nil logger (tests) drops it.
+var sttLog = func(format string, args ...any) {
+	fmt.Fprintf(os.Stderr, "wingtip: "+format+"\n", args...)
 }
 
 // transcribeCLI writes the WAV and invokes the CLI. The wav file is a

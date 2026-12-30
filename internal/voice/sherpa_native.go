@@ -54,6 +54,7 @@ type sherpaNative struct {
 	fGetResult, fDelResult,
 	strlenFn, memcpyFn uintptr
 	rec uintptr
+	ver string // the ABI the offsets below are pinned to
 	mu  sync.Mutex
 }
 
@@ -145,7 +146,7 @@ func loadSherpaNative(stt *SherpaSTT) (*sherpaNative, error) {
 		return nil, fmt.Errorf("unsupported sherpa-onnx ABI %q (need 1.13.x; using the CLI fallback)", ver)
 	}
 
-	s := &sherpaNative{}
+	s := &sherpaNative{ver: ver}
 	var errStr error
 	for name, dst := range map[string]*uintptr{
 		"SherpaOnnxCreateOfflineRecognizer":        &s.fCreate,

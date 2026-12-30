@@ -387,6 +387,7 @@ func (a *Agent) runTask(ctx context.Context, t *taskState) {
 			return
 		case rStopped:
 			a.deps.Speaker.StopSpeaking()
+			a.deps.Bus.Publish(bus.Stopped{})
 			a.endTask()
 			// words that arrived as the task was being stopped were not
 			// meant for it: they start the next task
@@ -420,12 +421,17 @@ func (a *Agent) runTask(ctx context.Context, t *taskState) {
 			// everything else said meanwhile
 			for _, m := range append(res.pending, a.takeMessages()...) {
 				t.appendUser(llm.UserText(m))
+				// steering words are the USER's words: without this
+				// publish they fell into the transcript invisibly (the
+				// "cli shows mic> but the ui shows nothing" report)
+				a.deps.Bus.Publish(bus.UserSteered{Text: m})
 			}
 			a.deps.Bus.Publish(bus.Resumed{})
 			a.drainSignals()
 		case rInterrupted:
 			for _, m := range res.pending {
 				t.appendUser(llm.UserText(m))
+				a.deps.Bus.Publish(bus.UserSteered{Text: m})
 			}
 			// loop restarts with a fresh capture; already-executed actions
 			// are already in the transcript, so nothing double-submits

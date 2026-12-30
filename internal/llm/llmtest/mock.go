@@ -60,6 +60,10 @@ type Script struct {
 	Status int // non-200 replies with this status and Body
 	Body   string
 	Slow   bool // stream slowly so ctx cancellation can interrupt
+	// Delay holds the ENTIRE reply (headers included) before the first
+	// byte — a model server whose prefill takes a while. The client
+	// must wait a healthy-but-slow server out, not kill it.
+	Delay time.Duration
 }
 
 // Server is the scripted mock.
@@ -158,6 +162,9 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.mu.Unlock()
+	if script.Delay > 0 {
+		time.Sleep(script.Delay)
+	}
 	if script.Status != 0 {
 		w.WriteHeader(script.Status)
 		fmt.Fprint(w, script.Body)
