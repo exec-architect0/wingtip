@@ -44,6 +44,14 @@ func scripts(scenario string) []llmtest.Script {
 			{Text: "\"compact run: continuing after the context summary\" /I \"hello e2e\"\n"},
 			{Text: "\"compact run complete\" /D\n"},
 		}
+	case "question":
+		// the pure question-answer flow: one speech-only reply, which
+		// IS the final answer — the turn that used to reach the user
+		// only as a transient tooltip (the "I asked if it can see my
+		// screen and it was silent" report)
+		return []llmtest.Script{
+			{Text: "\"yes — I can see your screen and the colored test pattern\"\n"},
+		}
 	default: // fullstack
 		return []llmtest.Script{
 			{Text: "\"full stack: clicking\" /C 250 250\n"},

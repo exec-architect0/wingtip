@@ -174,6 +174,11 @@ func buildAgent(ctx context.Context, c config.Config, client *llm.Client,
 	router := ui.NewRouter(ctx, tts, ov, cursor)
 	router.DX = c.UI.TooltipDX
 	router.DY = c.UI.TooltipDY
+	// a failed TTS engine used to be pure silence with zero diagnostics;
+	// now every failure is at least on stderr
+	router.Logger = func(format string, args ...any) {
+		fmt.Fprintf(os.Stderr, "wingtip: voice: "+format+"\n", args...)
+	}
 
 	fe := newFrontend(c)
 	runner := shell.Runner{
@@ -262,21 +267,24 @@ func printEvents(events <-chan bus.Event) {
 	for e := range events {
 		switch v := e.(type) {
 		case bus.TaskStarted:
-			fmt.Printf("▶ task: %s\n", v.Objective)
+			fmt.Printf("You: %s\n", v.Objective)
+		case bus.Said:
+			fmt.Printf("wingtip: %s\n", v.Text)
+		case bus.Notice:
+			fmt.Printf("  · %s\n", v.Text)
 		case bus.StepDone:
-			mark := "+"
+			mark := "·"
 			if !v.Executed {
-				mark = "~"
+				mark = "–"
 			}
 			fmt.Printf("  %s %s\n", mark, v.Action)
 		case bus.TaskDone:
-			fmt.Printf("ok  done: %s\n", v.Summary)
+			fmt.Println("  ✓ done")
 		case bus.TaskFailed:
-			fmt.Printf("x  failed: %s\n", v.Reason)
+			fmt.Printf("  ✗ failed: %s\n", v.Reason)
 		case bus.Paused:
-			fmt.Println("|| paused (you have control)")
+			fmt.Println("  · paused (you have control)")
 		case bus.Resumed:
-			fmt.Println(">  resumed")
 		}
 	}
 }

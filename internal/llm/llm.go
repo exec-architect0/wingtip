@@ -13,8 +13,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
 )
 
 // ImageRef is a captured frame to send as a vision part (JPEG bytes).
@@ -111,6 +115,13 @@ type Client struct {
 	// triggering (tokens); 0 disables.
 	ContextWindow int
 
+	// StallTimeout aborts a stream that received no bytes for this long
+	// (a hung llama-server, a silently dropped cloud connection). 0
+	// defaults to 2 minutes. A stalled stream once hung the agent
+	// forever: no overall request timeout can cover streaming (long
+	// generations run for minutes by design), so only inactivity can.
+	StallTimeout time.Duration
+
 	HTTP *http.Client
 }
 
@@ -118,7 +129,67 @@ func (c *Client) httpClient() *http.Client {
 	if c.HTTP != nil {
 		return c.HTTP
 	}
-	return &http.Client{}
+	return &http.Client{
+		// transport-level bounds only: connect, TLS and the wait for
+		// response HEADERS. A total-request Timeout here would kill
+		// long streaming generations, which is worse than the bug.
+		Transport: &http.Transport{
+			DialContext:           (&net.Dialer{Timeout: 5 * time.Second}).DialContext,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ResponseHeaderTimeout: 120 * time.Second,
+			IdleConnTimeout:       90 * time.Second,
+		},
+	}
+}
+
+// stallReader wraps a streaming body and closes it once no bytes have
+// arrived for the stall window — the only hang a Transport cannot see.
+type stallReader struct {
+	r     io.Reader
+	last  atomic.Int64 // unix nanos of the last read
+	stall time.Duration
+	stop  chan struct{}
+	sync.Once
+	closer io.Closer // closes the underlying body, aborting the read
+}
+
+func newStallReader(body io.ReadCloser, stall time.Duration) *stallReader {
+	sr := &stallReader{
+		r:      body,
+		stall:  stall,
+		stop:   make(chan struct{}),
+		closer: body,
+	}
+	sr.last.Store(time.Now().UnixNano())
+	go func() {
+		t := time.NewTicker(stall / 8)
+		defer t.Stop()
+		for {
+			select {
+			case <-sr.stop:
+				return
+			case <-t.C:
+				if time.Since(time.Unix(0, sr.last.Load())) > stall {
+					_ = sr.closer.Close() // aborts the blocked Read with a real error
+					return
+				}
+			}
+		}
+	}()
+	return sr
+}
+
+func (sr *stallReader) Read(p []byte) (int, error) {
+	n, err := sr.r.Read(p)
+	if n > 0 {
+		sr.last.Store(time.Now().UnixNano())
+	}
+	return n, err
+}
+
+func (sr *stallReader) Close() error {
+	sr.Do(func() { close(sr.stop) })
+	return sr.closer.Close()
 }
 
 // wire types
@@ -335,19 +406,28 @@ func (c *Client) doStream(ctx context.Context, wr wireRequest) (string, Usage, e
 	if err != nil {
 		return "", Usage{}, err
 	}
-	defer resp.Body.Close()
+	// the stall watchdog wraps the body for BOTH read paths (SSE and
+	// plain): a stream that stops delivering bytes aborts with a real
+	// error instead of hanging the agent until the heat death of the
+	// machine
+	stall := c.StallTimeout
+	if stall <= 0 {
+		stall = 2 * time.Minute
+	}
+	sbody := newStallReader(resp.Body, stall)
+	defer sbody.Close()
 	if resp.StatusCode != 200 {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		b, _ := io.ReadAll(io.LimitReader(sbody, 4096))
 		return "", Usage{}, StatusError{Code: resp.StatusCode, Body: string(b)}
 	}
 	if ct := resp.Header.Get("Content-Type"); !strings.Contains(ct, "text/event-stream") {
 		// the server ignored "stream": true and answered in one piece
-		return readPlain(resp.Body)
+		return readPlain(sbody)
 	}
 
 	var text strings.Builder
 	var usage Usage
-	sc := bufio.NewScanner(resp.Body)
+	sc := bufio.NewScanner(sbody)
 	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	for sc.Scan() {
 		if ctx.Err() != nil {

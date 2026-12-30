@@ -4,16 +4,16 @@ package ui
 
 import (
 	"os"
+	"strings"
 	"testing"
 	"time"
 )
 
-// TestGTKSmoke builds the real chat window and the pill under a real
-// GTK4 stack and pumps the main context a few times. It needs a display
-// (Xvfb counts); without one it skips, because there is nothing this
-// test can say about a machine that cannot open one at all.
-// fakeAgent lets the smoke test run the poller (which normally needs
-// Serve to have wired the agent).
+// TestGTKSmoke builds the real chat window under a real GTK4 stack and
+// pumps the main context. It needs a display (Xvfb counts); without one
+// it skips, because there is nothing this test can say about a machine
+// that cannot open one at all. fakeAgent lets the smoke test run the
+// poller (which normally needs Serve to have wired the agent).
 type fakeAgent struct{}
 
 func (fakeAgent) Submit(string)    {}
@@ -34,14 +34,77 @@ func TestGTKSmoke(t *testing.T) {
 		t.Skip("gtk cannot open the display")
 	}
 	g.agent = fakeAgent{}
+	// the e2e-style plain-text mirror: assert the conversation content
+	logPath := t.TempDir() + "/transcript.log"
+	if f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); err != nil {
+		t.Fatal(err)
+	} else {
+		g.transcriptLog = f
+	}
 	g.build()
 	gTimeoutAdd(50, g.cbPoll, 0)
 
-	// transcript, pill, cards, and a resolved prompt must all survive a
-	// few main-loop iterations without a crash (a panic inside a purego
-	// callback kills the process, so this is the real test)
-	g.Print("hello transcript")
-	g.SetPill("listening")
+	// THE conversation: user message, model reply, action, notice,
+	// outcome — the exact lines the silence bug made invisible
+	g.UserSaid("can you see my screen?")
+	g.Say("yes — I can see your screen")
+	g.Action("/C 250 250", true)
+	g.NoticeLine("model failed (timeout) — retrying 1/3")
+	g.Outcome(true, "done")
+	g.SetStatus("listening")
+	// give the 50 ms poller wall-clock time to fire, then pump
+	time.Sleep(150 * time.Millisecond)
+	for i := 0; i < 6; i++ {
+		gMainIteration()
+	}
+
+	got, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"You: can you see my screen?",
+		"wingtip: yes — I can see your screen",
+		"· /C 250 250",
+		"· model failed (timeout) — retrying 1/3",
+		"✓ done",
+		"[status] listening",
+	} {
+		if !strings.Contains(string(got), want) {
+			t.Errorf("conversation missing %q; got:\n%s", want, got)
+		}
+	}
+
+	// the pause toggle: ONE button flipping with the agent's state — the
+	// audit caught Pause and Resume shown side by side, which reads as
+	// two buttons where at most one can ever do anything
+	if got := goString(call(gtkFn.gtkButtonGetLabel, g.toggle)); got != "Pause" {
+		t.Errorf("toggle label = %q, want Pause", got)
+	}
+	g.SetPaused(true)
+	time.Sleep(60 * time.Millisecond)
+	for i := 0; i < 4; i++ {
+		gMainIteration()
+	}
+	if got := goString(call(gtkFn.gtkButtonGetLabel, g.toggle)); got != "Resume" {
+		t.Errorf("paused label = %q, want Resume", got)
+	}
+	g.SetPaused(false)
+	time.Sleep(60 * time.Millisecond)
+	for i := 0; i < 4; i++ {
+		gMainIteration()
+	}
+	if got := goString(call(gtkFn.gtkButtonGetLabel, g.toggle)); got != "Pause" {
+		t.Errorf("resumed label = %q, want Pause", got)
+	}
+
+	// the status header renders its state dot as Pango markup; get_text
+	// strips the markup, so assert on the visible words
+	if got := goString(call(gtkFn.gtkLabelGetText, g.statusLbl)); !strings.Contains(got, "listening") {
+		t.Errorf("status label = %q, want it to read listening", got)
+	}
+
+	// prompts: cards build, resolve, and deliver
 	p := &prompt{
 		question: "pick one",
 		options:  []string{"red", "green", "blue"},
@@ -54,34 +117,6 @@ func TestGTKSmoke(t *testing.T) {
 	if got := goString(call(gtkFn.gtkEditableGetText, g.entry)); got != "" {
 		t.Errorf("entry should be empty, has %q", got)
 	}
-
-	// the step checklist: a task with two executed steps and one
-	// observed-only one renders rows and stays hidden until then
-	if call(gtkFn.gtkWidgetGetVisible, g.stepBox) != 0 {
-		t.Fatal("step panel must be hidden before a task starts")
-	}
-	g.BeginTask("open the project notes")
-	g.AddStep(1, "/C 500 400", true)
-	g.AddStep(2, "/S notes.txt", true)
-	g.AddStep(3, "/M 100 200", false)
-	// rendering happens in the 50 ms poller: give the timeout source
-	// wall-clock time to fire, then pump
-	time.Sleep(150 * time.Millisecond)
-	for i := 0; i < 4; i++ {
-		gMainIteration()
-	}
-	if call(gtkFn.gtkWidgetGetVisible, g.stepBox) == 0 {
-		t.Fatal("step panel must be visible once a task runs")
-	}
-	if len(g.stepRows) != 3 {
-		t.Fatalf("step rows = %d, want 3", len(g.stepRows))
-	}
-	g.EndTask("done: 3 steps", false)
-	time.Sleep(150 * time.Millisecond)
-	for i := 0; i < 4; i++ {
-		gMainIteration()
-	}
-
 	p.resolved.Store(true)
 	for i := 0; i < 8; i++ {
 		gMainIteration()
@@ -107,7 +142,6 @@ func TestGTKSmoke(t *testing.T) {
 		t.Fatal("cardClicked did not deliver the answer")
 	}
 
-	call(gtkFn.gtkWindowDestroy, g.pillWin)
 	call(gtkFn.gtkWindowDestroy, g.win)
 	for i := 0; i < 4; i++ {
 		gMainIteration()

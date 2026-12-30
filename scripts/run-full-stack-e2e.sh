@@ -467,17 +467,18 @@ ok = any(m.get("role") == "user" and "TASK OBJECTIVE:" in m.get("text", "")
 sys.exit(0 if ok else 1)
 PYEOF
   # 3. the agent ran the task to completion on the real stack
-  grep -q "▶ task:" "$WORK/transcript.out" || FAIL "no task ever started from the spoken input"
-  grep -q "+ /C 250 250" "$WORK/transcript.out" || FAIL "the /C action never executed"
-  grep -q '+ /I "hello e2e"' "$WORK/transcript.out" || FAIL "the /I typing action never executed"
-  grep -q "ok  done:" "$WORK/transcript.out" || FAIL "the spoken task never completed"
+  grep -q "^You: " "$WORK/transcript.out" || FAIL "no task ever started from the spoken input"
+  grep -q "^wingtip: " "$WORK/transcript.out" || FAIL "the model's speech reply never appeared in the chat"
+  grep -q "· /C 250 250" "$WORK/transcript.out" || FAIL "the /C action never executed"
+  grep -q '· /I "hello e2e"' "$WORK/transcript.out" || FAIL "the /I typing action never executed"
+  grep -q "✓ done" "$WORK/transcript.out" || FAIL "the spoken task never completed"
   # 4. the mic really opened and the replies really played
   grep -q "pw-record" "$WORK/voiceshim.log" || FAIL "wingtip never opened the microphone (pw-record)"
   grep -q "pw-play --rate" "$WORK/voiceshim.log" || FAIL "wingtip never spoke (pw-play)"
   # 5. AEC: every task must trace back to a human mic> line — wingtip's
   # own spoken replies land on the same virtual mic, and a task that
   # appears without a transcript means the agent heard itself
-  N_TASKS=$(grep -c "▶ task:" "$WORK/transcript.out")
+  N_TASKS=$(grep -c "^You: " "$WORK/transcript.out")
   N_MIC=$(grep -c "^mic> " "$WORK/transcript.out")
   [ "$N_TASKS" -le "$N_MIC" ] || FAIL "$N_TASKS tasks from $N_MIC spoken utterances (AEC/barge-in self-hear)"
   echo "FULL-STACK VOICE E2E: PASSED — spoken task → real STT → agent → real stack → spoken replies, no self-interrupt"
@@ -497,12 +498,12 @@ saw_summary = any("[CONTEXT SUMMARY]" in t for t in texts)
 sys.exit(0 if (saw_compress and saw_summary) else 1)
 PYEOF
   # 3. the task ran to completion ON the compacted transcript
-  grep -q "+ /C 250 250" "$WORK/transcript.out" || FAIL "the /C action never executed"
-  grep -q '+ /I "hello e2e"' "$WORK/transcript.out" || FAIL "the /I typing action never executed after compaction"
-  grep -q "ok  done:" "$WORK/transcript.out" || FAIL "the task never completed on the compacted history"
+  grep -q "· /C 250 250" "$WORK/transcript.out" || FAIL "the /C action never executed"
+  grep -q '· /I "hello e2e"' "$WORK/transcript.out" || FAIL "the /I typing action never executed after compaction"
+  grep -q "✓ done" "$WORK/transcript.out" || FAIL "the task never completed on the compacted history"
   echo "FULL-STACK COMPACT E2E: PASSED — context filled → compaction fired → summary served the rest of the task → completion"
 else
   grep -q "full stack" "$WORK/transcript.out" || FAIL "task never produced output"
-  grep -q '+ /I "hello e2e"' "$WORK/transcript.out" || FAIL "the /I typing action never executed"
+  grep -q '· /I "hello e2e"' "$WORK/transcript.out" || FAIL "the /I typing action never executed"
   echo "FULL-STACK E2E: PASSED — real kwin, real pipewire frames, real portal, real binary"
 fi

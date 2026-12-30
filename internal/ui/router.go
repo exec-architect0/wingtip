@@ -51,6 +51,11 @@ type Router struct {
 	// 1.5 s + 40 ms per rune, capped at 2.5 s.
 	HoldFor func(line string) time.Duration
 
+	// Logger, when set, receives voice failures: a TTS engine that
+	// cannot speak was once completely silent — every Speak error was
+	// discarded and the user simply heard nothing (and learned nothing)
+	Logger func(format string, args ...any)
+
 	mu          sync.Mutex
 	ctx         context.Context
 	speakCancel func()
@@ -236,7 +241,11 @@ func (r *Router) speakLocked(line string) {
 	lineCopy := line
 	go func() {
 		defer close(done)
-		_ = r.TTS.Speak(ctx, lineCopy)
+		if err := r.TTS.Speak(ctx, lineCopy); err != nil && r.Logger != nil {
+			// a piper/player failure is never worth breaking the task
+			// over — but it must at least be VISIBLE
+			r.Logger("tts failed: %v", err)
+		}
 		r.finishUtterance(token)
 	}()
 }

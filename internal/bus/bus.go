@@ -89,3 +89,28 @@ func (b *Bus) Publish(e Event) {
 		}
 	}
 }
+
+// Said is one line of model speech from a parsed reply. Published the
+// moment a reply parses — this is the agent's REPLY channel, and before
+// it existed a speech-only answer ("yes I can see your screen") was
+// visible only as a 2.5 s tooltip near the cursor: to a user reading
+// the chat, the agent answered with silence.
+type Said struct{ Text string }
+
+func (Said) Kind() string { return "task.said" }
+
+// TurnStarted signals one model turn is in flight (capture done, the
+// request sent). A UI shows "thinking…" from here until the next
+// event; without it a slow local VLM looks exactly like a dead app.
+type TurnStarted struct{}
+
+func (TurnStarted) Kind() string { return "turn.started" }
+
+// Notice is a non-speech status the user should see in the chat:
+// retries, protocol errors, loop guards, compaction. All of these were
+// once silent — a small model whose replies failed to parse retried
+// three times with the chat showing NOTHING between "task started"
+// and "task failed".
+type Notice struct{ Text string }
+
+func (Notice) Kind() string { return "task.notice" }

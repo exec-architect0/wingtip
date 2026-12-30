@@ -8,6 +8,7 @@
 package voice
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -32,16 +33,47 @@ const (
 // VAD is an energy + zero-crossing voice detector over PCM16 frames.
 // It is deliberately cheap: the 2-stage barge-in design only needs a
 // fast gate; the STT pass confirms real speech.
+//
+// The threshold tracks the measured NOISE FLOOR (minimum-statistics
+// style): a fixed threshold either false-triggered stage-1 barge-in
+// after ~90 ms of fan noise on a hot mic (ducking the TTS and spamming
+// STT) or missed quiet speakers outright. The floor drops instantly
+// toward quieter frames but rises only very slowly toward louder ones
+// (0.5 % per frame), so speech can never become "the noise" while a
+// genuinely louder room still calibrates within seconds. The threshold
+// rides 4x above the floor, clamped to a sane band.
 type VAD struct {
-	// Energy threshold (0..32767 RMS) — defaults work for typical mics.
+	// Energy threshold (0..32767 RMS), recomputed each frame from the
+	// tracked noise floor; the constructor's value is only the opening
+	// guess.
 	Energy float64
+
+	noise float64 // the tracked noise floor
 
 	history     []bool // frame history for hangover
 	constFrames int
 }
 
-// NewVAD builds the detector with sensible defaults.
-func NewVAD() *VAD { return &VAD{Energy: 900} }
+const (
+	vadNoiseToSignal = 4.0    // threshold = floor x this
+	vadMinEnergy     = 250.0  // never below: DC drift and quantization
+	vadMaxEnergy     = 8000.0 // never above: quiet speech still passes
+)
+
+// clampVAD keeps the calibrated threshold inside the sane band.
+func clampVAD(e float64) float64 {
+	if e < vadMinEnergy {
+		return vadMinEnergy
+	}
+	if e > vadMaxEnergy {
+		return vadMaxEnergy
+	}
+	return e
+}
+
+// NewVAD builds the detector. The floor starts at a mid-band guess and
+// settles onto the real ambient level within a few quiet frames.
+func NewVAD() *VAD { return &VAD{Energy: 900, noise: 225} }
 
 // Frame processes one PCM16 frame; returns whether it looks voiced.
 func (v *VAD) Frame(pcm []int16) bool {
@@ -58,7 +90,20 @@ func (v *VAD) Frame(pcm []int16) bool {
 		}
 	}
 	rms := sqrt(sum / float64(len(pcm)))
+
+	// minimum-statistics floor: drop instantly toward quiet, creep up
+	// toward loud. Speech (way above the floor) barely moves it; a fan
+	// that turns on moves it within seconds; a room that quiets down
+	// is adopted on the first frame.
+	if rms < v.noise {
+		v.noise = rms
+	} else {
+		v.noise += (rms - v.noise) * 0.005
+	}
+	v.Energy = clampVAD(v.noise * vadNoiseToSignal)
+
 	voiced := rms > v.Energy && zc < len(pcm)/4
+
 	if voiced {
 		v.constFrames++
 		v.history = append(v.history, true)
@@ -213,14 +258,28 @@ func (s *SherpaSTT) Files() []string {
 	}
 }
 
-// Transcribe writes the WAV and invokes the CLI. The wav file is a
-// positional argument; the parakeet model is a NeMo transducer, so the
-// encoder/decoder/joiner trio plus --model-type=nemo_transducer are
-// required (see the sherpa-onnx offline CLI usage).
+// Transcribe decodes one utterance. The FAST path runs the persistent
+// in-process recognizer (libsherpa-onnx-c-api dlopen'd; the model
+// loads once per session instead of once per utterance — the CLI path
+// reloaded 600M parameters from disk for every spoken line, ~10 s of
+// latency). The CLI is the fallback whenever the library is missing,
+// an unsupported ABI, or the in-process path errors at load time.
 func (s *SherpaSTT) Transcribe(ctx context.Context, pcm []int16) (string, error) {
 	if len(pcm) == 0 {
 		return "", nil
 	}
+	if nat, err := getSherpaNative(s); err == nil {
+		return nat.Transcribe(pcm)
+	}
+	// fall through to the CLI (the load error is logged once, at init)
+	return s.transcribeCLI(ctx, pcm)
+}
+
+// transcribeCLI writes the WAV and invokes the CLI. The wav file is a
+// positional argument; the parakeet model is a NeMo transducer, so the
+// encoder/decoder/joiner trio plus --model-type=nemo_transducer are
+// required (see the sherpa-onnx offline CLI usage).
+func (s *SherpaSTT) transcribeCLI(ctx context.Context, pcm []int16) (string, error) {
 	wav, cleanup, err := writeTempWav(pcm)
 	if err != nil {
 		return "", err
@@ -235,7 +294,7 @@ func (s *SherpaSTT) Transcribe(ctx context.Context, pcm []int16) (string, error)
 		"--num-threads=2",
 		wav,
 	}
-	cmd := exec.CommandContext(ctx, s.Binary, args...)
+	cmd := exec.CommandContext(ctx, s.cliBinary(), args...)
 	var out, errb strings.Builder
 	cmd.Stdout = &out
 	cmd.Stderr = &errb
@@ -243,6 +302,24 @@ func (s *SherpaSTT) Transcribe(ctx context.Context, pcm []int16) (string, error)
 		return "", fmt.Errorf("sherpa-onnx: %w: %s", err, errb.String())
 	}
 	return parseSherpaJSON(out.String())
+}
+
+// cliBinary resolves the CLI: the configured name on PATH, or — the
+// common install — the binary sitting beside the models
+// (<voice>/sherpa-cli-bin/, where fetch-voice-models.sh puts it). A
+// fallback that only works after the user edits PATH is no fallback.
+func (s *SherpaSTT) cliBinary() string {
+	if strings.Contains(s.Binary, string(os.PathSeparator)) {
+		return s.Binary
+	}
+	if p, err := exec.LookPath(s.Binary); err == nil {
+		return p
+	}
+	beside := filepath.Join(voiceDir(), "sherpa-cli-bin", s.Binary)
+	if _, err := os.Stat(beside); err == nil {
+		return beside
+	}
+	return s.Binary
 }
 
 // parseSherpaJSON extracts the transcript from the JSON object the CLI
@@ -298,6 +375,17 @@ func NewPiperTTS() *PiperTTS {
 	}
 }
 
+// sampleRate is this voice's rate: the --config override when one is
+// set (ModelSampleRate once ignored it and guessed from the model
+// path), else the model's own json.
+func (p *PiperTTS) sampleRate() int {
+	if p.Config != "" {
+		// ModelSampleRate appends ".json" itself
+		return ModelSampleRate(strings.TrimSuffix(p.Config, ".json"))
+	}
+	return ModelSampleRate(p.Model)
+}
+
 // ModelSampleRate reads audio.sample_rate from the voice's .onnx.json
 // (the same file piper loads); the well-known 22050 is the fallback when
 // the file is missing or unreadable.
@@ -326,7 +414,7 @@ func (p *PiperTTS) Speak(ctx context.Context, text string) error {
 	if player == "" {
 		player = DetectPlayer()
 	}
-	player = strings.ReplaceAll(player, "{rate}", strconv.Itoa(ModelSampleRate(p.Model)))
+	player = strings.ReplaceAll(player, "{rate}", strconv.Itoa(p.sampleRate()))
 
 	args := []string{"--model", p.Model, "--output-raw"}
 	if p.Config != "" {
@@ -336,6 +424,17 @@ func (p *PiperTTS) Speak(ctx context.Context, text string) error {
 
 	cmd := exec.CommandContext(ctx, p.Binary, args...)
 	cmd.Stdin = strings.NewReader(text + "\n")
+	// the downloaded piper binary dlopens its bundled .so libs from its
+	// own directory: without that on the loader path it dies instantly
+	// and — with stderr once discarded — as total silence
+	binDir := filepath.Dir(p.Binary)
+	if old, ok := os.LookupEnv("LD_LIBRARY_PATH"); ok && old != "" {
+		cmd.Env = append(os.Environ(), "LD_LIBRARY_PATH="+binDir+":"+old)
+	} else {
+		cmd.Env = append(os.Environ(), "LD_LIBRARY_PATH="+binDir)
+	}
+	errBuf := &bytes.Buffer{}
+	cmd.Stderr = io.MultiWriter(errBuf)
 	wavOut, err := cmd.StdoutPipe()
 	if err != nil {
 		return err
@@ -343,7 +442,7 @@ func (p *PiperTTS) Speak(ctx context.Context, text string) error {
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("piper: %w", err)
 	}
-	rate := ModelSampleRate(p.Model)
+	rate := p.sampleRate()
 	tap := p.Tap
 
 	// stream the raw samples through the tap (echo reference) into the
@@ -366,9 +465,13 @@ func (p *PiperTTS) Speak(ctx context.Context, text string) error {
 	playIn := io.WriteCloser(playWr)
 	if err := play.Start(); err != nil {
 		_ = playWr.Close()
+		_ = playRd.Close()
 		_ = cmd.Process.Kill()
 		return fmt.Errorf("player: %w", err)
 	}
+	// the child holds its own dup of the read end: the parent's copy
+	// must not outlive the spawn, or one fd leaks on every spoken line
+	_ = playRd.Close()
 	go func() {
 		// a broken pipe between piper and the player must not
 		// silently truncate the utterance: kill both sides so
@@ -382,9 +485,20 @@ func (p *PiperTTS) Speak(ctx context.Context, text string) error {
 	errP := play.Wait()
 	errC := cmd.Wait()
 	if errC != nil {
-		return errC
+		msg := strings.TrimSpace(errBuf.String())
+		if msg == "" {
+			return errC
+		}
+		return fmt.Errorf("piper: %v: %s", errC, msg)
 	}
-	return errP
+	if errP != nil {
+		msg := strings.TrimSpace(errBuf.String())
+		if msg == "" {
+			return errP
+		}
+		return fmt.Errorf("player: %v: %s", errP, msg)
+	}
+	return nil
 }
 
 // copyPCM streams raw s16le bytes from src to dst and hands every
@@ -580,7 +694,7 @@ func NewBargeIn(stt STTEngine, onConfirmed func(string)) *BargeIn {
 		HoldFrames:         3,   // ~90 ms of speech → hold
 		SilenceFrames:      10,  // ~300 ms pause → the utterance ends
 		MinSpeechFrames:    8,   // ~240ms of speech → worth transcribing
-		MaxUtteranceFrames: 100, // ~3s per utterance
+		MaxUtteranceFrames: 200, // ~6s per utterance (a 3s cap cut normal sentences mid-thought)
 	}
 }
 
