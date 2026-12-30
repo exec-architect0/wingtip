@@ -132,7 +132,10 @@ rm -f /tmp/.X99-lock /tmp/.X11-unix/X99
 # Xvfb's output goes to a LOG, never the void: a CI run once lost its
 # sixth launch to "gtk cannot open the display" with the server's own
 # death cry discarded — an invisible crash is undebuggable
-"$XVFB_BIN" :99 -screen 0 1280x1024x24 >"$WORK/xvfb.log" 2>&1 &
+# -ac -nolisten tcp: the flags every OTHER Xvfb in CI uses. The bare
+# default left the door open to an intermittent class of "display
+# refuses GDK but answers raw X" the runner showed at random launches
+"$XVFB_BIN" :99 -screen 0 1280x1024x24 -ac -nolisten tcp >"$WORK/xvfb.log" 2>&1 &
 XVFB_PID=$!
 export DISPLAY=:99
 for i in $(seq 1 40); do if "$WORK/xdriver" getfocus >/dev/null 2>&1; then break; fi; sleep 0.25; done
@@ -150,7 +153,7 @@ restart_xvfb() {
   tail -5 "$WORK/xvfb.log" >&2 || true
   pkill -x Xvfb 2>/dev/null || true
   rm -f /tmp/.X99-lock /tmp/.X11-unix/X99
-  "$XVFB_BIN" :99 -screen 0 1280x1024x24 >>"$WORK/xvfb.log" 2>&1 &
+  "$XVFB_BIN" :99 -screen 0 1280x1024x24 -ac -nolisten tcp >>"$WORK/xvfb.log" 2>&1 &
   XVFB_PID=$!
   for i in $(seq 1 40); do if "$WORK/xdriver" getfocus >/dev/null 2>&1; then return 0; fi; sleep 0.25; done
   echo "Xvfb restart failed:" >&2; tail -5 "$WORK/xvfb.log" >&2
@@ -424,24 +427,42 @@ EOF
   exec 9>"$WORK/takeover.fifo"
 
   GEOM=""
+  RETRIED=0
   for i in $(seq 1 80); do
     if ! kill -0 "$WINGTIP_PID" 2>/dev/null; then
-      # the launch died: tell "wingtip broke" apart from "the display
-      # went away" — a CI runner's Xvfb once died under the suite and
-      # took six launches' worth of diagnosis with it. A dead display
-      # gets ONE restart and the launch one retry; anything else is a
-      # real failure with its evidence printed.
+      # A startup death is a runner-side transient more often than a
+      # real bug — the CI runner showed "gtk cannot open the display"
+      # at a random launch (once phase 6, once phase 1) with Xvfb alive
+      # and answering raw X. Handle both classes ONCE: a dead display
+      # is restarted; a live one just relaunches. The second death of
+      # the same phase prints everything and fails for real.
+      if [ "$RETRIED" -ge 1 ]; then
+        echo "--- wingtip-$n.log (second death) ---" >&2
+        cat "$WORK/wingtip-$n.log" >&2
+        echo "--- the display right now: ---" >&2
+        if xvfb_alive; then
+          echo "Xvfb pid $XVFB_PID alive; DISPLAY=$DISPLAY" >&2
+          "$XWININFO_BIN" -root -tree 2>&1 | head -5 >&2
+        else
+          echo "XVFB PID $XVFB_PID DEAD" >&2
+        fi
+        echo "--- xvfb.log ($(wc -c < "$WORK/xvfb.log" 2>/dev/null || echo 0) bytes) ---" >&2
+        tail -5 "$WORK/xvfb.log" >&2 || true
+        FAIL "wingtip died at startup twice (phase $n)"
+      fi
+      RETRIED=1
       if ! xvfb_alive; then
         restart_xvfb || FAIL "the X display died and its restart failed (phase $n)"
-        echo "== retrying launch $n after the Xvfb restart" >&2
-        "$WORK/wingtip" >>"$WORK/stdout-all.log" 2>"$WORK/wingtip-$n.log" &
-        WINGTIP_PID=$!
-        exec 9>"$WORK/takeover.fifo"
-        continue
+        echo "== Xvfb died mid-suite; restarted it and retrying launch $n" >&2
+      else
+        echo "== launch $n died at startup with Xvfb alive — retrying it once" >&2
+        tail -3 "$WORK/wingtip-$n.log" >&2 || true
       fi
-      cat "$WORK/wingtip-$n.log"
-      tail -3 "$WORK/xvfb.log" >&2 || true
-      FAIL "wingtip died at startup (phase $n)"
+      "$WORK/wingtip" >>"$WORK/stdout-all.log" 2>"$WORK/wingtip-$n.log" &
+      WINGTIP_PID=$!
+      exec 9>"$WORK/takeover.fifo"
+      sleep 0.5
+      continue
     fi
     FOUND=$(find_win || true)
     [ -n "$FOUND" ] && { GEOM=$(awk '{print $1}' <<<"$FOUND"); WID=$(awk '{print $2}' <<<"$FOUND"); break; }
