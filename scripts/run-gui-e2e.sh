@@ -62,7 +62,11 @@ else
   PW_BIN=$(command -v pipewire); WP_BIN=$(command -v wireplumber); WP_ARGS=""
   PWCLI_BIN=$(command -v pw-cli); KWIN_BIN=$(command -v kwin_wayland)
   CGO_INCS=""; CGO_LIBDIR=""; PKGDIR=""
-  PORTAL_CAND=$(command -v xdg-desktop-portal || echo /usr/libexec/xdg-desktop-portal)
+  # PORTAL_BIN from the environment (the pinned Debian portal on CI)
+  # wins over whatever the system happens to have — the first run of
+  # the CI job failed on "no xdg-desktop-portal binary" exactly because
+  # the env var was ignored here and runners ship no portal
+  PORTAL_CAND=${PORTAL_BIN:-$(command -v xdg-desktop-portal || echo /usr/libexec/xdg-desktop-portal)}
   IMPORT_BIN=import
 fi
 [ -x "$PW_BIN" ] && [ -x "$WP_BIN" ] && [ -x "$KWIN_BIN" ] || FAIL "pipewire/wireplumber/kwin not found"
