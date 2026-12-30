@@ -259,16 +259,29 @@ export WINGTIP_GTK_TRANSCRIPT_LOG="$WORK/transcript.log"
 : > "$WORK/transcript.log"
 "$WORK/wingtip" >"$WORK/stdout.log" 2>"$WORK/wingtip.log" &
 WINGTIP_PID=$!
+# find_win prints "GEOM WID" of the first REAL wingtip window (GTK maps
+# a 1x1 pre-map ghost first; a first-match grep raced it on CI)
+find_win() {
+  "$XWININFO_BIN" -root -tree 2>/dev/null | awk '
+    /"wingtip"/ {
+      if (match($0, /0x[0-9a-f]+/)) { id = substr($0, RSTART, RLENGTH) }
+      if (match($0, /[0-9]+x[0-9]+[-+][0-9]+[-+][0-9]+/)) {
+        g = substr($0, RSTART, RLENGTH)
+        split(g, a, "x"); w = a[1] + 0
+        split(a[2], b, /[+-]/); h = b[1] + 0
+        if (w > 2 && h > 2) { print g, id; exit }
+      }
+    }'
+}
 GEOM=""
 for i in $(seq 1 80); do
   kill -0 "$WINGTIP_PID" 2>/dev/null || { cat "$WORK/wingtip.log"; FAIL "wingtip died at startup"; }
-  GEOM=$("$XWININFO_BIN" -root -tree 2>/dev/null | grep -m1 '"wingtip"' | grep -oE '[0-9]+x[0-9]+[-+][0-9]+[-+][0-9]+' | head -1 || true)
-  [ -n "$GEOM" ] && break
+  FOUND=$(find_win || true)
+  [ -n "$FOUND" ] && { GEOM=$(awk '{print $1}' <<<"$FOUND"); WID=$(awk '{print $2}' <<<"$FOUND"); break; }
   sleep 0.5
 done
 [ -n "$GEOM" ] || FAIL "no wingtip window"
 WW=$(cut -dx -f1 <<<"$GEOM" | grep -oE '^[0-9]+')
-WID=$("$XWININFO_BIN" -root -tree 2>/dev/null | grep -m1 '"wingtip"' | grep -oE '0x[0-9a-f]+' | head -1)
 "$WORK/xdriver" focus "$WID" || FAIL "cannot focus the chat window"
 sleep 1
 echo "== wingtip GUI up against the real server"
