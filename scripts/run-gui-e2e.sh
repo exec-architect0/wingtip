@@ -190,16 +190,31 @@ export WINGTIP_GTK_TRANSCRIPT_LOG="$WORK/transcript.log"
 WINGTIP_PID=$!
 
 # wait for the window to map on the X server (no WM: the client list
-# property does not exist, so poll the window tree for the title)
+# property does not exist, so poll the window tree for the title).
+# GTK first maps a 1x1 pre-map ghost; a tree grep that takes the FIRST
+# "wingtip" match raced it (a CI run grabbed the ghost, computed the
+# entry position from a 1x1 window, and every later click landed
+# nowhere). Only a window bigger than a ghost counts.
 XDRIVER="$WORK/xdriver"
+find_win() { # prints "GEOM WID"
+  "$XWININFO_BIN" -root -tree 2>/dev/null | awk '
+    /"wingtip"/ {
+      if (match($0, /0x[0-9a-f]+/)) { id = substr($0, RSTART, RLENGTH) }
+      if (match($0, /[0-9]+x[0-9]+[-+][0-9]+[-+][0-9]+/)) {
+        g = substr($0, RSTART, RLENGTH)
+        split(g, a, "x"); w = a[1] + 0
+        split(a[2], b, /[+-]/); h = b[1] + 0
+        if (w > 2 && h > 2) { print g, id; exit }
+      }
+    }'
+}
 GEOM=""
 for i in $(seq 1 80); do
   if ! kill -0 "$WINGTIP_PID" 2>/dev/null; then
     cat "$WORK/stderr.log"; FAIL "wingtip died at startup"
   fi
-  GEOM=$("$XWININFO_BIN" -root -tree 2>/dev/null | grep -m1 '"wingtip"' | grep -oE '[0-9]+x[0-9]+[-+][0-9]+[-+][0-9]+' | head -1 || true)
-  WID=$("$XWININFO_BIN" -root -tree 2>/dev/null | grep -m1 '"wingtip"' | grep -oE '0x[0-9a-f]+' | head -1 || true)
-  [ -n "$GEOM" ] && [ -n "$WID" ] && break
+  FOUND=$(find_win || true)
+  [ -n "$FOUND" ] && { GEOM=$(awk '{print $1}' <<<"$FOUND"); WID=$(awk '{print $2}' <<<"$FOUND"); break; }
   sleep 0.5
 done
 [ -n "$GEOM" ] || { "$XWININFO_BIN" -root -tree; FAIL "the wingtip window never mapped on :99"; }

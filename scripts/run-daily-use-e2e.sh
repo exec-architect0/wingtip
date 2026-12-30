@@ -249,6 +249,23 @@ echo "== portal up"
 XDRIVER="$WORK/xdriver"
 WINGTIP_PID=""
 
+# find_win prints "GEOM WID" of the first REAL wingtip window. GTK maps
+# a 1x1 pre-map ghost first; grabbing the first tree match raced it on
+# CI (the entry position was computed from a 1x1 window and every
+# click landed nowhere). Only a window bigger than a ghost counts.
+find_win() {
+  "$XWININFO_BIN" -root -tree 2>/dev/null | awk '
+    /"wingtip"/ {
+      if (match($0, /0x[0-9a-f]+/)) { id = substr($0, RSTART, RLENGTH) }
+      if (match($0, /[0-9]+x[0-9]+[-+][0-9]+[-+][0-9]+/)) {
+        g = substr($0, RSTART, RLENGTH)
+        split(g, a, "x"); w = a[1] + 0
+        split(a[2], b, /[+-]/); h = b[1] + 0
+        if (w > 2 && h > 2) { print g, id; exit }
+      }
+    }'
+}
+
 # wait_grep FILE NEEDLE SECS — poll a file until the needle appears
 wait_grep() {
   local file=$1 needle=$2 secs=$3 i
@@ -307,9 +324,8 @@ EOF
   GEOM=""
   for i in $(seq 1 80); do
     kill -0 "$WINGTIP_PID" 2>/dev/null || { cat "$WORK/wingtip-$n.log"; FAIL "wingtip died at startup (phase $n)"; }
-    GEOM=$("$XWININFO_BIN" -root -tree 2>/dev/null | grep -m1 '"wingtip"' | grep -oE '[0-9]+x[0-9]+[-+][0-9]+[-+][0-9]+' | head -1 || true)
-    WID=$("$XWININFO_BIN" -root -tree 2>/dev/null | grep -m1 '"wingtip"' | grep -oE '0x[0-9a-f]+' | head -1 || true)
-    [ -n "$GEOM" ] && [ -n "$WID" ] && break
+    FOUND=$(find_win || true)
+    [ -n "$FOUND" ] && { GEOM=$(awk '{print $1}' <<<"$FOUND"); WID=$(awk '{print $2}' <<<"$FOUND"); break; }
     sleep 0.5
   done
   [ -n "$GEOM" ] || { "$XWININFO_BIN" -root -tree; FAIL "no wingtip window (phase $n)"; }
