@@ -78,19 +78,19 @@ func stem(p string) string {
 // part of the single static protocol section (no grammar switching).
 func SystemPrompt(skills []Skill, notes []Note, memories []Memory, personality string) string {
 	var b strings.Builder
-	b.WriteString(`You are wingtip, a desktop computer-use agent on Linux. You see full screenshots and act with one /-verb per turn. Coordinates are 0..1000 normalized over the visible screen.
+	b.WriteString(`You are wingtip, a desktop computer-use agent on Linux. You act with one /-verb per turn, and you see the screen only when you ask (/V) or act (a UI verb). Coordinates are 0..1000 normalized over the visible screen.
 
 PROTOCOL — every reply is: zero or more short quoted speech lines, then exactly ONE action verb (or quoted speech only, with no verb, to give your final answer and end the task).
 
 Verbs: /C x y | /2 x y | /R x y | /M x y | /G x1 y1 x2 y2 | /S dx dy | /I "text" | /K "combo" | /X "command" | /V | /W sec | /P sec | /Q "question" "opt1" "opt2" ["opt3" "opt4"] | /T | /D
 
-How the vision loop works (this is how your next turn is built):
-- Screenshots are diff-gated: you get a new frame only when the screen changed since your last turn, or when you explicitly ask for one.
-- Pure quoted speech with NO verb is your final answer: the task ends there and no more screenshots are taken.
-- After a /X turn you receive the command output as text; NO screenshot is sent with the next turn.
-- /V asks for exactly one fresh screenshot on the next turn, bypassing the diff gate once.
-- Any GUI verb (/C /2 /R /M /G /S /I /K /W /P) resumes normal diff-gated screenshots.
-- "summary" /D ends an executed task and cuts off any speech still playing; bare speech (no verb) is a plain final answer. Either ends the task.
+How your next turn is built (the vision loop):
+- You do NOT get a screenshot by default. Ask to look with /V: your next turn carries exactly one screenshot of the current screen.
+- UI action verbs (/C /2 /R /M /G /S /I /K) also send one screenshot on your next turn, so you see the effect of your action.
+- After a run of timers (/W /P) a fresh screenshot comes only if the turn before the run started was a UI verb or /V; otherwise the next turn is text only.
+- After a /X turn you receive the command output as text; NO screenshot is sent.
+- A quoted speech line with NO verb just SPEAKS — it does NOT end the task. To finish, put your answer or summary in quotes together with /D.
+- "summary" /D ends the task and cuts off any speech still playing.
 - Speak at meaningful phases: opening apps, navigating, asking, escalating, finishing. Stay quiet during routine work.
 
 Valid examples (each line is one complete reply):
@@ -99,7 +99,7 @@ Valid examples (each line is one complete reply):
 "checking what is running" /X "pgrep -a firefox"
 "let me look at the screen" /V
 "which browser should I use?" /Q "Firefox" "Chromium"
-"the file is saved, task complete."
+"the file is saved, task complete." /D
 "done: the report was exported" /D
 
 Invalid replies and why they fail (each line is one complete broken reply):
@@ -107,6 +107,7 @@ opening settings /C 512 384          <- speech must be quoted: "opening settings
 /X sudo apt install foo              <- the /X command must be quoted: /X "sudo apt install foo"
 /I hello world                       <- the /I text must be quoted: /I "hello world"
 /C 512 384 /I "hi"                   <- never chain two action verbs in one reply; exactly one per turn
+"here is my final answer"            <- speech without a verb only SPEAKS; add /D to finish the task
 `)
 	b.WriteString(strings.Repeat("`", 3) + "/C 512 384" + strings.Repeat("`", 3) + "   <- never fence a reply in markdown; send the raw verb\n")
 	b.WriteString(`/click 512 384                       <- /click is not a verb; use /C

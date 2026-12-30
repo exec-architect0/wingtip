@@ -128,12 +128,37 @@ type Client struct {
 	// time, 3x over).
 	StallTimeout time.Duration
 
+	// HeaderTimeout bounds the wait for response HEADERS. llama.cpp-family
+	// servers compute the whole prompt before writing a single byte —
+	// on a CPU-only machine a big vision prefill can take minutes, and
+	// the old fixed 120 s killed exactly those healthy requests (the
+	// server was still computing when wingtip gave up, retried, and
+	// re-paid the prefill 3 times over). Default 5 minutes, matching
+	// the stall watchdog.
+	HeaderTimeout time.Duration
+
+	// OnFirstByte, when set, fires when the stream's first CONTENT
+	// byte arrives — the exact boundary between the server-side
+	// prefill (processing) and real generation (thinking). Called from
+	// the reader goroutine.
+	OnFirstByte func()
+
+	// Log, when set, receives one line per completed stream with the
+	// prefill and generation times separated — the two numbers that
+	// distinguish "the model is slow" from "wingtip is broken" on a
+	// real machine.
+	Log func(format string, args ...any)
+
 	HTTP *http.Client
 }
 
 func (c *Client) httpClient() *http.Client {
 	if c.HTTP != nil {
 		return c.HTTP
+	}
+	headers := c.HeaderTimeout
+	if headers <= 0 {
+		headers = 5 * time.Minute
 	}
 	return &http.Client{
 		// transport-level bounds only: connect, TLS and the wait for
@@ -142,7 +167,7 @@ func (c *Client) httpClient() *http.Client {
 		Transport: &http.Transport{
 			DialContext:           (&net.Dialer{Timeout: 5 * time.Second}).DialContext,
 			TLSHandshakeTimeout:   10 * time.Second,
-			ResponseHeaderTimeout: 120 * time.Second,
+			ResponseHeaderTimeout: headers,
 			IdleConnTimeout:       90 * time.Second,
 		},
 	}
@@ -422,13 +447,21 @@ func (c *Client) doStream(ctx context.Context, wr wireRequest) (string, Usage, e
 	}
 	sbody := newStallReader(resp.Body, stall)
 	defer sbody.Close()
+	sent := time.Now()
+	var genAt time.Time
 	if resp.StatusCode != 200 {
 		b, _ := io.ReadAll(io.LimitReader(sbody, 4096))
 		return "", Usage{}, StatusError{Code: resp.StatusCode, Body: string(b)}
 	}
 	if ct := resp.Header.Get("Content-Type"); !strings.Contains(ct, "text/event-stream") {
-		// the server ignored "stream": true and answered in one piece
-		return readPlain(sbody)
+		// the server ignored "stream": true and answered in one piece:
+		// the whole reply is one read, so first byte = end of prefill
+		if c.OnFirstByte != nil {
+			c.OnFirstByte()
+		}
+		out, usage, err := readPlain(sbody)
+		c.logTiming(sent, time.Now(), len(out))
+		return out, usage, err
 	}
 
 	var text strings.Builder
@@ -446,6 +479,19 @@ func (c *Client) doStream(ctx context.Context, wr wireRequest) (string, Usage, e
 		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 		if data == "[DONE]" {
 			break
+		}
+		// the first content byte is the prefill/generation boundary:
+		// everything before it was the server digesting the prompt
+		// (and the image), everything after is real thinking. Fire the
+		// phase switch exactly once, off the reader goroutine's path.
+		if genAt.IsZero() {
+			genAt = time.Now()
+			if c.OnFirstByte != nil {
+				// synchronous: the phase flip must be visible BEFORE
+				// the stream ends, or a fast reply shows "processing"
+				// (or nothing) where the user just saw generation
+				c.OnFirstByte()
+			}
 		}
 		var chunk struct {
 			Choices []struct {
@@ -483,7 +529,24 @@ func (c *Client) doStream(ctx context.Context, wr wireRequest) (string, Usage, e
 	if ctx.Err() != nil {
 		return text.String(), usage, ctx.Err()
 	}
+	c.logTiming(sent, genAt, text.Len())
 	return text.String(), usage, nil
+}
+
+// logTiming separates the two halves of a model roundtrip: the wait for
+// the first byte (the server digesting the prompt and the image —
+// "processing") and the generation that follows ("thinking"). On a
+// real machine these numbers tell the user WHICH side is slow.
+func (c *Client) logTiming(sent, genAt time.Time, chars int) {
+	if c.Log == nil {
+		return
+	}
+	pre, gen := time.Since(sent), time.Duration(0)
+	if !genAt.IsZero() {
+		pre, gen = genAt.Sub(sent), time.Since(genAt)
+	}
+	c.Log("model: prefill %.1fs + generation %.1fs (%d chars)",
+		pre.Seconds(), gen.Seconds(), chars)
 }
 
 // readPlain parses a non-streaming chat completion.
@@ -523,6 +586,13 @@ func readPlain(r io.Reader) (string, Usage, error) {
 	return out.Choices[0].Message.Content, usage, nil
 }
 
+// ImageTokenCost is the flat token cost one screenshot is estimated to
+// occupy in the context. It feeds BOTH the compaction trigger estimate
+// and the image-summarization cutoff, so the two stay consistent: a
+// cutoff computed against a different per-image cost than the estimator
+// would fire the wrong compaction type.
+const ImageTokenCost = 1200
+
 // EstimateTokens approximates the token footprint of a transcript for
 // compaction triggering (chars/4 + 1.2k per image). Servers that report
 // real usage override this.
@@ -532,7 +602,7 @@ func EstimateTokens(msgs []Message) int {
 		t += len(m.Text())/4 + 4
 		for _, p := range m.Parts {
 			if p.Image != nil {
-				t += 1200
+				t += ImageTokenCost
 			}
 		}
 	}

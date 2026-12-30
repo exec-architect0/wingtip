@@ -59,6 +59,23 @@ type GTKFrontend struct {
 	// label with it every tick
 	paused atomic.Bool
 
+	// dead marks the window destroyed: the poller's timeout source
+	// outlives the window (g_timeout_add has no removal wired anywhere),
+	// and a poller that keeps building cards and flipping labels on
+	// DESTROYED widgets corrupts GTK for every window created later in
+	// the same process — the gtk test suite crashed with SIGSEGV at the
+	// next gtk_window_new exactly this way. After destroy, the poller
+	// must no-op forever.
+	dead atomic.Bool
+
+	// selfClick/selfKey timestamp the last click / key press that landed
+	// on THIS window (via GTK controllers). The takeover guard correlates
+	// its raw evdev events against them: input on wingtip's own UI is
+	// interaction, not a desktop grab — clicking the chat window used to
+	// pause the agent, which read as the agent fighting its own user.
+	selfClick atomic.Int64 // unix nanos
+	selfKey   atomic.Int64
+
 	// transcriptLog, when set (WINGTIP_GTK_TRANSCRIPT_LOG), receives
 	// every line the user sees, in plain text — the e2e harness asserts
 	// the conversation from it
@@ -66,7 +83,7 @@ type GTKFrontend struct {
 
 	// single-registration C callbacks (NewCallback never frees)
 	cbPoll, cbActivate, cbCard, cbToggle,
-	cbStop, cbDestroy, cbSend uintptr
+	cbStop, cbDestroy, cbSend, cbSelfClick, cbSelfKey uintptr
 }
 
 // line is one conversation line: Pango markup for the window plus the
@@ -117,6 +134,9 @@ type prompt struct {
 // the process down).
 func (g *GTKFrontend) registerCallbacks() {
 	g.cbPoll = purego.NewCallback(func(data uintptr) uintptr {
+		if g.dead.Load() {
+			return 1 // the window is destroyed: never touch a widget again
+		}
 		if g.agent != nil {
 			g.poll()
 		}
@@ -163,9 +183,28 @@ func (g *GTKFrontend) registerCallbacks() {
 		g.entryActivated()
 	})
 	g.cbDestroy = purego.NewCallback(func(widget, data uintptr) {
-		if g.loop != 0 { // zero until Serve creates the loop
+		g.dead.Store(true) // the poller must no-op from here on
+		if g.loop != 0 {   // zero until Serve creates the loop
 			call(fnGMainLoopQuit, g.loop)
 		}
+	})
+	// self-input timestamps: GTK fires these the moment a click / key
+	// lands anywhere on the chat window. The takeover guard compares
+	// them against its raw evdev events (which arrive a few dozen
+	// milliseconds EARLIER — the kernel read beats the compositor round
+	// trip), so the correlation window looks backward from the guard's
+	// side.
+	g.cbSelfClick = purego.NewCallback(func(gesture, n, x, y uintptr) uintptr {
+		g.selfClick.Store(time.Now().UnixNano())
+		return 0 // gesture "pressed" has no return value; harmless
+	})
+	g.cbSelfKey = purego.NewCallback(func(ctrl, keyval, keycode, mods uintptr) uintptr {
+		g.selfKey.Store(time.Now().UnixNano())
+		// GTK4 key-pressed: TRUE = handled = STOP. The timestamp is all
+		// we want — the key must still reach the child widgets (the
+		// entry), so return FALSE (propagate) or capture phase would eat
+		// every keystroke.
+		return 0
 	})
 }
 
@@ -319,10 +358,57 @@ func (g *GTKFrontend) build() {
 
 	call(gtkFn.gtkWindowSetChild, g.win, g.box)
 	signalConnect(g.win, "destroy", g.cbDestroy, 0)
+	// self-input controllers (when the GTK stack has them): every click
+	// and key on THIS window is timestamped for the takeover guard's
+	// correlation filter. Without the symbols the guard keeps its old
+	// raw behavior.
+	//
+	// CAPTURE PHASE is the difference between working and dead: in the
+	// default BUBBLE phase the child widgets see events first — the
+	// conversation text view claims every click and the entry claims
+	// every key — so the window-level controllers NEVER fire and the
+	// guard reads a click on wingtip's own window as a desktop grab
+	// ("clicking the window pauses the agent. why?"). Capture runs
+	// top-down: the window records the input first, then the children
+	// handle it as before.
+	if gtkFn.gtkGestureClickNew != 0 && gtkFn.gtkEventControllerKeyNew != 0 &&
+		gtkFn.gtkWidgetAddController != 0 && fnGSignalConnect != 0 {
+		const gtkPhaseCapture = 1
+		gesture := call(gtkFn.gtkGestureClickNew)
+		if gtkFn.gtkSetPropPhase != 0 {
+			call(gtkFn.gtkSetPropPhase, gesture, gtkPhaseCapture)
+		}
+		call(gtkFn.gtkWidgetAddController, g.win, gesture)
+		withCStr("pressed", func(s uintptr) {
+			call(fnGSignalConnect, gesture, s, g.cbSelfClick, 0, 0, 0)
+		})
+		keys := call(gtkFn.gtkEventControllerKeyNew)
+		if gtkFn.gtkSetPropPhase != 0 {
+			call(gtkFn.gtkSetPropPhase, keys, gtkPhaseCapture)
+		}
+		call(gtkFn.gtkWidgetAddController, g.win, keys)
+		withCStr("key-pressed", func(s uintptr) {
+			call(fnGSignalConnect, keys, s, g.cbSelfKey, 0, 0, 0)
+		})
+	}
 	// the header starts LIVE: an empty status area at boot read as a
-	// window that might be dead. "listening" is the truth the moment
-	// the window exists — voice is warmed separately in the background.
-	g.SetStatus("listening")
+	// window that might be dead. "ready" (waiting for a command) is the
+	// truth the moment the window exists.
+	g.SetStatus("ready")
+}
+
+// LastSelfInput reports the most recent click or key press that landed
+// on this window. The takeover guard uses it to tell interaction with
+// wingtip's own UI apart from a desktop grab.
+func (g *GTKFrontend) LastSelfInput() (time.Time, bool) {
+	c, k := g.selfClick.Load(), g.selfKey.Load()
+	if k > c {
+		c = k
+	}
+	if c == 0 {
+		return time.Time{}, false
+	}
+	return time.Unix(0, c), true
 }
 
 // applyCSS installs the stylesheet when the CSS symbols exist
@@ -413,6 +499,11 @@ func (g *GTKFrontend) stage(p *prompt) {
 	p.id = g.nextID
 	g.byID[p.id] = p
 	g.staged = p
+	kind := "ask"
+	if p.confirm {
+		kind = "confirm"
+	}
+	g.narrateLocked("staged %s", kind)
 }
 
 // ---- conversation API (called from the agent goroutines) -------------
@@ -421,6 +512,28 @@ func (g *GTKFrontend) stage(p *prompt) {
 func escape(s string) string {
 	r := strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
 	return r.Replace(s)
+}
+
+// narrate writes a lifecycle line ONLY to the transcript log — the
+// e2e harness asserts the card flow from it (staged -> shown ->
+// answered), and it is the fastest way to see a misrouted answer.
+// The caller must NOT hold g.mu: stage() once called this while
+// holding the mutex and every Confirm/Ask deadlocked right there —
+// the agent hung mid-dispatch with the confirm card never appearing
+// (the phase-D freeze, reproduced twice with SIGQUIT dumps).
+func (g *GTKFrontend) narrate(format string, args ...any) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.transcriptLog != nil {
+		fmt.Fprintf(g.transcriptLog, "[prompt] "+format+"\n", args...)
+	}
+}
+
+// narrateLocked is narrate for callers already holding g.mu.
+func (g *GTKFrontend) narrateLocked(format string, args ...any) {
+	if g.transcriptLog != nil {
+		fmt.Fprintf(g.transcriptLog, "[prompt] "+format+"\n", args...)
+	}
 }
 
 func (g *GTKFrontend) say(markup, plain string) {
@@ -498,12 +611,18 @@ func (g *GTKFrontend) SetPaused(paused bool) {
 // the window look dead exactly when it was working hardest.
 func statusDot(text string) string {
 	switch {
-	case text == "listening":
-		return "#26a269"
+	case strings.HasPrefix(text, "ready"), strings.HasPrefix(text, "done"):
+		return "#26a269" // green: idle, waiting for a command
+	case strings.HasPrefix(text, "processing"):
+		return "#e5a50a" // amber: the server is digesting the prompt + screenshot
 	case strings.HasPrefix(text, "thinking"):
-		return "#3584e4"
+		return "#3584e4" // blue: the model is actually generating
+	case strings.HasPrefix(text, "waiting"):
+		return "#f5c211" // light amber: a timer, nothing to do but wait
+	case strings.HasPrefix(text, "stopped"), strings.HasPrefix(text, "failed"):
+		return "#e01b24" // red: terminal, not idle
 	default:
-		return "#e5a50a"
+		return "#9a9996" // gray
 	}
 }
 
@@ -552,6 +671,12 @@ func (g *GTKFrontend) poll() {
 		g.mu.Lock()
 		g.shown = staged
 		g.mu.Unlock()
+		g.narrate("shown %s", func() string {
+			if staged.confirm {
+				return "confirm"
+			}
+			return "ask"
+		}())
 	} else {
 		g.mu.Lock()
 		shown := g.shown
@@ -679,9 +804,11 @@ func (g *GTKFrontend) entryActivated() {
 	p := g.shown
 	g.mu.Unlock()
 	if p != nil && !p.resolved.Load() {
+		g.narrate("answered by entry: %s", clamp(text, 40))
 		g.answerPrompt(p, text)
 		return
 	}
+	g.narrate("no card visible — submitted as task")
 	switch text {
 	case ":stop":
 		g.agent.StopTask()
@@ -720,4 +847,12 @@ func (g *GTKFrontend) answerPrompt(p *prompt, text string) {
 	}
 	// not a valid choice: keep the cards, tell the user
 	g.NoticeLine(fmt.Sprintf("not an option: %q — click a card, or type its text/number", text))
+}
+
+// clamp trims a string for one-line narration.
+func clamp(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + "…"
 }

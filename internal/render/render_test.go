@@ -1,6 +1,9 @@
 package render
 
-import "testing"
+import (
+	"sync"
+	"testing"
+)
 
 func TestMeasureText(t *testing.T) {
 	w, h := MeasureText("hello world")
@@ -73,4 +76,20 @@ func TestEdgeFlip(t *testing.T) {
 	if x < 0 || y < 0 {
 		t.Fatalf("%d,%d", x, y)
 	}
+}
+
+// TestConcurrentTooltips pins the crash the presenter lane exposed: the
+// agent's goroutine measures a tooltip (edge-flipping sizes it before
+// posting) while the presenter goroutine draws one — x/image sfnt faces
+// are not safe for concurrent use, and the unsynced race panicked inside
+// glyph loading (slice bounds out of range) and killed the whole
+// process. Every entry point now serializes on faceMu.
+func TestConcurrentTooltips(t *testing.T) {
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(2)
+		go func() { defer wg.Done(); DrawTooltip("concurrent tooltip line", DefaultStyle()) }()
+		go func() { defer wg.Done(); MeasureText("concurrent tooltip line") }()
+	}
+	wg.Wait()
 }

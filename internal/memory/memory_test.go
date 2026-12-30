@@ -44,3 +44,28 @@ func TestRecordOutcomePersists(t *testing.T) {
 		t.Fatalf("%s", b)
 	}
 }
+
+// TestPromptExplicitVisionSemantics pins the redesigned protocol in the
+// system prompt: exactly ONE invalid-reply list (an editing round once
+// duplicated it), the no-default-screenshot rule, and the /D-required
+// ending. A prompt regression here silently mis-trains every task the
+// model ever runs.
+func TestPromptExplicitVisionSemantics(t *testing.T) {
+	p := SystemPrompt(nil, nil, nil, "")
+	if n := strings.Count(p, "Invalid replies"); n != 1 {
+		t.Errorf("the invalid-reply list appears %d times, want exactly 1", n)
+	}
+	for _, want := range []string{
+		"You do NOT get a screenshot by default",
+		"just SPEAKS", // bare speech no longer ends the task
+		"add /D to finish the task",
+		"Ask to look with /V",
+	} {
+		if !strings.Contains(p, want) {
+			t.Errorf("prompt is missing %q", want)
+		}
+	}
+	if strings.Contains(p, "Pure quoted speech with NO verb is your final answer") {
+		t.Error("the old bare-speech-ends-the-task rule is still in the prompt")
+	}
+}

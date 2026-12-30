@@ -26,37 +26,48 @@ import (
 func scripts(scenario string) []llmtest.Script {
 	switch scenario {
 	case "voice":
+		// the explicit-vision shape: the first turn is text-only, the
+		// model asks to look (/V earns the screenshot), then acts
 		return []llmtest.Script{
-			{Text: "\"voice run: looking at the screen and clicking the square now\" /C 250 250\n"},
+			{Text: "\"voice run: let me look at the screen\" /V\n"},
+			{Text: "\"voice run: clicking the square now\" /C 250 250\n"},
 			{Text: "\"voice run: typing the requested text\" /I \"hello e2e\"\n"},
 			{Text: "\"voice run complete: every step of your task is finished\" /D\n"},
 		}
 	case "compact":
-		// the auto-compaction run: turn 1 pushes the estimate past 80%
-		// of the small configured window, so the agent fires the
-		// context-compaction pass between turns — the second script is
-		// consumed by THAT free-text request (no grammar; a valid
-		// four-label summary), and the task then continues on the
-		// compacted transcript to completion.
+		// the auto-compaction run under the explicit-vision policy: the
+		// FIRST image-bearing request is turn 2 (the /C that follows /V
+		// — /V's own request is text-only). THAT image pushes the
+		// estimate past 80% of the small configured window, so the
+		// agent fires the TYPE-1 compaction after turn 2 (images at or
+		// above the cutoff: one screenshot IS the context on a 1500-
+		// token window) — the numbered-lines script is consumed by the
+		// image-summarization request, the summaries are swapped in,
+		// the history is re-prefilled, and the task continues on the
+		// swapped transcript to completion. (The 1-token re-prefill
+		// consumes no script — the grammar probe case.)
 		return []llmtest.Script{
+			{Text: "\"compact run: let me look first\" /V\n"},
 			{Text: "\"compact run: clicking\" /C 250 250\n"},
-			{Text: "GOAL: click the square, then type hello e2e, then finish\nDONE: /C 250 250 executed\nSTATE: the desktop is visible\nOPEN: type the text, then end with /D\n"},
-			{Text: "\"compact run: continuing after the context summary\" /I \"hello e2e\"\n"},
+			{Text: "1: the desktop with a red square visible in the center\n"},
+			{Text: "\"compact run: continuing on the summarized screenshots\" /I \"hello e2e\"\n"},
 			{Text: "\"compact run complete\" /D\n"},
 		}
 	case "question":
-		// the pure question-answer flow: one speech-only reply, which
-		// IS the final answer — the turn that used to reach the user
-		// only as a transient tooltip (the "I asked if it can see my
-		// screen and it was silent" report)
+		// the question-answer flow under the new protocol: the model
+		// asks to LOOK first (/V earns the screenshot), then packs its
+		// answer in quotes together with /D — bare speech alone no
+		// longer ends the task
 		return []llmtest.Script{
-			{Text: "\"yes — I can see your screen and the colored test pattern\"\n"},
+			{Text: "\"let me look at your screen first\" /V\n"},
+			{Text: "\"yes — I can see your screen and the colored test pattern\" /D\n"},
 		}
 	case "confirm":
 		// a task that must show the command confirmation card (/X with
 		// a write command asks first): the harness answers via the GUI
 		// and the marker file proves the command really ran
 		return []llmtest.Script{
+			{Text: "\"let me look first\" /V\n"},
 			{Text: "\"creating the marker file now\" /X \"touch /tmp/wingtip-e2e-marker\"\n"},
 			{Text: "\"the marker file is created\" /D\n"},
 		}
@@ -65,6 +76,7 @@ func scripts(scenario string) []llmtest.Script {
 		// question (/Q): the cards appear in the GUI, the harness
 		// answers through them, and the task finishes
 		return []llmtest.Script{
+			{Text: "\"let me look first\" /V\n"},
 			{Text: "\"which color should i click?\" /Q \"red\" \"blue\"\n"},
 			{Text: "\"clicking the chosen square\" /C 250 250\n"},
 			{Text: "\"done with the chosen color\" /D\n"},
@@ -84,13 +96,14 @@ func scripts(scenario string) []llmtest.Script {
 	case "slow":
 		// a HEALTHY-but-slow model: the whole reply (headers included)
 		// is held 12 s — a local VLM's image prefill. The client must
-		// wait it out, not abort: the status shows thinking… with a
+		// wait it out, not abort: the status shows processing with a
 		// climbing elapsed counter and the reply lands whole.
 		return []llmtest.Script{
-			{Text: "\"slow server: finally answering after the long prefill\"\n", Delay: 12 * time.Second},
+			{Text: "\"slow server: finally answering after the long prefill\" /D\n", Delay: 12 * time.Second},
 		}
 	default: // fullstack
 		return []llmtest.Script{
+			{Text: "\"full stack: let me look at the screen\" /V\n"},
 			{Text: "\"full stack: clicking\" /C 250 250\n"},
 			{Text: "\"full stack: typing\" /I \"hello e2e\"\n"},
 			{Text: "\"full stack done\" /D\n"},

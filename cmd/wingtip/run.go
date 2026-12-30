@@ -130,10 +130,25 @@ func runX11(ctx context.Context, c config.Config, client *llm.Client) error {
 	// hardware takeover guard: evdev preferred, X11 pointer-poll fallback
 	if !c.Agent.NoTakeover {
 		if events := startTakeover(ctx, conn, actor); events != nil {
-			go relayTakeover(events, ag)
+			go relayTakeover(events, ag, selfInputOf(fe))
 		}
 	}
 	return serveLoop(ctx, ag, fe)
+}
+
+// selfInputSource is a front end that can timestamp input landing on
+// its own window (the GTK chat). The takeover guard uses it to tell
+// interaction with wingtip's UI apart from a desktop grab.
+type selfInputSource interface {
+	LastSelfInput() (time.Time, bool)
+}
+
+// selfInputOf adapts any front end to the guard's correlation hook.
+func selfInputOf(fe frontEnd) func() (time.Time, bool) {
+	if s, ok := fe.(selfInputSource); ok {
+		return s.LastSelfInput
+	}
+	return nil
 }
 
 // frontEnd is the human interface: command confirmations, choice
@@ -206,14 +221,47 @@ func buildAgent(ctx context.Context, c config.Config, client *llm.Client,
 		Logger: slogLogger{},
 	})
 	registerOutcomeRecorder(ag, dirs)
+	wireSessionStart(ctx, client, ag)
+	startVoiceIfEnabled(ctx, c, ag, tts, router)
+	return ag, router, fe
+}
 
-	// voice: mic → AEC → VAD/STT → barge-in
+// wireSessionStart hooks the client's observability and fires the
+// startup warm-up. ONE function, called by BOTH session assemblies
+// (X11 and Wayland) — the Wayland path once missed this whole block
+// because the two assemblies drifted apart, and the user's real laptop
+// is Wayland: no warm-up, no phase boundary, no timing lines, exactly
+// the "waits for the user to say something" bug shipped anyway.
+func wireSessionStart(ctx context.Context, client *llm.Client, ag *agent.Agent) {
+	// the phase boundary: the client fires OnFirstByte the instant the
+	// server emits its first generated token — that moment is exactly
+	// "processing → thinking". Per-stream timing (prefill vs
+	// generation) goes to the startup log: the two numbers that tell a
+	// user WHICH side is slow.
+	client.OnFirstByte = ag.ModelThinking
+	client.Log = func(format string, args ...any) {
+		startLog(format, args...)
+	}
+	// THE startup fix: fire the system prompt at the server NOW, before
+	// any user task exists — the cold costs (weight load, prompt
+	// prefill) are paid in the background while the status honestly
+	// shows "processing", instead of silently inside the user's first
+	// task. The field report named it: wingtip "waits for the user to
+	// say something" before sending anything. No screenshot goes out:
+	// under the explicit-vision policy the model earns eyes by asking
+	// (/V) or acting.
+	startLog("model: warming the server (system prompt)…")
+	go ag.Warmup(ctx)
+}
+
+// startVoiceIfEnabled wires the mic → AEC → VAD/STT → barge-in chain —
+// shared by both session assemblies for the same no-drift reason.
+func startVoiceIfEnabled(ctx context.Context, c config.Config, ag *agent.Agent, tts ui.TTS, router *ui.Router) {
 	if c.Voice.Enabled {
 		if err := startVoice(ctx, c, ag, tts, router); err != nil {
 			fmt.Fprintf(os.Stderr, "voice disabled: %v\n", err)
 		}
 	}
-	return ag, router, fe
 }
 
 // x11CursorOf reports the real pointer position and the real screen size
@@ -525,7 +573,7 @@ func startVoice(ctx context.Context, c config.Config, ag *agent.Agent, tts ui.TT
 
 // startTakeover prefers evdev; the X11 pointer-poll monitor is the fallback.
 func startTakeover(ctx context.Context, conn *x11.Conn, actor *x11.Actor) <-chan struct{} {
-	if m := takeover.New("/dev/input/event*"); m != nil {
+	if m := takeover.New(takeoverPattern()); m != nil {
 		go m.Run(ctx)
 		return m.Events()
 	}
@@ -534,8 +582,38 @@ func startTakeover(ctx context.Context, conn *x11.Conn, actor *x11.Actor) <-chan
 	return mon.Events()
 }
 
-func relayTakeover(events <-chan struct{}, ag *agent.Agent) {
+// takeoverPattern resolves the devices the guard watches. The default
+// is every real input device; WINGTIP_TAKEOVER_DEVICES points the e2e
+// suite at a FIFO that plays recorded kernel events, so the guard's
+// whole path (evdev read → correlation → pause) is testable without
+// needing actual hardware.
+func takeoverPattern() string {
+	if p := os.Getenv("WINGTIP_TAKEOVER_DEVICES"); p != "" {
+		return p
+	}
+	return "/dev/input/event*"
+}
+
+// pauser is anything that can pause (the agent implements it; tests
+// use a spy).
+type pauser interface{ Pause() }
+
+// relayTakeover pauses the agent on real human input. self, when the
+// front end provides it, is the correlation filter: a click or key
+// that landed on wingtip's OWN window is UI interaction, not a desktop
+// grab — pausing on it was the "clicking the window pauses the agent.
+// why?" report. The raw evdev event arrives a few dozen milliseconds
+// BEFORE the GUI sees the same input (the kernel read beats the
+// compositor round trip), so the check waits briefly, then looks back.
+func relayTakeover(events <-chan struct{}, ag pauser, self func() (time.Time, bool)) {
+	const settle = 150 * time.Millisecond
 	for range events {
+		if self != nil {
+			time.Sleep(settle)
+			if t, ok := self(); ok && time.Since(t) < 300*time.Millisecond {
+				continue // wingtip's own window: interaction, not a grab
+			}
+		}
 		ag.Pause()
 	}
 }

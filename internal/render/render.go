@@ -7,6 +7,7 @@ import (
 	"image"
 	"image/color"
 	"math"
+	"sync"
 
 	"golang.org/x/image/font"
 	"golang.org/x/image/font/gofont/goregular"
@@ -25,6 +26,14 @@ const (
 
 var face font.Face
 var faceErr error
+
+// faceMu serializes every use of the shared font face: x/image's sfnt
+// faces are NOT safe for concurrent use, and since the tooltip render
+// moved to the router's presenter lane, one goroutine measures a
+// tooltip on the agent's path while another draws one — the unsynced
+// race panics inside sfnt glyph loading (slice bounds out of range,
+// observed as a hard crash killing the whole wingtip process).
+var faceMu sync.Mutex
 
 func init() {
 	var f *opentype.Font
@@ -56,6 +65,14 @@ func DefaultStyle() TooltipStyle {
 
 // MeasureText returns the pixel size of one line of text.
 func MeasureText(s string) (int, int) {
+	faceMu.Lock()
+	defer faceMu.Unlock()
+	return measureLocked(s)
+}
+
+// measureLocked is MeasureText with faceMu already held (re-entrant
+// callers like DrawTooltip must not take the mutex twice).
+func measureLocked(s string) (int, int) {
 	if faceErr != nil || face == nil {
 		return len(s) * 8, FontSize // fallback estimate
 	}
@@ -70,6 +87,15 @@ func MeasureText(s string) (int, int) {
 
 // WrapText splits text into display lines that fit maxW.
 func WrapText(s string, maxW int) []string {
+	faceMu.Lock()
+	defer faceMu.Unlock()
+	return wrapTextLocked(s, maxW)
+}
+
+// wrapTextLocked is WrapText with faceMu already held — measuring with
+// the shared face from inside a locked section must not re-take the
+// mutex (the narrate deadlock class, in a different package).
+func wrapTextLocked(s string, maxW int) []string {
 	if maxW < 32 {
 		maxW = 32
 	}
@@ -83,7 +109,7 @@ func WrapText(s string, maxW int) []string {
 				try += " "
 			}
 			try += w
-			if tw, _ := MeasureText(try); tw <= maxW || cur == "" {
+			if tw, _ := measureLocked(try); tw <= maxW || cur == "" {
 				cur = try
 			} else {
 				lines = append(lines, cur)
@@ -137,11 +163,13 @@ func splitWords(s string) []string {
 
 // DrawTooltip renders text into a new RGBA image and returns it with its size.
 func DrawTooltip(text string, style TooltipStyle) (*image.RGBA, int, int) {
+	faceMu.Lock()
+	defer faceMu.Unlock()
 	innerW := MaxWidth - 2*Padding
-	lines := WrapText(text, innerW)
+	lines := wrapTextLocked(text, innerW)
 	var totalW, lineH int
 	for _, l := range lines {
-		w, h := MeasureText(l)
+		w, h := measureLocked(l)
 		if w > totalW {
 			totalW = w
 		}

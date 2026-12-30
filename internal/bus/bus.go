@@ -132,3 +132,22 @@ func (UserSteered) Kind() string { return "user.steered" }
 type Stopped struct{}
 
 func (Stopped) Kind() string { return "task.stopped" }
+
+// ModelPhase is the live phase of the model roundtrip. "processing" =
+// the request is in flight and no byte has come back yet: the server is
+// digesting the prompt and the screenshot (prefill). "thinking" = the
+// first content byte arrived: the model is actually generating. Before
+// this event existed both halves looked identical from outside — a
+// multi-minute CPU prefill was indistinguishable from reasoning, and
+// the user's field report read "WHY IS IT THINKING" about a state that
+// was not thinking at all.
+type ModelPhase struct{ Phase string } // "processing" | "thinking"
+
+func (ModelPhase) Kind() string { return "model.phase" }
+
+// Waiting signals the agent is inside a timer action (/W waits for the
+// screen to change, /P sleeps) — a distinct state from the model
+// phases, with its own elapsed clock in the UI.
+type Waiting struct{ Label string }
+
+func (Waiting) Kind() string { return "task.waiting" }

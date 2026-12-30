@@ -7,7 +7,7 @@
 # input, spoken input, the buttons, the window, and slow reality. So
 # every phase here is a persona, not a unit test:
 #
-#   A  boot: window maps, the status dot says listening, the speech
+#   A  boot: window maps, the status dot says ready, the speech
 #      engine is warm and NAMED in the log (the machine that silently
 #      ran the slow CLI transcriber looked identical to a healthy one)
 #   B  a person asks a question OUT LOUD and times how long the words
@@ -129,23 +129,75 @@ XVFB_BIN=$(command -v Xvfb || ls /tmp/kwin/ux/usr/bin/Xvfb 2>/dev/null | head -1
 XWININFO_BIN=$(command -v xwininfo || ls /tmp/kwin/ux/usr/bin/xwininfo 2>/dev/null | head -1)
 [ -x "$XVFB_BIN" ] || FAIL "Xvfb not found"
 rm -f /tmp/.X99-lock /tmp/.X11-unix/X99
-"$XVFB_BIN" :99 -screen 0 1280x1024x24 >/dev/null 2>&1 &
+# Xvfb's output goes to a LOG, never the void: a CI run once lost its
+# sixth launch to "gtk cannot open the display" with the server's own
+# death cry discarded — an invisible crash is undebuggable
+"$XVFB_BIN" :99 -screen 0 1280x1024x24 >"$WORK/xvfb.log" 2>&1 &
+XVFB_PID=$!
 export DISPLAY=:99
 for i in $(seq 1 40); do if "$WORK/xdriver" getfocus >/dev/null 2>&1; then break; fi; sleep 0.25; done
 "$WORK/xdriver" getfocus >/dev/null 2>&1 || FAIL "Xvfb never answered"
 echo "== Xvfb up on :99"
 
-# ---- 2. real pipewire + wireplumber + the video source + the mic loopback
-mkdir -p "$WORK/pw/pipewire.conf.d"
-PW_SHARE=$(dirname "$(dirname "$PW_BIN")")/share/pipewire
-cp "$PW_SHARE"/*.conf "$WORK/pw/" 2>/dev/null || true
-cat > "$WORK/pw/pipewire.conf.d/10-e2e-src.conf" <<'EOF'
+# xvfb_alive (and its report form): the suite's whole GUI surface hangs
+# off one X server started once; every launch must be able to tell
+# "wingtip broke" from "the display itself went away" — and a display
+# that went away gets ONE restart, since the runner's Xvfb proved
+# able to die mid-suite while nothing else did.
+xvfb_alive() { kill -0 "$XVFB_PID" 2>/dev/null; }
+restart_xvfb() {
+  echo "== Xvfb DIED mid-suite — restarting it once:" >&2
+  tail -5 "$WORK/xvfb.log" >&2 || true
+  pkill -x Xvfb 2>/dev/null || true
+  rm -f /tmp/.X99-lock /tmp/.X11-unix/X99
+  "$XVFB_BIN" :99 -screen 0 1280x1024x24 >>"$WORK/xvfb.log" 2>&1 &
+  XVFB_PID=$!
+  for i in $(seq 1 40); do if "$WORK/xdriver" getfocus >/dev/null 2>&1; then return 0; fi; sleep 0.25; done
+  echo "Xvfb restart failed:" >&2; tail -5 "$WORK/xvfb.log" >&2
+  return 1
+}
+
+# reset_stack brings up a FRESH audio/video/portal stack, and it keeps
+# the VIDEO and VOICE graphs on SEPARATE DAEMONS. The videotestsrc
+# ADAPTER node that serves frames dies on an upstream SPA assertion
+# (loop.c remove_from_poll) whenever a consumer on the SAME daemon is
+# torn down mid-stream — piper finishing a TTS utterance, wireplumber's
+# device-monitor churn at boot, the previous wingtip's capture — and
+# pw_capture_grab's own timeout lives on the data loop that just died,
+# so the next grab parks FOREVER (the r9 phase-D freeze: "thinking"
+# with a climbing clock and zero trace). The video daemon hosts ONLY
+# the adapter node — no session manager, no audio, nothing that ever
+# tears down mid-run — while the mic loopback, wireplumber, piper and
+# pw-record all live on the pipewire-e2e-voice daemon where teardowns
+# cannot touch the video source. Every persona launch gets hermetic
+# hardware on top: fresh daemons, stub backend and portal core.
+reset_stack() {
+  pkill -x wingtip 2>/dev/null || true
+  pkill -x mock-model 2>/dev/null || true
+  pkill -f '/xdg-desktop-portal$' 2>/dev/null || true
+  pkill -x stub-backend 2>/dev/null || true
+  pkill -x wireplumber 2>/dev/null || true
+  pkill -x pipewire 2>/dev/null || true
+  sleep 0.7
+  rm -f "$XDG_RUNTIME_DIR"/pipewire-0* "$XDG_RUNTIME_DIR"/pipewire-e2e-voice* 2>/dev/null || true
+  mkdir -p "$WORK/pw-video/pipewire.conf.d" "$WORK/pw-voice/pipewire.conf.d" "$WORK/wp-video/wireplumber.conf.d"
+  PW_SHARE=$(dirname "$(dirname "$PW_BIN")")/share/pipewire
+  cp "$PW_SHARE"/*.conf "$WORK/pw-video/" 2>/dev/null || true
+  cp "$PW_SHARE"/*.conf "$WORK/pw-voice/" 2>/dev/null || true
+  # THE video source, on the DEFAULT socket, alone. pipewire reads
+  # pipewire.conf.d exactly ONCE at startup — the conf must exist
+  # BEFORE the daemon starts (writing it afterwards yields a daemon
+  # that never creates the node, and the capture then waits forever).
+  cat > "$WORK/pw-video/pipewire.conf.d/10-e2e-src.conf" <<'CONFEOF'
 context.spa-libs = { "videotestsrc" = "videotestsrc/libspa-videotestsrc" }
 context.objects = [ { factory = adapter
   args = { factory.name = videotestsrc node.name = "e2e-video-src"
            media.type = "Video" media.category = "Capture" media.role = "Screen" } } ]
-EOF
-cat > "$WORK/pw/pipewire.conf.d/20-e2e-mic.conf" <<'EOF'
+CONFEOF
+  # the voice daemon: its own core.name/socket so nothing audio ever
+  # shares a data loop with the video node
+  sed -i 's/core.name   = pipewire-0/core.name   = pipewire-e2e-voice/' "$WORK/pw-voice/pipewire.conf"
+  cat > "$WORK/pw-voice/pipewire.conf.d/20-e2e-mic.conf" <<'MICEOF'
 # the virtual microphone: the loopback module turns a virtual SINK into
 # a virtual SOURCE. The harness plays speech into the sink; wingtip's
 # own pw-record captures the source.
@@ -168,30 +220,65 @@ context.modules = [
     }
   }
 ]
-EOF
-export PIPEWIRE_CONFIG_DIR="$WORK/pw"
-pkill -x pipewire 2>/dev/null || true
-pkill -x wireplumber 2>/dev/null || true
-sleep 0.5
-rm -f "$XDG_RUNTIME_DIR"/pipewire-0*
-"$PW_BIN" >"$WORK/pw.log" 2>&1 &
-"$WP_BIN" $WP_ARGS >"$WORK/wp.log" 2>&1 &
-WP_PID=$!
-sleep 4
-kill -0 "$WP_PID" 2>/dev/null || { cat "$WORK/wp.log"; FAIL "wireplumber died"; }
-sleep 2
-NODE=""
-for i in $(seq 1 50); do
-  NODE=$("$PWCLI_BIN" ls Node 2>/dev/null | awk '$1=="id"{id=$2} /e2e-video-src/{print id}' | head -1 | tr -d ',')
-  [ -n "$NODE" ] && break; sleep 0.2
-done
-[ -n "$NODE" ] || FAIL "no video node"
-# the loopback source must be the DEFAULT source: wingtip's pw-record
-# captures the default, and its TTS plays to the default sink (feeding
-# the same loopback, so the AEC has real work)
-SINK_ID=""; SRC_ID=""
-for i in $(seq 1 60); do
-  IDS=$(python3 - "$PWDUMP_BIN" <<'PYEOF' 2>/dev/null
+MICEOF
+  PIPEWIRE_CONFIG_DIR="$WORK/pw-video" "$PW_BIN" >"$WORK/pw.log" 2>&1 &
+  # the session managers must not race the socket binds: a wireplumber
+  # that starts before its daemon's socket exists just dies with
+  # "Failed to connect to PipeWire" and the daemon then runs with NO
+  # session manager — the capture connects but no frame ever flows (the
+  # bare-daemon signature: "stream produced no frame" forever)
+  for i in $(seq 1 50); do if [ -S "$XDG_RUNTIME_DIR/pipewire-0" ]; then break; fi; sleep 0.1; done
+  [ -S "$XDG_RUNTIME_DIR/pipewire-0" ] || { cat "$WORK/pw.log"; FAIL "video daemon never bound its socket"; }
+  # the voice daemon needs PIPEWIRE_REMOTE pointing at its OWN socket:
+  # module-loopback connects as a CLIENT to the default remote, and with
+  # a renamed core that put the mic loopback on the VIDEO daemon (the
+  # exact churn the split exists to prevent) — or killed the daemon at
+  # boot when no pipewire-0 existed at all ("Host is down").
+  PIPEWIRE_REMOTE=pipewire-e2e-voice PIPEWIRE_CONFIG_DIR="$WORK/pw-voice" "$PW_BIN" >"$WORK/pw-voice.log" 2>&1 &
+  VP_PID=$!
+  # TWO session managers. The VIDEO daemon gets the harness-carried
+  # e2e-video profile — the POLICY ENGINE ONLY (linking works, proven;
+  # a bare daemon connects but never delivers a frame) with zero device
+  # monitors, so nothing ever churns the video graph. The VOICE daemon
+  # gets the full session manager for the audio graph — its churn can
+  # no longer reach the video node.
+  WP_SHARE=$(dirname "$(dirname "$WP_BIN")")/share/wireplumber
+  [ -f "$WP_SHARE/wireplumber.conf" ] || WP_SHARE=/tmp/kwin/ux/usr/share/wireplumber
+  cp "$WP_SHARE/wireplumber.conf" "$WORK/wp-video/wireplumber.conf"
+  cat > "$WORK/wp-video/wireplumber.conf.d/99-e2e-video.conf" <<'WPEOF'
+wireplumber.profiles = {
+  e2e-video = {
+    inherits = [ base ]
+    metadata.sm-settings = required
+    metadata.sm-objects = required
+    policy.standard = required
+  }
+}
+WPEOF
+  [ -S "$XDG_RUNTIME_DIR/pipewire-e2e-voice" ] || { cat "$WORK/pw-voice.log"; FAIL "voice daemon never bound its socket"; }
+  PIPEWIRE_REMOTE=pipewire-0 "$WP_BIN" -c "$WORK/wp-video/wireplumber.conf" -p e2e-video >"$WORK/wp-video.log" 2>&1 &
+  WPV_PID=$!
+  PIPEWIRE_REMOTE=pipewire-e2e-voice "$WP_BIN" $WP_ARGS >"$WORK/wp.log" 2>&1 &
+  WP_PID=$!
+  sleep 1
+  kill -0 "$VP_PID" 2>/dev/null || { cat "$WORK/pw-voice.log"; FAIL "voice pipewire died"; }
+  kill -0 "$WPV_PID" 2>/dev/null || { cat "$WORK/wp-video.log"; FAIL "wireplumber (e2e-video profile) died"; }
+  kill -0 "$WP_PID" 2>/dev/null || { cat "$WORK/wp.log"; FAIL "wireplumber died"; }
+  # the video node is discovered on the DEFAULT remote (the video
+  # daemon); wingtip's capture reaches it through the portal fd
+  NODE=""
+  for i in $(seq 1 50); do
+    NODE=$(PIPEWIRE_REMOTE=pipewire-0 PIPEWIRE_CONFIG_DIR="$WORK/pw-video" "$PWCLI_BIN" ls Node 2>/dev/null | awk '$1=="id"{id=$2} /e2e-video-src/{print id}' | head -1 | tr -d ',')
+    if [ -n "$NODE" ]; then break; fi
+    sleep 0.2
+  done
+  [ -n "$NODE" ] || { cat "$WORK/pw.log"; FAIL "no video node"; }
+  # the loopback source must be the DEFAULT source on the VOICE daemon:
+  # wingtip's pw-record captures the default, and its TTS plays to the
+  # default sink (feeding the same loopback, so the AEC has real work)
+  SINK_ID=""; SRC_ID=""
+  for i in $(seq 1 60); do
+    IDS=$(PIPEWIRE_REMOTE=pipewire-e2e-voice PIPEWIRE_CONFIG_DIR="$WORK/pw-voice" python3 - "$PWDUMP_BIN" <<'DUMPEOF' 2>/dev/null
 import json, subprocess, sys
 dump = subprocess.run([sys.argv[1]], capture_output=True, text=True).stdout
 for o in json.loads(dump or "[]"):
@@ -202,48 +289,59 @@ for o in json.loads(dump or "[]"):
         print("SINK", o["id"])
     if name == "e2e-mic-source":
         print("SOURCE", o["id"])
-PYEOF
+DUMPEOF
 )
-  SINK_ID=$(awk '$1=="SINK"{print $2}' <<<"$IDS")
-  SRC_ID=$(awk '$1=="SOURCE"{print $2}' <<<"$IDS")
-  [ -n "$SINK_ID" ] && [ -n "$SRC_ID" ] && break
-  sleep 0.25
-done
-[ -n "$SINK_ID" ] && [ -n "$SRC_ID" ] || FAIL "virtual mic nodes never appeared"
-"$WPCTL_BIN" set-default "$SINK_ID" || FAIL "wpctl set-default sink"
-"$WPCTL_BIN" set-default "$SRC_ID" || FAIL "wpctl set-default source"
-echo "== pipewire up, video node $NODE, virtual mic ready"
+    SINK_ID=$(awk '$1=="SINK"{print $2}' <<<"$IDS")
+    SRC_ID=$(awk '$1=="SOURCE"{print $2}' <<<"$IDS")
+    if [ -n "$SINK_ID" ] && [ -n "$SRC_ID" ]; then break; fi
+    sleep 0.25
+  done
+  if [ -z "$SINK_ID" ] || [ -z "$SRC_ID" ]; then FAIL "virtual mic nodes never appeared"; fi
+  PIPEWIRE_REMOTE=pipewire-e2e-voice PIPEWIRE_CONFIG_DIR="$WORK/pw-voice" "$WPCTL_BIN" set-default "$SINK_ID" || FAIL "wpctl set-default sink"
+  PIPEWIRE_REMOTE=pipewire-e2e-voice PIPEWIRE_CONFIG_DIR="$WORK/pw-voice" "$WPCTL_BIN" set-default "$SRC_ID" || FAIL "wpctl set-default source"
+  echo "== pipewire up (video daemon: node $NODE alone; voice daemon: virtual mic)"
+
+
+  # ---- 4. real portal + stub backend (instant consent)
+  mkdir -p "$WORK/portals" "$WORK/home/.config/wingtip"
+  cat > "$WORK/portals/e2e.portal" <<'PORTEOF'
+[portal]
+Name=e2e
+DBusName=org.freedesktop.impl.portal.desktop.wingtiptest
+Interfaces=org.freedesktop.impl.portal.RemoteDesktop;org.freedesktop.impl.portal.ScreenCast;
+UseIn=wingtiptest
+PORTEOF
+  export XDG_DESKTOP_PORTAL_DIR="$WORK/portals"
+  export XDG_CURRENT_DESKTOP=wingtiptest
+  export WINGTIP_STUB_MODE=instant
+  export WINGTIP_STUB_NODE_ID="$NODE"
+  export WINGTIP_STUB_STREAM_SIZE=640x480
+  export WINGTIP_STUB_LOG="$WORK/stub.log"
+  rm -f "$WORK/stub.log"
+  "$WORK/stub-backend" "$WORK/stub.log" &
+  STUB_NAME=org.freedesktop.impl.portal.desktop.wingtiptest
+  for i in $(seq 1 50); do if gdbus wait --session --timeout 1 "$STUB_NAME" 2>/dev/null; then break; fi; sleep 0.2; done
+  gdbus wait --session --timeout 2 "$STUB_NAME" 2>/dev/null || FAIL "stub backend never claimed its name"
+  # The portal core is PINNED to the VIDEO daemon's config and remote:
+  # OpenPipeWireRemote makes the PORTAL create a PipeWire context, and
+  # a context needs a reachable client.conf (this extracted stack has
+  # no /usr/share/pipewire) plus the DEFAULT socket (the capture stream
+  # node lives on the video daemon). Inline env, never an export — a
+  # leaked PIPEWIRE_REMOTE=pipewire-e2e-voice from a previous launch
+  # would hand wingtip an fd to the wrong daemon.
+  PIPEWIRE_CONFIG_DIR="$WORK/pw-video" PIPEWIRE_REMOTE=pipewire-0 \
+    "$PORTAL_CAND" >"$WORK/xdp.log" 2>&1 &
+  for i in $(seq 1 50); do if gdbus wait --session --timeout 1 org.freedesktop.portal.Desktop 2>/dev/null; then break; fi; sleep 0.2; done
+  gdbus wait --session --timeout 2 org.freedesktop.portal.Desktop 2>/dev/null || { cat "$WORK/xdp.log"; FAIL "portal core never came up"; }
+  echo "== portal up"
+
+}
 
 # ---- 3. real kwin (the layer-shell tooltip lives there)
 rm -f "$XDG_RUNTIME_DIR/kwin-daily"*
 "$KWIN_BIN" --virtual --no-lockscreen --socket=kwin-daily >"$WORK/kwin.log" 2>&1 &
 for i in $(seq 1 60); do if [ -S "$XDG_RUNTIME_DIR/kwin-daily" ]; then break; fi; sleep 0.25; done
 [ -S "$XDG_RUNTIME_DIR/kwin-daily" ] || { cat "$WORK/kwin.log"; FAIL "kwin never came up"; }
-
-# ---- 4. real portal + stub backend (instant consent)
-mkdir -p "$WORK/portals" "$WORK/home/.config/wingtip"
-cat > "$WORK/portals/e2e.portal" <<'EOF'
-[portal]
-Name=e2e
-DBusName=org.freedesktop.impl.portal.desktop.wingtiptest
-Interfaces=org.freedesktop.impl.portal.RemoteDesktop;org.freedesktop.impl.portal.ScreenCast;
-UseIn=wingtiptest
-EOF
-export XDG_DESKTOP_PORTAL_DIR="$WORK/portals"
-export XDG_CURRENT_DESKTOP=wingtiptest
-export WINGTIP_STUB_MODE=instant
-export WINGTIP_STUB_NODE_ID="$NODE"
-export WINGTIP_STUB_STREAM_SIZE=640x480
-export WINGTIP_STUB_LOG="$WORK/stub.log"
-rm -f "$WORK/stub.log"
-"$WORK/stub-backend" "$WORK/stub.log" &
-STUB_NAME=org.freedesktop.impl.portal.desktop.wingtiptest
-for i in $(seq 1 50); do if gdbus wait --session --timeout 1 "$STUB_NAME" 2>/dev/null; then break; fi; sleep 0.2; done
-gdbus wait --session --timeout 2 "$STUB_NAME" 2>/dev/null || FAIL "stub backend never claimed its name"
-"$PORTAL_CAND" >"$WORK/xdp.log" 2>&1 &
-for i in $(seq 1 50); do if gdbus wait --session --timeout 1 org.freedesktop.portal.Desktop 2>/dev/null; then break; fi; sleep 0.2; done
-gdbus wait --session --timeout 2 org.freedesktop.portal.Desktop 2>/dev/null || { cat "$WORK/xdp.log"; FAIL "portal core never came up"; }
-echo "== portal up"
 
 # ---- shared helpers ------------------------------------------------------
 XDRIVER="$WORK/xdriver"
@@ -281,9 +379,7 @@ wait_grep() {
 # launch_wingtip SCENARIO N — fresh mock + fresh wingtip GUI+voice
 launch_wingtip() {
   local scenario=$1 n=$2
-  pkill -x wingtip 2>/dev/null || true
-  pkill -x mock-model 2>/dev/null || true
-  sleep 0.4
+  reset_stack
   export WINGTIP_MOCK_PORT=18091
   export WINGTIP_MOCK_SCENARIO=$scenario
   export WINGTIP_MOCK_LOG="$WORK/mock-$n.log"
@@ -304,9 +400,6 @@ chat = "gtk"
 
 [voice]
 enabled = true
-
-[agent]
-no_takeover = true
 EOF
   export HOME="$WORK/home"
   export XDG_CONFIG_HOME="$WORK/home/.config"
@@ -314,16 +407,42 @@ EOF
   export GDK_BACKEND=x11
   export GSK_RENDERER=cairo
   export GTK_A11Y=none
+  # wingtip's AUDIO (pw-record mic, piper TTS) lives on the voice
+  # daemon; its VIDEO capture travels the portal fd to the video daemon.
+  # Both env vars: the remote picks the daemon, the config dir supplies
+  # client.conf (the extracted stack has no /usr/share/pipewire).
+  export PIPEWIRE_REMOTE=pipewire-e2e-voice
+  export PIPEWIRE_CONFIG_DIR="$WORK/pw-voice"
   export WINGTIP_GTK_TRANSCRIPT_LOG="$WORK/phase-$n.log"
   : > "$WORK/phase-$n.log"
   export WINGTIP_LOG="$WORK/wingtip-$n.log"
   : > "$WORK/wingtip-$n.log"
   "$WORK/wingtip" >>"$WORK/stdout-all.log" 2>"$WORK/wingtip-$n.log" &
   WINGTIP_PID=$!
+  # a FIFO read-open blocks until a writer exists: hold one open so the
+  # takeover guard's device open completes the instant it runs
+  exec 9>"$WORK/takeover.fifo"
 
   GEOM=""
   for i in $(seq 1 80); do
-    kill -0 "$WINGTIP_PID" 2>/dev/null || { cat "$WORK/wingtip-$n.log"; FAIL "wingtip died at startup (phase $n)"; }
+    if ! kill -0 "$WINGTIP_PID" 2>/dev/null; then
+      # the launch died: tell "wingtip broke" apart from "the display
+      # went away" — a CI runner's Xvfb once died under the suite and
+      # took six launches' worth of diagnosis with it. A dead display
+      # gets ONE restart and the launch one retry; anything else is a
+      # real failure with its evidence printed.
+      if ! xvfb_alive; then
+        restart_xvfb || FAIL "the X display died and its restart failed (phase $n)"
+        echo "== retrying launch $n after the Xvfb restart" >&2
+        "$WORK/wingtip" >>"$WORK/stdout-all.log" 2>"$WORK/wingtip-$n.log" &
+        WINGTIP_PID=$!
+        exec 9>"$WORK/takeover.fifo"
+        continue
+      fi
+      cat "$WORK/wingtip-$n.log"
+      tail -3 "$WORK/xvfb.log" >&2 || true
+      FAIL "wingtip died at startup (phase $n)"
+    fi
     FOUND=$(find_win || true)
     [ -n "$FOUND" ] && { GEOM=$(awk '{print $1}' <<<"$FOUND"); WID=$(awk '{print $2}' <<<"$FOUND"); break; }
     sleep 0.5
@@ -352,8 +471,13 @@ EOF
   if [ -z "$STT_OK" ]; then
     cat "$WORK/wingtip-$n.log"; FAIL "phase $n: the in-process STT engine did not come up"
   fi
-  wait_grep "$WORK/phase-$n.log" "[status] listening" 20 \
-    || { cat "$WORK/wingtip-$n.log"; FAIL "phase $n: window never reached listening state"; }
+  wait_grep "$WORK/phase-$n.log" "[status] ready" 40 \
+    || { cat "$WORK/wingtip-$n.log"; FAIL "phase $n: window never reached ready state"; }
+  # the startup warm-up MUST have fired: the server got the system
+  # prompt + first screenshot BEFORE any user task — the report's
+  # "waits for the user to say something" root cause, pinned
+  wait_grep "$WORK/wingtip-$n.log" "model: warming the server" 30 \
+    || { cat "$WORK/wingtip-$n.log"; FAIL "phase $n: the warm-up never started"; }
   echo "== phase $n ($scenario): wingtip up at ${WX},${WY} ${WW}x${WH}, window $WID_HEX"
 }
 
@@ -376,7 +500,7 @@ say() {
   echo "$text" | "$PIPER_DIR/piper" --model "$PIPER_DIR/en_US-amy-medium.onnx" \
     --output_file "$wav" >>"$WORK/piper-synth.log" 2>&1
   PW_PLAY=$(command -v pw-play || echo /tmp/kwin/ux/usr/bin/pw-play)
-  "$PW_PLAY" --target e2e-mic "$wav" >>"$WORK/piper-synth.log" 2>&1
+  PIPEWIRE_REMOTE=pipewire-e2e-voice "$PW_PLAY" --target e2e-mic "$wav" >>"$WORK/piper-synth.log" 2>&1
   rm -f "$wav"
 }
 
@@ -387,6 +511,16 @@ click_stop()   { "$XDRIVER" click "$((WX + WW - 60)),$((WY + 30))"; }
 click_pause()  { "$XDRIVER" click "$((WX + WW - 168)),$((WY + 30))"; }
 
 rm -f "$WORK/stdout-all.log"
+
+# the takeover guard's evdev input, played from a FIFO: the suite
+# writes 24-byte kernel input_event records so the guard's real path
+# (evdev read -> correlation -> pause) runs without hardware
+export WINGTIP_TAKEOVER_DEVICES="$WORK/takeover.fifo"
+rm -f "$WORK/takeover.fifo"
+mkfifo "$WORK/takeover.fifo"
+evdev_click() { # one BTN_LEFT press, the exact record layout the guard parses
+  python3 -c "import struct,sys; sys.stdout.buffer.write(struct.pack('<qqHHi', 0, 0, 1, 0x110, 1))" >&9
+}
 
 # ---- PHASE A: boot — the window, the status, the named engine ---------
 launch_wingtip question 1
@@ -447,6 +581,12 @@ echo "PHASE E: PASSED — /Q cards answered through the entry"
 launch_wingtip long 5
 type_line "keep refreshing the screen"
 wait_grep "$WORK/phase-5.log" "long run: sleeping, step one" 40 || { cat "$WORK/phase-5.log"; FAIL "phase F: the long task never started"; }
+# the /P timer runs 5 s: the state machine must show WAITING, and the
+# job clock (working…) must be visible beside it — the exact spec
+wait_grep "$WORK/phase-5.log" "waiting" 30 \
+  || { cat "$WORK/phase-5.log"; FAIL "phase F: the waiting state never appeared during the timer"; }
+grep -q "working…" "$WORK/phase-5.log" \
+  || { cat "$WORK/phase-5.log"; FAIL "phase F: the working… job clock never appeared while a job ran"; }
 click_pause
 wait_grep "$WORK/phase-5.log" "[status] paused" 20 \
   || { cat "$WORK/phase-5.log"; FAIL "phase F: the Pause BUTTON never paused the task"; }
@@ -463,26 +603,36 @@ for i in $(seq 1 60); do
 done
 [ -n "$STEER_OK" ] || { cat "$WORK/phase-5.log"; FAIL "phase F: words spoken while PAUSED never appeared in the chat"; }
 tail -n +$((N_BEFORE+1)) "$WORK/phase-5.log" | grep -m1 "^You: " | sed 's/^/         (steered) /' || true
-wait_grep "$WORK/phase-5.log" "[status] listening" 30 \
+wait_grep "$WORK/phase-5.log" "[status] ready" 30 \
   || { cat "$WORK/phase-5.log"; FAIL "phase F: the spoken message never resumed the task"; }
 click_stop
 wait_grep "$WORK/phase-5.log" "✓ stopped" 20 \
   || { cat "$WORK/phase-5.log"; FAIL "phase F: the Stop BUTTON left no verdict in the chat"; }
-wait_grep "$WORK/phase-5.log" "[status] listening" 10 || FAIL "phase F: stop never returned to listening"
+# the stopped state must NOT carry the working… clock — no job runs
+STOP_LINE=$(grep -n "✓ stopped" "$WORK/phase-5.log" | head -1 | cut -d: -f1)
+tail -n +"$STOP_LINE" "$WORK/phase-5.log" | grep -m1 "\[status\] stopped" | grep -v "working…" >/dev/null \
+  || { tail -n +"$STOP_LINE" "$WORK/phase-5.log" | head -5; FAIL "phase F: the stopped state still shows working… — the job clock must end with the job"; }
+wait_grep "$WORK/phase-5.log" "[status] ready" 10 || FAIL "phase F: stop never returned to ready"
 echo "PHASE F: PASSED — pause/speak-while-paused/resume/stop all visible and working"
 
 # ---- PHASE G: a healthy-but-slow model — wait it out, visibly ---------
 launch_wingtip slow 6
 SLOW_T0=$(date +%s)
 type_line "are you there"
-# the elapsed thinking counter must tick at least once (10 s) before
-# the reply lands at 12 s — a slow turn must be legible, not "dead"
-wait_grep "$WORK/phase-6.log" "thinking… 10s" 30 \
-  || { cat "$WORK/phase-6.log"; FAIL "phase G: the elapsed thinking counter never ticked — a slow model still reads as a dead window"; }
+# the 12 s delay is ALL server-side prefill (no byte flows): the state
+# machine must show PROCESSING with its elapsed clock ticking — the
+# exact state the report confused with thinking
+wait_grep "$WORK/phase-6.log" "processing 1s" 30 \
+  || { cat "$WORK/phase-6.log"; FAIL "phase G: the processing state never appeared — a prefill still reads as a dead window"; }
+wait_grep "$WORK/phase-6.log" "processing 10s" 30 \
+  || { cat "$WORK/phase-6.log"; FAIL "phase G: the processing elapsed clock never reached 10s — a slow prefill still reads as a hang"; }
+# and once the reply streams, the state flips to THINKING (first byte)
+wait_grep "$WORK/phase-6.log" "thinking" 15 \
+  || { cat "$WORK/phase-6.log"; FAIL "phase G: the thinking state never appeared after the prefill ended"; }
 wait_grep "$WORK/phase-6.log" "slow server: finally answering" 40 \
   || { cat "$WORK/phase-6.log"; cat "$WORK/wingtip-6.log"; FAIL "phase G: the client killed or lost a HEALTHY 12-second reply"; }
 wait_grep "$WORK/phase-6.log" "✓ done" 20 || { cat "$WORK/phase-6.log"; FAIL "phase G: the slow turn never completed"; }
-echo "PHASE G: PASSED — 12s reply waited out, thinking… counter visible the whole time"
+echo "PHASE G: PASSED — 12s prefill shown as processing with a ticking clock, then thinking"
 
 # ---- PHASE H: move the window, keep using it ---------------------------
 launch_wingtip question 7
@@ -503,6 +653,31 @@ wait_grep "$WORK/phase-7.log" "wingtip: yes — I can see your screen" 30 \
   || { cat "$WORK/phase-7.log"; FAIL "phase H: the reply never came after the move"; }
 echo "PHASE H: PASSED — the window moved and everything kept working"
 
+# ---- PHASE I: a click on wingtip's own window is interaction, not a grab
+launch_wingtip long 8
+type_line "keep waiting around"
+wait_grep "$WORK/phase-8.log" "long run: sleeping, step one" 40 \
+  || { cat "$WORK/phase-8.log"; FAIL "phase I: the long task never started"; }
+# a raw click event lands in evdev AND the same physical click lands on
+# wingtip's own window: correlated -> interaction, NO pause
+evdev_click &
+"$XDRIVER" click "$((WX + WW/2)),$((WY + WH/2))"   # the conversation area
+sleep 3
+if grep -q "\[status\] paused" "$WORK/phase-8.log"; then
+  cat "$WORK/phase-8.log"
+  FAIL "phase I: a click on wingtip's OWN window paused the agent (the correlation filter is broken)"
+fi
+echo "PHASE I-a: PASSED — a click on our own window does not pause the agent"
+# the same raw click with NO window click under the cursor: a real
+# desktop grab -> the guard MUST pause
+evdev_click
+# NOTE: wait_grep greps with -F (fixed string) — the needle must be the
+# literal "[status] paused", never the regex form "\[status\] paused"
+# (whose backslashes never match literally — the pause happened and
+# the assertion still failed on exactly that once)
+wait_grep "$WORK/phase-8.log" "[status] paused" 15 \
+  || { cat "$WORK/phase-8.log"; FAIL "phase I: a real desktop grab did not pause the agent"; }
+echo "PHASE I-b: PASSED — a real desktop grab still pauses the agent"
 kill "$WINGTIP_PID" 2>/dev/null || true
 echo
 echo "-------- STARTUP LOG (final phase) --------"

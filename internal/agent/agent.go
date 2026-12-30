@@ -22,6 +22,8 @@ import (
 	"image"
 	"image/jpeg"
 	"log"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -155,6 +157,21 @@ type taskState struct {
 	lastThumb  []byte
 	lastImage  *Frame // frame whose image was last SENT to the model
 	steps      int
+	// explicit-vision policy state (screenshots are EARNED, not
+	// defaulted — the field redesign): lastWasUI tracks whether the
+	// previous turn was a UI action verb or /V (both push one screenshot
+	// on the next turn); timerRun counts a CONSECUTIVE run of timer
+	// turns, and timerRunStartWasUI records whether the turn before the
+	// run started was UI//V — the run carries a fresh screenshot only if
+	// it was.
+	lastWasUI          bool
+	timerRun           int
+	timerRunStartWasUI bool
+	// speechOnly counts speech-without-verb turns (they do NOT end the
+	// task anymore — only /D does): a model that only ever talks is
+	// steered to act twice, then the task fails honestly instead of
+	// looping forever.
+	speechOnly int
 	turns      int // model turns completed
 	sameAct    int
 	sameActKey string
@@ -278,8 +295,13 @@ func (a *Agent) holdGeneration() uint64 {
 	return a.holdGen
 }
 
-// waitIfHeld blocks while a Hold is active. It returns false when ctx
-// ends first.
+// waitIfHeld blocks while a Hold is active — but never forever. Stage 1
+// of barge-in is a SOFT pause meant to bridge the ~1-2 s until STT
+// confirms or rejects the speech; if the mic stream stalls (a device
+// hiccup, a playback-loop teardown) the hold would otherwise never
+// release and the agent would sit doing nothing while the UI says
+// "thinking" — the exact "stuck thinking" field report. After holdMax
+// the turn proceeds; a real confirmation still interrupts it.
 func (a *Agent) waitIfHeld(ctx context.Context) bool {
 	a.holdMu.Lock()
 	ch := a.holdCh
@@ -290,10 +312,17 @@ func (a *Agent) waitIfHeld(ctx context.Context) bool {
 		// cancelled turn must never act on the strength of the
 		// release alone
 		return ctx.Err() == nil
+	case <-time.After(holdMax):
+		return ctx.Err() == nil // bounded: a hung hold must not hang the agent
 	case <-ctx.Done():
 		return false
 	}
 }
+
+// holdMax bounds a stage-1 barge-in hold: an utterance close (720 ms
+// hangover) plus an STT roundtrip fits comfortably; anything longer is
+// a stall, not speech.
+const holdMax = 3 * time.Second
 
 // StopTask ends the running task (the agent keeps listening).
 func (a *Agent) StopTask() {
@@ -334,12 +363,48 @@ func (a *Agent) startTask(ctx context.Context, objective string) {
 	if a.deps.SysPrompt != nil {
 		t.transcript = append(t.transcript, llm.Sys(a.deps.SysPrompt()))
 	}
+	// The first turn is text-only under the explicit-vision policy, so
+	// the objective appends immediately: [sys, TASK OBJECTIVE, marker].
+	// The startup warm-up request [sys] is a true prompt-cache prefix.
 	t.transcript = append(t.transcript, llm.UserText("TASK OBJECTIVE: "+objective))
 	a.mu.Lock()
 	a.task = t
 	a.mu.Unlock()
 	a.deps.Bus.Publish(bus.TaskStarted{Objective: objective})
 	a.runTask(ctx, t)
+}
+
+// Warmup fires the system prompt at the model server immediately at
+// startup — BEFORE any user task exists — with max_tokens 1. The cold
+// costs (weight loading, graph build, system-prompt prefill) are paid
+// here, in the background and visibly (the status shows "processing"),
+// instead of silently inside the user's first task. The first turn's
+// request is [sys, TASK OBJECTIVE, marker] (text-only under the
+// explicit-vision policy), so [sys] is a true prompt-cache prefix of
+// it. No screenshot is sent: the model earns eyes only by asking (/V)
+// or acting — "why are we passing the image into the model at a
+// simple text in the first place?"
+func (a *Agent) Warmup(ctx context.Context) {
+	if a.deps.SysPrompt == nil {
+		return
+	}
+	start := time.Now()
+	msgs := []llm.Message{llm.Sys(a.deps.SysPrompt())}
+	a.deps.Bus.Publish(bus.ModelPhase{Phase: "processing"})
+	defer a.deps.Bus.Publish(bus.ModelPhase{Phase: "ready"})
+	if _, err := a.deps.ModelIface.Complete(ctx, llm.Request{Messages: msgs, MaxTokens: 1}); err != nil {
+		a.deps.Logger.Printf("warmup: model request failed (%v) — the first task pays the full cost", err)
+		return
+	}
+	a.deps.Logger.Printf("warmup: server primed in %.1fs (the system prompt is cached; screenshots arrive only when the model asks)",
+		time.Since(start).Seconds())
+}
+
+// ModelThinking flips the live model phase to thinking. Wired to the
+// client's first-byte callback so the switch happens the instant the
+// server emits its first generated token — not when the stream ends.
+func (a *Agent) ModelThinking() {
+	a.deps.Bus.Publish(bus.ModelPhase{Phase: "thinking"})
 }
 
 // drainSignals drops the pause, resume and stop requests that were made
@@ -559,7 +624,7 @@ func (a *Agent) innerLoop(taskCtx context.Context, t *taskState) (out result) {
 		}
 		thumb := diff.Thumbnail(frame.Image)
 
-		// 2. screen-diff gate: unchanged frames are never re-sent
+		// 2. screen-diff gate (used only when a screenshot is earned)
 		changed := diff.Gate(thumb, t.lastThumb, a.maskRect(frame))
 		if t.lastTurnExecuted {
 			if !changed {
@@ -568,6 +633,17 @@ func (a *Agent) innerLoop(taskCtx context.Context, t *taskState) (out result) {
 				t.unchanged = 0
 			}
 		}
+		// 2b. EXPLICIT-VISION POLICY — the field redesign: a screenshot
+		// is sent ONLY when the model earned eyes on the screen —
+		//   - /V (ask to look): always fresh, even unchanged;
+		//   - a UI action verb on the previous turn: the effect check;
+		//   - a timer run whose preceding turn was UI//V.
+		// Every other turn is text-only with the NoScreenshotMarker, so
+		// the model always knows how to get a frame. Passing the image
+		// into what is effectively a text turn was the report's own
+		// words: "why are we passing the image into the model at a
+		// simple text in the first place?"
+		wantImage := t.forceImage || t.lastWasUI || (t.timerRun > 0 && t.timerRunStartWasUI)
 		var parts []llm.Part
 		switch {
 		case t.skipImage:
@@ -575,6 +651,8 @@ func (a *Agent) innerLoop(taskCtx context.Context, t *taskState) (out result) {
 			// transcript: no frame is sent for this turn
 			parts = append(parts, llm.Part{Text: diff.TextOnlyMarker})
 			t.skipImage = false
+		case !wantImage:
+			parts = append(parts, llm.Part{Text: diff.NoScreenshotMarker})
 		case changed || t.lastImage == nil || t.forceImage:
 			parts = append(parts, llm.Part{Image: &llm.ImageRef{Data: encodeFrame(frame.Image), Mime: "image/jpeg"}})
 			t.lastImage = frame
@@ -584,9 +662,17 @@ func (a *Agent) innerLoop(taskCtx context.Context, t *taskState) (out result) {
 		}
 		t.lastThumb = thumb
 
-		// 3. stream the model
+		// 3. stream the model. The first turn is TEXT-ONLY (the model
+		// has not asked to look yet), so [sys, TASK OBJECTIVE, marker]
+		// — and the startup warm-up request [sys] is a true prompt-cache
+		// prefix of it.
 		msgs := append(append([]llm.Message(nil), t.transcript...), llm.User(parts...))
 		a.deps.Bus.Publish(bus.TurnStarted{})
+		// processing, not thinking: the request is in flight and no
+		// byte has come back — the server is digesting the prompt and
+		// the screenshot. The client's first-byte callback flips the
+		// phase to thinking the instant generation actually starts.
+		a.deps.Bus.Publish(bus.ModelPhase{Phase: "processing"})
 		resp, err := a.deps.ModelIface.Complete(loopCtx, llm.Request{Messages: msgs})
 		if err != nil {
 			if loopCtx.Err() != nil {
@@ -655,16 +741,23 @@ func (a *Agent) innerLoop(taskCtx context.Context, t *taskState) (out result) {
 
 		// 6. dispatch the action
 		if m.Action == nil {
-			// Speech with no verb is the answer: the task ends
-			// here, with no further screenshots.
-			summary := strings.Join(m.Speech, " ")
-			if summary == "" {
-				summary = "Done."
+			// Speech with no verb JUST SPEAKS — the field redesign is
+			// explicit: bare speech is NOT an implicit /D. The loop
+			// continues; only /D ends the task. A model that only ever
+			// talks gets steered to act, then the task fails honestly
+			// instead of looping forever on a chatty small model.
+			t.speechOnly++
+			t.noAction++
+			if t.noAction >= 3 {
+				t.noAction = 0
+				a.autoThink(loopCtx, t, "your last 3 replies were speech only; speech does not end the task — act with a verb, or put your final answer in quotes together with /D")
 			}
-			t.appendUser(llm.UserText("[task complete: text answer]"))
-			a.deps.Bus.Publish(bus.TaskDone{Objective: t.objective, Summary: summary})
-			return result{kind: rDone}
+			if t.speechOnly >= 6 {
+				return result{kind: rFailed, err: "the model only ever spoke; speech without /D does not end a task"}
+			}
+			continue
 		}
+		t.speechOnly = 0
 		t.noAction = 0
 		if a.dispatch(loopCtx, t, m.Action, m.Speech) {
 			return result{kind: rDone}
@@ -675,6 +768,34 @@ func (a *Agent) innerLoop(taskCtx context.Context, t *taskState) (out result) {
 
 		// 7. settle before the next capture (actions need time to land)
 		a.settle(loopCtx, t, frame)
+
+		// 7b. classify the turn for the NEXT turn's image policy — the
+		// explicit-vision rules:
+		//   UI verbs and /V earn a screenshot;
+		//   a RUN of timers (/W /P) carries a screenshot only when the
+		//   turn before the run started was UI//V (the run's row is
+		//   what matters, not the total);
+		//   /X, /Q, /T and everything else do not.
+		// Classification is by the verb the model sent, not by whether
+		// the action succeeded: a cancelled click already promised "a
+		// fresh frame follows", and a failed action is exactly what the
+		// model needs to LOOK at next.
+		switch m.Action.Kind {
+		case protocol.KClick, protocol.KDblClick, protocol.KRightClick,
+			protocol.KMove, protocol.KDrag, protocol.KScroll,
+			protocol.KType, protocol.KKey, protocol.KPeek:
+			t.lastWasUI = true
+			t.timerRun = 0
+		case protocol.KWatch, protocol.KPause:
+			if t.timerRun == 0 {
+				t.timerRunStartWasUI = t.lastWasUI // the turn before the run
+			}
+			t.timerRun++
+			t.lastWasUI = false
+		default: // /X, /Q, /T, /D and anything else
+			t.lastWasUI = false
+			t.timerRun = 0
+		}
 
 		// 8. anti-loop accounting
 		key := m.Action.Wire()
@@ -695,7 +816,7 @@ func (a *Agent) innerLoop(taskCtx context.Context, t *taskState) (out result) {
 		if a.deps.ContextWindow > 0 && (t.compTurn == 0 || t.turns-t.compTurn >= compactEvery) {
 			if est := promptTokens(t, before, resp.Usage.PromptTokens); est >= a.deps.ContextWindow*80/100 {
 				t.compTurn = t.turns
-				a.compact(loopCtx, t)
+				a.compactNow(loopCtx, t)
 			}
 		}
 	}
@@ -740,9 +861,19 @@ func (a *Agent) dispatch(ctx context.Context, t *taskState, act *protocol.Action
 	// front-end is checking whether a human started talking. The hold
 	// ends either because speech ended (the turn proceeds) or because
 	// the turn itself was interrupted (the action must not run).
+	//
+	// PROMPT verbs (/X confirmations, /Q choice cards) are exempt: the
+	// hold exists to stop DESKTOP actions during user speech, but a
+	// confirmation card IS user interaction — it must appear the moment
+	// the reply parses, or the user's typed answer races a card that is
+	// still queued behind a barge-in hold (the daily-use phase-D bug:
+	// the typed "y" landed before the card existed and steered the task
+	// instead of answering it).
 	gen := a.holdGeneration()
-	if !a.waitIfHeld(ctx) || ctx.Err() != nil || a.holdGeneration() != gen {
-		return false
+	if act.Kind != protocol.KShell && act.Kind != protocol.KAsk {
+		if !a.waitIfHeld(ctx) || ctx.Err() != nil || a.holdGeneration() != gen {
+			return false
+		}
 	}
 	t.lastTurnExecuted = false
 	step := t.steps
@@ -962,6 +1093,9 @@ func (a *Agent) maskRect(f *Frame) image.Rectangle {
 }
 
 func (a *Agent) watch(ctx context.Context, t *taskState, act *protocol.Action) {
+	// waiting is its own visible state: a timer running is not the
+	// model thinking, and the field report demanded the difference
+	a.deps.Bus.Publish(bus.Waiting{Label: fmt.Sprintf("waiting for the screen to change (%ds)", act.Seconds)})
 	// a bare time.After would pin the timer (up to an hour, MaxSeconds)
 	// long after the watch ended early
 	deadline := time.NewTimer(time.Duration(act.Seconds) * time.Second)
@@ -994,6 +1128,7 @@ func (a *Agent) watch(ctx context.Context, t *taskState, act *protocol.Action) {
 
 // plainPause implements /P: plain interruptible sleep.
 func (a *Agent) plainPause(ctx context.Context, act *protocol.Action) {
+	a.deps.Bus.Publish(bus.Waiting{Label: fmt.Sprintf("waiting %ds (plain pause)", act.Seconds)})
 	timer := time.NewTimer(time.Duration(act.Seconds) * time.Second)
 	defer timer.Stop()
 	select {
@@ -1036,6 +1171,7 @@ func (a *Agent) think(ctx context.Context, t *taskState, why string) {
 	a.deps.Bus.Publish(bus.Notice{Text: why})
 	a.deps.Speaker.SayUrgent("[thinking]")
 	prompt := buildReasoningPrompt(t, why)
+	a.deps.Bus.Publish(bus.ModelPhase{Phase: "processing"})
 	resp, err := a.deps.ModelIface.Complete(ctx, llm.Request{Messages: prompt, Reasoning: true, MaxTokens: 600})
 	if err != nil {
 		t.appendUser(llm.UserText("[reasoning request failed: " + err.Error() + "]"))
@@ -1067,7 +1203,160 @@ func buildReasoningPrompt(t *taskState, why string) []llm.Message {
 	return msgs
 }
 
-// compact performs an explicit compaction pass: GOAL/DONE/STATE/OPEN.
+// imageContextShare is the fraction of the context window screenshots
+// must be able to claim before summarizing them frees meaningful
+// space. Below it the context is text-dominated and image summaries
+// would free almost nothing — the full compaction is needed instead.
+const imageContextShare = 30 // percent of the window
+
+// imageCutoff is the number of in-context screenshots at which the
+// type-1 (image-summarizing) compaction becomes worth it: their
+// combined estimated cost must reach imageContextShare of the window.
+// The cutoff is derived from the same per-image cost the estimator
+// uses, so the trigger and the type decision agree with each other.
+func imageCutoff(window int) int {
+	if window <= 0 {
+		return 1 << 30 // no window info: the full pass is the only safe choice
+	}
+	budget := window * imageContextShare / 100
+	c := (budget + llm.ImageTokenCost - 1) / llm.ImageTokenCost // ceil
+	if c < 1 {
+		c = 1
+	}
+	return c
+}
+
+// compactNow picks the compaction type by what is actually eating the
+// window — the field redesign:
+//
+//	MANY screenshots (>= imageCutoff): the images ARE the context.
+//	Type 1 asks the model for one short summary per screenshot, swaps
+//	each image part for its summary — every word of text stays verbatim
+//	— and re-prefills the whole smaller history so the next turn is
+//	fast.
+//
+//	FEW screenshots (< imageCutoff): text dominates, image summaries
+//	would free almost nothing. Type 2 is the full GOAL/DONE/STATE/OPEN
+//	pass that rebuilds the task from a summary.
+//
+// Type 1 failing (model error, unusable reply) falls through to type 2;
+// so does a type 1 that leaves the window still over the threshold.
+func (a *Agent) compactNow(ctx context.Context, t *taskState) {
+	n := 0
+	for _, m := range t.transcript {
+		if hasImage(m) {
+			n++
+		}
+	}
+	if n >= imageCutoff(a.deps.ContextWindow) {
+		if a.compactBySummarizingImages(ctx, t) {
+			// the swap freed the image bulk; text can still fill the
+			// window on a long task — same check, same turn
+			if est := llm.EstimateTokens(t.transcript); est < a.deps.ContextWindow*80/100 {
+				return
+			}
+		}
+	}
+	a.compact(ctx, t)
+}
+
+// compactBySummarizingImages is the type-1 compaction: summarize every
+// screenshot in the transcript, swap each for its one-line summary,
+// then re-prime the server's prompt cache with the new prefix (the old
+// one broke at the first swapped image).
+func (a *Agent) compactBySummarizingImages(ctx context.Context, t *taskState) bool {
+	n := 0
+	for _, m := range t.transcript {
+		if hasImage(m) {
+			n++
+		}
+	}
+	if n == 0 {
+		return false
+	}
+	a.deps.Bus.Publish(bus.Notice{Text: fmt.Sprintf("context is nearly full — summarizing %d screenshots…", n)})
+	var parts []llm.Part
+	parts = append(parts, llm.Part{Text: "Below are numbered screenshots from an ongoing desktop task. For EACH one write exactly one short line:\nN: what the screen showed at that point\nNumber every line 1.." + strconv.Itoa(n) + ", no other text."})
+	k := 0
+	for _, m := range t.transcript {
+		for _, p := range m.Parts {
+			if p.Image != nil {
+				k++
+				parts = append(parts, llm.Part{Text: fmt.Sprintf("\nSCREENSHOT %d:", k)}, p)
+			}
+		}
+	}
+	// free text (Reasoning), like the other compaction channel — a
+	// grammar-constrained request could not produce the numbered list
+	resp, err := a.deps.ModelIface.Complete(ctx, llm.Request{
+		Messages: []llm.Message{
+			llm.Sys("You are the screenshot-compression channel of a desktop agent. You compress screenshots into one-line factual descriptions a later reasoning pass can rely on. No preamble, no commentary, only the numbered lines."),
+			llm.User(parts...),
+		},
+		Reasoning: true,
+		MaxTokens: 120*n + 120,
+	})
+	if err != nil {
+		a.deps.Logger.Printf("image compaction failed: %v", err)
+		return false
+	}
+	summaries := parseNumberedLines(resp.Text, n)
+	if summaries == nil {
+		a.deps.Logger.Printf("image compaction reply unusable (%d chars); falling back to the full pass", len(resp.Text))
+		return false
+	}
+	// the swap: image parts become their summaries, every other part
+	// stays exactly as it was — the whole point of type 1 is that NO
+	// text is ever rewritten
+	k = 0
+	for i := range t.transcript {
+		swapped := make([]llm.Part, 0, len(t.transcript[i].Parts))
+		for _, p := range t.transcript[i].Parts {
+			if p.Image != nil {
+				k++
+				swapped = append(swapped, llm.Part{Text: fmt.Sprintf("[screenshot %d summarized: %s]", k, summaries[k-1])})
+			} else {
+				swapped = append(swapped, p)
+			}
+		}
+		t.transcript[i].Parts = swapped
+	}
+	// re-prefill: the prompt cache broke at the first swap, so the next
+	// turn would pay the whole prefill. Pay it NOW, inside the visible
+	// compaction pause — the next turn then starts fast. One token is
+	// enough (the warm-up request uses the same shape).
+	if _, err := a.deps.ModelIface.Complete(ctx, llm.Request{Messages: append([]llm.Message(nil), t.transcript...), MaxTokens: 1}); err != nil {
+		a.deps.Logger.Printf("image compaction re-prefill failed: %v", err)
+	}
+	a.deps.Logger.Printf("image compaction: %d screenshots swapped for summaries, context re-prefilled", n)
+	return true
+}
+
+// parseNumberedLines extracts "N: text" lines from a free-text reply.
+// Every number 1..n must appear; anything missing or duplicated past
+// coverage returns nil so the caller can fall back to full compaction.
+var numberedLine = regexp.MustCompile(`(?im)^\s*(?:screenshot\s*)?(\d+)\s*[:.)\-]\s*(\S.*)$`)
+
+func parseNumberedLines(s string, n int) []string {
+	out := make([]string, n)
+	seen := make([]bool, n)
+	for _, m := range numberedLine.FindAllStringSubmatch(s, -1) {
+		k, err := strconv.Atoi(m[1])
+		if err != nil || k < 1 || k > n || seen[k-1] {
+			continue
+		}
+		seen[k-1] = true
+		out[k-1] = strings.TrimSpace(m[2])
+	}
+	for _, ok := range seen {
+		if !ok {
+			return nil
+		}
+	}
+	return out
+}
+
+// compact performs the type-2 (full) compaction pass: GOAL/DONE/STATE/OPEN.
 func (a *Agent) compact(ctx context.Context, t *taskState) {
 	// compaction is a visible model roundtrip in the middle of a task:
 	// say so, or the chat looks stuck for no reason the user can see
