@@ -64,6 +64,18 @@ if [ ! -x sherpa-cli-bin/sherpa-onnx-offline ]; then
   rm -rf sherpa-cli-unp sherpa-cli.tar.bz2
 fi
 
+# 3b. the sherpa-onnx shared library: the in-process recognizer (the
+# CLI reloads the 600M-param model per utterance, ~10 s of latency).
+# Lives in <dir>/sherpa-lib/, where internal/voice looks for it.
+if [ ! -s sherpa-lib/libsherpa-onnx-c-api.so ]; then
+  fetch "https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.13.8/sherpa-onnx-v1.13.8-linux-x64-shared-no-tts-lib.tar.bz2" sherpa-shared.tar.bz2
+  mkdir -p sherpa-lib sherpa-shared-unp
+  tar xjf sherpa-shared.tar.bz2 -C sherpa-shared-unp --strip-components=1
+  cp sherpa-shared-unp/lib/libsherpa-onnx-c-api.so sherpa-lib/ 2>/dev/null || true
+  cp sherpa-shared-unp/lib/libonnxruntime.so sherpa-lib/ 2>/dev/null || true
+  rm -rf sherpa-shared-unp sherpa-shared.tar.bz2
+fi
+
 # 4. the Parakeet STT model (the exact tarball `wingtip voice init` uses)
 if [ ! -e sherpa-parakeet/tokens.txt ]; then
   fetch "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8.tar.bz2" parakeet.tar.bz2
@@ -74,4 +86,4 @@ fi
 
 echo "voice models ready in $DIR:"
 ls -la piper/piper piper/en_US-amy-medium.onnx sherpa-cli-bin/sherpa-onnx-offline \
-       sherpa-parakeet/encoder.int8.onnx 2>/dev/null
+       sherpa-parakeet/encoder.int8.onnx sherpa-lib/libsherpa-onnx-c-api.so 2>/dev/null

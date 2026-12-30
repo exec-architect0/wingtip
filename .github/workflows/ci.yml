@@ -234,14 +234,25 @@ jobs:
           mkdir -p /tmp/xdp-plain && dpkg -x /tmp/xdp.deb /tmp/xdp-plain
           ldd /tmp/xdp-plain/usr/libexec/xdg-desktop-portal | grep 'not found' && exit 1 || true
       # the voice engines + models are immutable URLs — cache the layout
-      # (piper binary + amy voice + sherpa CLI + Parakeet STT model,
-      # ~800MB cold, ~0s warm)
+      # (piper binary + amy voice + sherpa CLI + Parakeet STT model +
+      # the sherpa shared lib for the in-process path, ~850MB cold)
       - uses: actions/cache@v4
         with:
           path: /tmp/voicemodels
-          key: voicemodels-v1
+          key: voicemodels-v2
       - name: fetch the voice engines and models (idempotent)
         run: scripts/fetch-voice-models.sh /tmp/voicemodels
+      # the PERSISTENT in-process recognizer: dlopen of the real
+      # libsherpa-onnx + the real Parakeet model, transcribing the
+      # model tarball's own test wav — and asserting the warm
+      # in-process decode beats the CLI's reload-everything path (the
+      # first run of this test caught the helper that returned a
+      # zeroed buffer and refused a perfectly good library)
+      - name: persistent in-process STT (real lib + real model)
+        run: |
+          mkdir -p /tmp/sttcache/wingtip && ln -sfn /tmp/voicemodels /tmp/sttcache/wingtip/voice
+          XDG_CACHE_HOME=/tmp/sttcache WINGTIP_TEST_STT=1 \
+            go test -count=1 -timeout 15m -v -run TestSherpaNativeRealModel ./internal/voice/
       - name: voice run (spoken task, real STT, agent, spoken replies)
         run: dbus-run-session -- env PORTAL_BIN=/tmp/xdp-plain/usr/libexec/xdg-desktop-portal scripts/run-full-stack-e2e.sh voice
       # the AUTO-COMPACTION run: a small context window so the context
@@ -250,6 +261,46 @@ jobs:
       # finish on the compacted transcript.
       - name: auto-compaction run (context fills, compaction fires, task finishes)
         run: dbus-run-session -- env PORTAL_BIN=/tmp/xdp-plain/usr/libexec/xdg-desktop-portal scripts/run-full-stack-e2e.sh compact
+
+  e2e-gui:
+    name: GUI end-to-end (real GTK chat window, typed question, reply in the chat)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with: { go-version: '1.27' }
+      # THE daily-use surface: the real wingtip binary opens its real
+      # GTK4 chat window on a real Xvfb display under a real kwin, the
+      # question is typed through wingtip's own XTEST input path (the
+      # same injection it uses on desktops), and the model's speech
+      # reply must land IN the conversation. The v0.2.13 silence report
+      # ("I asked if it can see my screen and it was just...silent")
+      # failed this exact scenario on a real laptop while every other
+      # harness stayed green — pinned here forever, asserted from the
+      # window's own plain-text transcript mirror.
+      - name: install the real Plasma + GTK stack
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y kwin-wayland pipewire wireplumber dbus libpipewire-0.3-dev pkg-config \
+            libgtk-4-1 xvfb dbus-x11 x11-utils imagemagick
+      # same portal pin as the full-stack job: Ubuntu's portal build
+      # segfaults at Start on Azure runner hardware (see e2e-real-portal)
+      - name: pin the Debian stable portal, disable bus activation
+        run: |
+          sudo rm -f /usr/share/dbus-1/services/org.freedesktop.portal.*.service \
+                     /usr/share/dbus-1/services/org.freedesktop.impl.portal.*.service
+          POOL=https://deb.debian.org/debian/pool/main/x/xdg-desktop-portal
+          ok=""
+          for f in xdg-desktop-portal_1.20.3+ds-1_amd64.deb xdg-desktop-portal_1.20.2-1_amd64.deb; do
+            if curl -sfL -o /tmp/xdp.deb "$POOL/$f"; then echo "pinned $f"; ok=1; break; fi
+          done
+          if [ -z "$ok" ]; then
+            echo "could not pin a Debian portal build"; exit 1
+          fi
+          mkdir -p /tmp/xdp-plain && dpkg -x /tmp/xdp.deb /tmp/xdp-plain
+          ldd /tmp/xdp-plain/usr/libexec/xdg-desktop-portal | grep 'not found' && exit 1 || true
+      - name: GUI run (real window, typed question, answer in the chat)
+        run: dbus-run-session -- env PORTAL_BIN=/tmp/xdp-plain/usr/libexec/xdg-desktop-portal scripts/run-gui-e2e.sh
 
   e2e-kwin-contract:
     name: kwin 6.3.6 screencast contract (both negotiation branches)

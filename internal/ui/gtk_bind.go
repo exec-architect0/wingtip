@@ -49,7 +49,12 @@ type funcTable struct {
 	gtkListBoxAppend, gtkListBoxRemove, gtkWidgetSetSizeRequest,
 	gtkWidgetSetMarginStart, gtkWidgetSetMarginEnd, gtkWidgetSetMarginTop,
 	gtkWidgetSetMarginBottom, gtkWidgetAddCssClass, gtkWidgetSetHexpand,
-	gtkWidgetSetVexpand, gtkEditableGetText, gtkEditableSetText uintptr
+	gtkWidgetSetVexpand, gtkEditableGetText, gtkEditableSetText,
+	gtkTextBufferInsertMarkup, gtkCssProviderNew,
+	gtkCssProviderLoadFromString, gtkStyleContextAddProviderForDisplay,
+	gdkDisplayGetDefault, gtkLabelSetWrap, gtkWindowSetTitlebar,
+	gtkButtonSetLabel, gtkButtonGetLabel,
+	gtkLabelSetMarkup, gtkLabelGetText uintptr
 }
 
 // loadGTK resolves libgtk-4 and its GObject/GLib companions once. A nil
@@ -167,6 +172,13 @@ func doLoadGTK() error {
 		"gtk_widget_set_vexpand":                           &gtkFn.gtkWidgetSetVexpand,
 		"gtk_editable_get_text":                            &gtkFn.gtkEditableGetText,
 		"gtk_editable_set_text":                            &gtkFn.gtkEditableSetText,
+		// the pause/resume toggle relabels in place (one button, not
+		// two states shown at once — a redesign-audit finding), and the
+		// status header renders Pango markup for its state dot
+		"gtk_button_set_label": &gtkFn.gtkButtonSetLabel,
+		"gtk_button_get_label": &gtkFn.gtkButtonGetLabel,
+		"gtk_label_set_markup": &gtkFn.gtkLabelSetMarkup,
+		"gtk_label_get_text":   &gtkFn.gtkLabelGetText,
 	}
 	for name, slot := range syms {
 		f, err := purego.Dlsym(gtk, name)
@@ -181,6 +193,23 @@ func doLoadGTK() error {
 	// stealing focus on the compositors that matter.
 	if f, err := purego.Dlsym(gtk, "gtk_window_set_focusable"); err == nil {
 		gtkFn.gtkWindowSetFocusable = f
+	}
+	// optional symbols: markup replies and CSS styling need GTK ≥ 4.12;
+	// on older stacks the chat falls back to plain text and the default
+	// theme (every symbol individually, so partial support still works)
+	opt := map[string]*uintptr{
+		"gtk_text_buffer_insert_markup":              &gtkFn.gtkTextBufferInsertMarkup,
+		"gtk_css_provider_new":                       &gtkFn.gtkCssProviderNew,
+		"gtk_css_provider_load_from_string":          &gtkFn.gtkCssProviderLoadFromString,
+		"gtk_style_context_add_provider_for_display": &gtkFn.gtkStyleContextAddProviderForDisplay,
+		"gdk_display_get_default":                    &gtkFn.gdkDisplayGetDefault,
+		"gtk_label_set_wrap":                         &gtkFn.gtkLabelSetWrap,
+		"gtk_window_set_titlebar":                    &gtkFn.gtkWindowSetTitlebar,
+	}
+	for name, slot := range opt {
+		if f, err := purego.Dlsym(gtk, name); err == nil {
+			*slot = f
+		}
 	}
 	return nil
 }

@@ -5,7 +5,9 @@ package ui
 import (
 	"context"
 	"fmt"
+	"os"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -14,29 +16,30 @@ import (
 	"github.com/ebitengine/purego"
 )
 
-// GTKFrontend is the native chat window: a transcript, an input entry,
-// pause/resume/stop, choice cards (/Q), command confirmations (/X) and
-// a small status pill window. It speaks the same front-end contract as
-// the terminal UI, so the agent cannot tell them apart.
+// GTKFrontend is the native chat window: a conversation, a status
+// header, an input row with a Send button, choice cards (/Q), command
+// confirmations (/X). It speaks the same front-end contract as the
+// terminal UI, so the agent cannot tell them apart.
+//
+// The layout was redesigned after a user audit: ONE window (the old
+// floating status pill confused more than it helped), a conversation
+// as the single source of truth (the old separate step panel
+// duplicated transcript lines and ate vertical space), the model's
+// replies IN the conversation (they once reached only a transient
+// tooltip), and a live status line so a slow model turn shows
+// "thinking…" instead of a dead-looking window.
 //
 // All GTK calls happen on the OS thread that runs Serve; the agent and
 // the voice stack talk to it through mutex-guarded queues that the
 // 50 ms poller drains.
 type GTKFrontend struct {
 	mu     sync.Mutex
-	lines  []string // transcript lines waiting to be printed
-	pill   string   // one-line status waiting for the pill
-	staged *prompt  // a prompt waiting for its cards to be built
-	shown  *prompt  // the prompt whose cards are on screen
+	lines  []line  // transcript lines waiting to be printed
+	status string  // status-bar text waiting to be rendered
+	staged *prompt // a prompt waiting for its cards to be built
+	shown  *prompt // the prompt whose cards are on screen
 	byID   map[uint64]*prompt
 	nextID uint64
-
-	// the running task's step checklist, rendered into the step panel
-	taskObjective string
-	taskSteps     []stepRow
-	taskDone      string // "" while the task runs, else the outcome line
-	taskFailed    bool
-	stepsDirty    bool
 
 	agent agentAPI // set by Serve
 
@@ -45,22 +48,32 @@ type GTKFrontend struct {
 	canceled atomic.Bool
 
 	// widget handles, only touched from the GTK thread
-	win, pillWin, box, actionBox, entryBox,
-	view, buffer, entry, status, pillLabel, loop uintptr
-	stepBox, stepTitle, stepList uintptr
-	cards                        []uintptr // widgets of the current card row
-	stepRows                     []uintptr // widgets of the current step rows
+	win, box, header, actionBox, entryBox,
+	view, buffer, entry, statusLbl, send, loop, toggle uintptr
+	cards      []uintptr // widgets of the current card row
+	lastToggle string    // the label the toggle button currently reads
+
+	// the pause toggle's state: the bus events (Paused/Resumed) are the
+	// single source of truth — the click, a typed :pause and a spoken
+	// command all land there — and the poller reconciles the button
+	// label with it every tick
+	paused atomic.Bool
+
+	// transcriptLog, when set (WINGTIP_GTK_TRANSCRIPT_LOG), receives
+	// every line the user sees, in plain text — the e2e harness asserts
+	// the conversation from it
+	transcriptLog *os.File
 
 	// single-registration C callbacks (NewCallback never frees)
-	cbPoll, cbActivate, cbCard, cbPause,
-	cbResume, cbStop, cbDestroy uintptr
+	cbPoll, cbActivate, cbCard, cbToggle,
+	cbStop, cbDestroy, cbSend uintptr
 }
 
-// stepRow is one executed (or observed-only) step of the running task.
-type stepRow struct {
-	index    int
-	action   string
-	executed bool
+// line is one conversation line: Pango markup for the window plus the
+// plain text for the transcript log.
+type line struct {
+	markup string
+	plain  string
 }
 
 // agentAPI is the slice of *agent.Agent the front end needs; it lives
@@ -120,9 +133,27 @@ func (g *GTKFrontend) registerCallbacks() {
 		}
 		g.cardClicked(uint64(data>>32), int(data&0xffffffff))
 	})
-	g.cbPause = purego.NewCallback(func(widget, data uintptr) { g.agent.Pause() })
-	g.cbResume = purego.NewCallback(func(widget, data uintptr) { g.agent.Resume() })
+	// ONE toggle, not two buttons: the audit (rightly) asked why Pause
+	// and Resume are both visible when only one of them can ever do
+	// anything. The click flips the agent the way the label reads; the
+	// label itself follows the agent's Paused/Resumed events.
+	g.cbToggle = purego.NewCallback(func(widget, data uintptr) {
+		if g.agent == nil {
+			return
+		}
+		if g.paused.Load() {
+			g.agent.Resume()
+		} else {
+			g.agent.Pause()
+		}
+	})
 	g.cbStop = purego.NewCallback(func(widget, data uintptr) { g.agent.StopTask() })
+	g.cbSend = purego.NewCallback(func(widget, data uintptr) {
+		if g.agent == nil {
+			return
+		}
+		g.entryActivated()
+	})
 	g.cbDestroy = purego.NewCallback(func(widget, data uintptr) {
 		if g.loop != 0 { // zero until Serve creates the loop
 			call(fnGMainLoopQuit, g.loop)
@@ -130,7 +161,7 @@ func (g *GTKFrontend) registerCallbacks() {
 	})
 }
 
-// Serve wires the agent, builds the windows and runs the GTK main loop.
+// Serve wires the agent, builds the window and runs the GTK main loop.
 // It returns when the user closes the chat window or ctx ends.
 func (g *GTKFrontend) Serve(ctx context.Context, ag agentAPI) error {
 	// GTK requires every API call on the thread that ran gtk_init; a
@@ -143,6 +174,7 @@ func (g *GTKFrontend) Serve(ctx context.Context, ag agentAPI) error {
 	if !gtkInitCheck() {
 		return fmt.Errorf("gtk cannot open the display")
 	}
+	g.openTranscriptLog()
 	g.loop = call(fnGMainLoopNew, 0, 0) // default context, not running yet
 	threadOK := make(chan struct{})
 	go func() {
@@ -160,42 +192,78 @@ func (g *GTKFrontend) Serve(ctx context.Context, ag agentAPI) error {
 	g.build()
 	gTimeoutAdd(50, g.cbPoll, 0)
 	call(gtkFn.gtkWindowPresent, g.win) // the chat takes focus
-	// the pill is only mapped, never presented: it must not raise
-	// itself over the user's work or steal the keyboard
-	call(gtkFn.gtkWidgetSetVisible, g.pillWin, 1)
 	call(fnGMainLoopRun, g.loop)
 	return nil
 }
 
-// build lays out the chat window and the pill. Only called from the
-// GTK thread inside Serve.
+// openTranscriptLog attaches the plain-text mirror the e2e harness
+// asserts on (WINGTIP_GTK_TRANSCRIPT_LOG).
+func (g *GTKFrontend) openTranscriptLog() {
+	if p := os.Getenv("WINGTIP_GTK_TRANSCRIPT_LOG"); p != "" {
+		if f, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); err == nil {
+			g.transcriptLog = f
+		}
+	}
+}
+
+// chatCSS is the window's stylesheet. Only typography, spacing and
+// theme-RELATIVE tints are set — fixed colors would fight the user's
+// system theme (the previous default-theme look was half of the
+// "ugly" report).
+const chatCSS = `
+window { padding: 0px; }
+.status-header { padding: 6px 10px; border-bottom: 1px solid alpha(currentColor, 0.12); }
+.status-label { font-weight: bold; }
+.conversation { border-radius: 10px; padding: 10px; background: alpha(currentColor, 0.04); }
+.conversation text { font-size: 105%; }
+cards button { padding: 6px 14px; }
+entry { border-radius: 8px; }
+entry text { padding: 8px 10px; }
+.send-button { padding: 8px 18px; }
+.header-button { padding: 4px 12px; }
+`
+
+// build lays out the chat window. Only called from the GTK thread
+// inside Serve.
 func (g *GTKFrontend) build() {
 	// gtk_window_new takes no arguments in GTK4
 	g.win = call(gtkFn.gtkWindowNew)
 	withCStr("wingtip", func(s uintptr) { call(gtkFn.gtkWindowSetTitle, g.win, s) })
-	call(gtkFn.gtkWindowSetDefaultSize, g.win, 640, 520)
+	call(gtkFn.gtkWindowSetDefaultSize, g.win, 760, 640)
+	g.applyCSS()
 
 	g.box = call(gtkFn.gtkBoxNew, gtkOrientVertical, 8)
 	call(gtkFn.gtkWidgetSetMarginStart, g.box, 10)
 	call(gtkFn.gtkWidgetSetMarginEnd, g.box, 10)
-	call(gtkFn.gtkWidgetSetMarginTop, g.box, 10)
-	call(gtkFn.gtkWidgetSetMarginBottom, g.box, 10)
+	call(gtkFn.gtkWidgetSetMarginTop, g.box, 8)
+	call(gtkFn.gtkWidgetSetMarginBottom, g.box, 8)
 
-	// status row + controls
-	controls := call(gtkFn.gtkBoxNew, 0, 8) // horizontal
-	g.status = call(gtkFn.gtkLabelNew, 0)
+	// header: live status on the left, task controls on the right.
+	// The status is the anti-silence heartbeat: "listening" →
+	// "thinking…" → the step → "listening".
+	g.header = call(gtkFn.gtkBoxNew, 0, 8)
+	withCStr("status-header", func(s uintptr) {
+		call(gtkFn.gtkWidgetAddCssClass, g.header, s)
+	})
+	g.statusLbl = call(gtkFn.gtkLabelNew, 0)
 	// left-justify: halign is the widget-level, integer-argument twin
 	// of gtk_label_set_xalign — the label setter takes a C float, which
 	// cannot be passed through the integer-only purego calling helper
-	call(gtkFn.gtkWidgetSetHalign, g.status, gtkAlignStart)
-	call(gtkFn.gtkWidgetSetHexpand, g.status, 1)
-	call(gtkFn.gtkBoxAppend, controls, g.status)
-	g.addControl(controls, "Pause", g.cbPause)
-	g.addControl(controls, "Resume", g.cbResume)
-	g.addControl(controls, "Stop", g.cbStop)
-	call(gtkFn.gtkBoxAppend, g.box, controls)
+	call(gtkFn.gtkWidgetSetHalign, g.statusLbl, gtkAlignStart)
+	call(gtkFn.gtkWidgetSetHexpand, g.statusLbl, 1)
+	withCStr("status-label", func(s uintptr) {
+		call(gtkFn.gtkWidgetAddCssClass, g.statusLbl, s)
+	})
+	call(gtkFn.gtkBoxAppend, g.header, g.statusLbl)
+	g.toggle = g.addControl(g.header, "Pause", g.cbToggle, "header-button")
+	g.lastToggle = "Pause"
+	stop := g.addControl(g.header, "Stop", g.cbStop, "header-button")
+	withCStr("destructive-action", func(s uintptr) {
+		call(gtkFn.gtkWidgetAddCssClass, stop, s)
+	})
+	call(gtkFn.gtkBoxAppend, g.box, g.header)
 
-	// transcript
+	// the conversation — the single source of truth for the task
 	g.view = call(gtkFn.gtkTextViewNew)
 	call(gtkFn.gtkTextViewSetEditable, g.view, 0)
 	call(gtkFn.gtkTextViewSetCursorVisible, g.view, 0)
@@ -203,76 +271,72 @@ func (g *GTKFrontend) build() {
 	g.buffer = call(gtkFn.gtkTextViewGetBuffer, g.view)
 	scroll := call(gtkFn.gtkScrolledWindowNew)
 	call(gtkFn.gtkWidgetSetVexpand, scroll, 1)
+	withCStr("conversation", func(s uintptr) {
+		call(gtkFn.gtkWidgetAddCssClass, scroll, s)
+	})
 	call(gtkFn.gtkScrolledWindowSetChild, scroll, g.view)
 	call(gtkFn.gtkBoxAppend, g.box, scroll)
-
-	// the step checklist: a dedicated panel (not transcript lines) that
-	// accumulates the current task's steps with their state, capped at a
-	// few rows and hidden until a task starts
-	g.stepBox = call(gtkFn.gtkBoxNew, gtkOrientVertical, 4)
-	call(gtkFn.gtkWidgetSetMarginTop, g.stepBox, 2)
-	g.stepTitle = call(gtkFn.gtkLabelNew, 0)
-	call(gtkFn.gtkWidgetSetHalign, g.stepTitle, gtkAlignStart)
-	withCStr("heading", func(s uintptr) { call(gtkFn.gtkWidgetAddCssClass, g.stepTitle, s) })
-	call(gtkFn.gtkBoxAppend, g.stepBox, g.stepTitle)
-	stepScroll := call(gtkFn.gtkScrolledWindowNew)
-	call(gtkFn.gtkScrolledWindowSetMaxContentHeight, stepScroll, 144)
-	call(gtkFn.gtkScrolledWindowSetPropagateNaturalHeight, stepScroll, 1)
-	call(gtkFn.gtkWidgetSetVexpand, stepScroll, 0)
-	g.stepList = call(gtkFn.gtkListBoxNew)
-	call(gtkFn.gtkScrolledWindowSetChild, stepScroll, g.stepList)
-	call(gtkFn.gtkBoxAppend, g.stepBox, stepScroll)
-	call(gtkFn.gtkBoxAppend, g.box, g.stepBox)
-	call(gtkFn.gtkWidgetSetVisible, g.stepBox, 0) // until a task starts
 
 	// choice cards / confirmations land here
 	g.actionBox = call(gtkFn.gtkBoxNew, gtkOrientVertical, 4)
 	call(gtkFn.gtkBoxAppend, g.box, g.actionBox)
 
-	// input row
+	// input row: entry + a visible Send button (Enter also sends)
 	g.entryBox = call(gtkFn.gtkBoxNew, 0, 8)
 	g.entry = call(gtkFn.gtkEntryNew)
 	call(gtkFn.gtkWidgetSetHexpand, g.entry, 1)
-	withCStr("Type a task…", func(s uintptr) {
+	withCStr("Ask or give a task…", func(s uintptr) {
 		call(gtkFn.gtkEntrySetPlaceholder, g.entry, s)
 	})
 	signalConnect(g.entry, "activate", g.cbActivate, 0)
 	call(gtkFn.gtkBoxAppend, g.entryBox, g.entry)
+	withCStr("Send", func(s uintptr) {
+		g.send = call(gtkFn.gtkButtonNewWithLabel, s)
+	})
+	withCStr("send-button", func(s uintptr) {
+		call(gtkFn.gtkWidgetAddCssClass, g.send, s)
+	})
+	withCStr("suggested-action", func(s uintptr) {
+		call(gtkFn.gtkWidgetAddCssClass, g.send, s)
+	})
+	signalConnect(g.send, "clicked", g.cbSend, 0)
+	call(gtkFn.gtkBoxAppend, g.entryBox, g.send)
 	call(gtkFn.gtkBoxAppend, g.box, g.entryBox)
 
 	call(gtkFn.gtkWindowSetChild, g.win, g.box)
 	signalConnect(g.win, "destroy", g.cbDestroy, 0)
-
-	// the pill: a tiny undecorated status window, kept in the chat's
-	// layer and out of the keyboard's way. On Wayland (xdg-shell has
-	// no keep-above) making it transient to the chat window is what
-	// keeps compositors like KDE Plasma 6 from burying an unrelated
-	// top-level under everything; GTK ≥ 4.14 additionally lets it map
-	// without being focusable, so it never takes the keyboard.
-	g.pillWin = call(gtkFn.gtkWindowNew)
-	withCStr("wingtip pill", func(s uintptr) { call(gtkFn.gtkWindowSetTitle, g.pillWin, s) })
-	call(gtkFn.gtkWindowSetDefaultSize, g.pillWin, 220, 44)
-	call(gtkFn.gtkWindowSetDecorated, g.pillWin, 0)
-	call(gtkFn.gtkWindowSetResizable, g.pillWin, 0)
-	call(gtkFn.gtkWindowSetTransientFor, g.pillWin, g.win)
-	if gtkFn.gtkWindowSetFocusable != 0 {
-		call(gtkFn.gtkWindowSetFocusable, g.pillWin, 0)
-	}
-	g.pillLabel = call(gtkFn.gtkLabelNew, 0)
-	call(gtkFn.gtkWidgetSetHalign, g.pillLabel, gtkAlignStart)
-	call(gtkFn.gtkWidgetSetMarginStart, g.pillLabel, 10)
-	call(gtkFn.gtkWidgetSetMarginEnd, g.pillLabel, 10)
-	call(gtkFn.gtkWidgetSetMarginTop, g.pillLabel, 10)
-	call(gtkFn.gtkWidgetSetMarginBottom, g.pillLabel, 10)
-	call(gtkFn.gtkWindowSetChild, g.pillWin, g.pillLabel)
 }
 
-func (g *GTKFrontend) addControl(box uintptr, label string, cb uintptr) {
-	withCStr(label, func(s uintptr) {
-		b := call(gtkFn.gtkButtonNewWithLabel, s)
-		call(gtkFn.gtkBoxAppend, box, b)
-		signalConnect(b, "clicked", cb, 0)
+// applyCSS installs the stylesheet when the CSS symbols exist
+// (GTK ≥ 4.12; older stacks keep the default theme).
+func (g *GTKFrontend) applyCSS() {
+	if gtkFn.gtkCssProviderNew == 0 || gtkFn.gtkStyleContextAddProviderForDisplay == 0 ||
+		gtkFn.gdkDisplayGetDefault == 0 ||
+		(gtkFn.gtkCssProviderLoadFromString == 0) {
+		return
+	}
+	provider := call(gtkFn.gtkCssProviderNew)
+	withCStr(chatCSS, func(s uintptr) {
+		call(gtkFn.gtkCssProviderLoadFromString, provider, s)
 	})
+	display := call(gtkFn.gdkDisplayGetDefault)
+	if display != 0 {
+		call(gtkFn.gtkStyleContextAddProviderForDisplay, display, provider,
+			600) // GTK_STYLE_PROVIDER_PRIORITY_APPLICATION
+	}
+}
+
+func (g *GTKFrontend) addControl(box uintptr, label string, cb uintptr, cssClass string) uintptr {
+	var w uintptr
+	withCStr(label, func(s uintptr) {
+		w = call(gtkFn.gtkButtonNewWithLabel, s)
+		withCStr(cssClass, func(c uintptr) {
+			call(gtkFn.gtkWidgetAddCssClass, w, c)
+		})
+		call(gtkFn.gtkBoxAppend, box, w)
+		signalConnect(w, "clicked", cb, 0)
+	})
+	return w
 }
 
 // ---- front-end contract (called from the agent goroutines) ----------
@@ -333,49 +397,96 @@ func (g *GTKFrontend) stage(p *prompt) {
 	g.staged = p
 }
 
-// Print appends a transcript line from any goroutine.
-func (g *GTKFrontend) Print(line string) {
+// ---- conversation API (called from the agent goroutines) -------------
+
+// escape keeps model/user text from being read as Pango markup.
+func escape(s string) string {
+	r := strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
+	return r.Replace(s)
+}
+
+func (g *GTKFrontend) say(markup, plain string) {
 	g.mu.Lock()
-	g.lines = append(g.lines, line)
+	g.lines = append(g.lines, line{markup: markup, plain: plain})
+	// spacing lines (plain == "") shape the window only; the transcript
+	// mirror stays a clean copy of what the user read
+	if g.transcriptLog != nil && plain != "" {
+		fmt.Fprintln(g.transcriptLog, plain)
+	}
 	g.mu.Unlock()
 }
 
-// SetPill replaces the pill text from any goroutine.
-func (g *GTKFrontend) SetPill(text string) {
+// UserSaid shows the user's message in the conversation (typed input
+// and spoken transcripts both land here).
+func (g *GTKFrontend) UserSaid(text string) {
+	g.say(`<b><span foreground="#3584e4">You</span></b>  `+escape(text), "You: "+text)
+}
+
+// Say shows one line of model speech — the agent's REPLY, in the
+// conversation, where every other chat puts it.
+func (g *GTKFrontend) Say(text string) {
+	g.say(`<b><span foreground="#26a269">wingtip</span></b>  `+escape(text), "wingtip: "+text)
+}
+
+// Action shows one executed (or observed-only) step as a dim line.
+func (g *GTKFrontend) Action(text string, executed bool) {
+	mark := "·"
+	if !executed {
+		mark = "–"
+	}
+	g.say(`<span foreground="#9a9996">`+mark+" "+escape(text)+`</span>`, mark+" "+text)
+}
+
+// NoticeLine shows a status the user must see but that is not speech:
+// retries, protocol errors, loop guards, compaction.
+func (g *GTKFrontend) NoticeLine(text string) {
+	g.say(`<i><span foreground="#77767b">· `+escape(text)+`</span></i>`, "· "+text)
+}
+
+// Outcome shows the task's end: a green check or a red cross, bold so
+// the verdict reads at a glance, set off by a breath of space so it
+// doesn't read as one more line of the last message (the redesign
+// audit's "✓ done hugs the previous reply" + "faint checkmark").
+func (g *GTKFrontend) Outcome(ok bool, text string) {
+	g.say("\n", "")
+	if ok {
+		g.say(`<b><span foreground="#26a269">✓ `+escape(text)+`</span></b>`, "✓ "+text)
+		return
+	}
+	g.say(`<b><span foreground="#e01b24">✗ `+escape(text)+`</span></b>`, "✗ "+text)
+}
+
+// SetStatus replaces the status-bar text ("listening", "thinking…",
+// the current step, …) from any goroutine.
+func (g *GTKFrontend) SetStatus(text string) {
 	g.mu.Lock()
-	g.pill = text
+	g.status = text
+	if g.transcriptLog != nil {
+		fmt.Fprintln(g.transcriptLog, "[status] "+text)
+	}
 	g.mu.Unlock()
 }
 
-// BeginTask resets the step checklist for a new objective and shows the
-// step panel. Called from the bus feed goroutine.
-func (g *GTKFrontend) BeginTask(objective string) {
-	g.mu.Lock()
-	g.taskObjective = objective
-	g.taskSteps = nil
-	g.taskDone = ""
-	g.taskFailed = false
-	g.stepsDirty = true
-	g.mu.Unlock()
+// SetPaused flips the header toggle. The bus events Paused/Resumed drive
+// it, so the button label mirrors the agent no matter who paused — the
+// button click, a typed :pause, a spoken command.
+func (g *GTKFrontend) SetPaused(paused bool) {
+	g.paused.Store(paused)
 }
 
-// AddStep appends one step of the running task: executed steps carry a
-// check, observed-only ones a dash.
-func (g *GTKFrontend) AddStep(index int, action string, executed bool) {
-	g.mu.Lock()
-	g.taskSteps = append(g.taskSteps, stepRow{index: index, action: action, executed: executed})
-	g.stepsDirty = true
-	g.mu.Unlock()
-}
-
-// EndTask stamps the outcome onto the checklist; the list stays up for
-// review until the next task begins.
-func (g *GTKFrontend) EndTask(summary string, failed bool) {
-	g.mu.Lock()
-	g.taskDone = summary
-	g.taskFailed = failed
-	g.stepsDirty = true
-	g.mu.Unlock()
+// statusDot picks the header dot's state color: green while listening,
+// blue while thinking, amber for every transitional state (steps,
+// retries, paused) — the audit's "plain gray text floating alone" made
+// the window look dead exactly when it was working hardest.
+func statusDot(text string) string {
+	switch {
+	case text == "listening":
+		return "#26a269"
+	case strings.HasPrefix(text, "thinking"):
+		return "#3584e4"
+	default:
+		return "#e5a50a"
+	}
 }
 
 // ---- GTK thread ----------------------------------------------------
@@ -391,26 +502,31 @@ func (g *GTKFrontend) poll() {
 	g.mu.Lock()
 	lines := g.lines
 	g.lines = nil
-	pill := g.pill
-	g.pill = ""
+	status := g.status
+	g.status = ""
 	staged := g.staged
 	g.staged = nil
-	stepsDirty := g.stepsDirty
-	g.stepsDirty = false
-	objective, steps, done, failed := g.taskObjective, g.taskSteps, g.taskDone, g.taskFailed
 	g.mu.Unlock()
 
 	for _, l := range lines {
 		g.appendLine(l)
 	}
-	if stepsDirty {
-		g.renderSteps(objective, steps, done, failed)
-	}
-	if pill != "" {
-		withCStr(pill, func(s uintptr) {
-			call(gtkFn.gtkLabelSetText, g.pillLabel, s)
-			call(gtkFn.gtkLabelSetText, g.status, s)
+	if status != "" {
+		markup := fmt.Sprintf(`<span foreground="%s">●</span>  %s`, statusDot(status), escape(status))
+		withCStr(markup, func(s uintptr) {
+			call(gtkFn.gtkLabelSetMarkup, g.statusLbl, s)
 		})
+	}
+	// the toggle follows the agent's real pause state, whatever set it
+	want := "Pause"
+	if g.paused.Load() {
+		want = "Resume"
+	}
+	if want != g.lastToggle {
+		withCStr(want, func(s uintptr) {
+			call(gtkFn.gtkButtonSetLabel, g.toggle, s)
+		})
+		g.lastToggle = want
 	}
 	if staged != nil {
 		g.clearCards()
@@ -432,54 +548,26 @@ func (g *GTKFrontend) poll() {
 	}
 }
 
-// renderSteps rebuilds the step panel contents (only on the GTK thread,
-// only when the model changed).
-func (g *GTKFrontend) renderSteps(objective string, steps []stepRow, done string, failed bool) {
-	if objective == "" {
-		call(gtkFn.gtkWidgetSetVisible, g.stepBox, 0)
-		return
-	}
-	title := "Steps — " + objective
-	if done != "" {
-		mark := "✓"
-		if failed {
-			mark = "✗"
-		}
-		title = title + "  " + mark + " " + done
-	}
-	withCStr(title, func(s uintptr) { call(gtkFn.gtkLabelSetText, g.stepTitle, s) })
-
-	// rows are rebuilt (tasks have few steps; correctness beats diffing)
-	for _, w := range g.stepRows {
-		call(gtkFn.gtkListBoxRemove, g.stepList, w)
-	}
-	g.stepRows = nil
-	for _, st := range steps {
-		mark := "✓"
-		if !st.executed {
-			mark = "–"
-		}
-		text := fmt.Sprintf("  %s  %d. %s", mark, st.index, st.action)
-		withCStr(text, func(s uintptr) {
-			row := call(gtkFn.gtkLabelNew, s)
-			call(gtkFn.gtkWidgetSetHalign, row, gtkAlignStart)
-			call(gtkFn.gtkListBoxAppend, g.stepList, row)
-			g.stepRows = append(g.stepRows, row)
-		})
-	}
-	call(gtkFn.gtkWidgetSetVisible, g.stepBox, 1)
-}
-
-// appendLine writes one line into the transcript and scrolls down.
-func (g *GTKFrontend) appendLine(line string) {
+// appendLine writes one conversation line into the buffer and scrolls
+// down. Pango markup colors the line when the GTK stack supports it;
+// plain text otherwise.
+func (g *GTKFrontend) appendLine(l line) {
 	var iter [24]uint64 // GtkTextIter by value; 24 words is ample headroom
 	iterAddr := uintptr(unsafe.Pointer(&iter[0]))
 	call(gtkFn.gtkTextBufferGetEndIter, g.buffer, iterAddr)
-	withCStr(line+"\n", func(s uintptr) {
-		// len+1: the NUL-terminated string carries the newline — cutting
-		// it turned the whole transcript into one run-on line
-		call(gtkFn.gtkTextBufferInsert, g.buffer, iterAddr, s, uintptr(len(line)+1))
-	})
+	text := l.markup + "\n"
+	if gtkFn.gtkTextBufferInsertMarkup != 0 {
+		withCStr(text, func(s uintptr) {
+			// len+1: the NUL-terminated string carries the newline —
+			// cutting it turned the whole transcript into one run-on line
+			call(gtkFn.gtkTextBufferInsertMarkup, g.buffer, iterAddr, s, uintptr(len(text)+1))
+		})
+	} else {
+		plain := l.plain + "\n"
+		withCStr(plain, func(s uintptr) {
+			call(gtkFn.gtkTextBufferInsert, g.buffer, iterAddr, s, uintptr(len(plain)+1))
+		})
+	}
 	mark := call(gtkFn.gtkTextBufferGetInsert, g.buffer)
 	call(gtkFn.gtkTextViewScrollMarkOnscreen, g.view, mark)
 }
@@ -584,7 +672,9 @@ func (g *GTKFrontend) entryActivated() {
 	case ":resume":
 		g.agent.Resume()
 	default:
-		g.Print("you> " + text)
+		// the conversation's "You" line is printed on TaskStarted so a
+		// spoken task (which never passes through the entry) is echoed
+		// exactly like a typed one
 		g.agent.Submit(text)
 	}
 }
@@ -611,5 +701,5 @@ func (g *GTKFrontend) answerPrompt(p *prompt, text string) {
 		return
 	}
 	// not a valid choice: keep the cards, tell the user
-	g.Print(fmt.Sprintf("  (not an option: %q — click a card, or type its text/number)", text))
+	g.NoticeLine(fmt.Sprintf("not an option: %q — click a card, or type its text/number", text))
 }

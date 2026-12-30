@@ -246,13 +246,19 @@ func (r Runner) Run(ctx context.Context, line string) (string, bool, error) {
 }
 
 func (r Runner) exec(ctx context.Context, line string) (string, bool, error) {
+	// Real approved work (builds, installs, searches) regularly runs
+	// past 20 s and produces more than 8 KB — the old defaults cut
+	// both off and reported the command as finished with a truncated
+	// tail the model mistook for the whole output. The gate (what is
+	// allowed to run without asking) is untouched; only the execution
+	// bounds moved. Both are still per-run configurable.
 	to := r.Timeout
 	if to == 0 {
-		to = 20 * time.Second
+		to = 60 * time.Second
 	}
 	max := r.MaxOutput
 	if max == 0 {
-		max = 8192
+		max = 64 * 1024
 	}
 	cctx, cancel := context.WithTimeout(ctx, to)
 	defer cancel()

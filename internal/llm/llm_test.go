@@ -240,3 +240,33 @@ func TestEstimateTokens(t *testing.T) {
 		t.Fatalf("estimate %d", n)
 	}
 }
+
+// TestStalledStreamAborts pins the watchdog: a server that accepts the
+// request, streams a little, then goes silent used to hang the agent
+// FOREVER — no overall request timeout can cover streaming (long
+// generations run minutes by design), so only inactivity can, and none
+// was watched.
+func TestStalledStreamAborts(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fl := w.(http.Flusher)
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"par\"}}]}\n\n")
+		fl.Flush()
+		// then go silent, keeping the connection open — the hang
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	c := &Client{BaseURL: srv.URL, StallTimeout: 300 * time.Millisecond}
+	start := time.Now()
+	_, err := c.Complete(context.Background(), Request{
+		Messages: []Message{{Role: "user", Parts: []Part{{Text: "hi"}}}},
+	})
+	if err == nil {
+		t.Fatal("a stalled stream must abort with an error")
+	}
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Fatalf("abort took %v — the watchdog never fired", elapsed)
+	}
+	t.Logf("stalled stream aborted after %v: %v", time.Since(start), err)
+}

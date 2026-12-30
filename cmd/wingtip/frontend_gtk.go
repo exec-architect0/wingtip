@@ -54,37 +54,43 @@ func (f *gtkFE) Serve(ctx context.Context, ag *agent.Agent) error {
 	return f.g.Serve(ctx, ag)
 }
 
-// feedGUI translates bus events into transcript lines, pill text and the
-// step checklist.
+// feedGUI translates bus events into the conversation and the status
+// header. The formatting lives here so the chat reads as a
+// conversation — the model's speech lines appear as the agent's
+// replies (they once reached only a transient tooltip, which read as
+// the agent answering with silence), and every silent path (retries,
+// protocol errors, the thinking turn itself) now shows something.
 func feedGUI(events <-chan bus.Event, g *ui.GTKFrontend) {
 	for e := range events {
 		switch v := e.(type) {
 		case bus.TaskStarted:
-			g.Print("▶ task: " + v.Objective)
-			g.SetPill("▶ " + v.Objective)
-			g.BeginTask(v.Objective)
+			g.UserSaid(v.Objective)
+			g.SetStatus("on it — looking at your screen…")
+		case bus.TurnStarted:
+			g.SetStatus("thinking…")
+		case bus.Said:
+			g.Say(v.Text)
+			g.SetStatus("listening")
+		case bus.Notice:
+			g.NoticeLine(v.Text)
 		case bus.StepDone:
-			mark := "+"
-			if !v.Executed {
-				mark = "~"
-			}
-			g.Print("  " + mark + " " + v.Action)
-			g.SetPill("  " + mark + " " + v.Action)
-			g.AddStep(v.Index, v.Action, v.Executed)
+			g.Action(v.Action, v.Executed)
+			g.SetStatus(v.Action)
 		case bus.TaskDone:
-			g.Print("ok  done: " + v.Summary)
-			g.SetPill("done: " + v.Summary)
-			g.EndTask("done: "+v.Summary, false)
+			// the reply itself already scrolled past as Said lines;
+			// this is the completion mark
+			g.Outcome(true, "done")
+			g.SetStatus("listening")
 		case bus.TaskFailed:
-			g.Print("x  failed: " + v.Reason)
-			g.SetPill("failed: " + v.Reason)
-			g.EndTask("failed: "+v.Reason, true)
+			g.Outcome(false, "failed: "+v.Reason)
+			g.SetStatus("listening")
 		case bus.Paused:
-			g.Print("|| paused (you have control)")
-			g.SetPill("|| paused")
+			g.NoticeLine("paused — you have control")
+			g.SetStatus("paused")
+			g.SetPaused(true)
 		case bus.Resumed:
-			g.Print(">  resumed")
-			g.SetPill("listening")
+			g.SetStatus("listening")
+			g.SetPaused(false)
 		}
 	}
 }

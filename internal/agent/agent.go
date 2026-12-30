@@ -57,7 +57,9 @@ type Deps struct {
 	// OverlayRect returns the tooltip/overlay rectangle in FRAME pixel
 	// coordinates for diff masking (nil disables masking).
 	OverlayRect func() image.Rectangle
-	// Settle is the post-action settle window (default 250ms).
+	// Settle is the post-action settle window: how long to wait for the
+	// action's effect to appear on screen (default 900ms; the quiet
+	// wait that follows is bounded separately).
 	Settle time.Duration
 	// WatchPoll is the @W screen-change poll interval (default 400ms).
 	WatchPoll time.Duration
@@ -182,7 +184,7 @@ func New(deps Deps) *Agent {
 		deps.Logger = log.Default()
 	}
 	if deps.Settle == 0 {
-		deps.Settle = 250 * time.Millisecond
+		deps.Settle = 900 * time.Millisecond
 	}
 	if deps.WatchPoll == 0 {
 		deps.WatchPoll = 400 * time.Millisecond
@@ -578,6 +580,7 @@ func (a *Agent) innerLoop(taskCtx context.Context, t *taskState) (out result) {
 
 		// 3. stream the model
 		msgs := append(append([]llm.Message(nil), t.transcript...), llm.User(parts...))
+		a.deps.Bus.Publish(bus.TurnStarted{})
 		resp, err := a.deps.ModelIface.Complete(loopCtx, llm.Request{Messages: msgs})
 		if err != nil {
 			if loopCtx.Err() != nil {
@@ -612,6 +615,11 @@ func (a *Agent) innerLoop(taskCtx context.Context, t *taskState) (out result) {
 		}
 		if perr != nil {
 			a.deps.Logger.Printf("protocol: unparseable response: %v", perr)
+			// this path was once fully invisible in the chat: a small
+			// model whose replies failed to parse retried silently and
+			// the chat showed nothing at all between the task line and
+			// the failure
+			a.deps.Bus.Publish(bus.Notice{Text: "reply was not a valid turn (" + perr.Error() + ") — asking again"})
 			t.appendAssistant(llm.Assistant(resp.Text))
 			t.appendUser(llm.UserText("[protocol error: your reply was not one valid /-verb turn. Reply with optional quoted speech lines, then exactly ONE verb like /C 512 384, /I \"text\", /X \"command\", /Q \"q\" \"a\" \"b\", /V, /T or /D — no markdown fences, no invented verbs, no unquoted arguments]"))
 			t.noAction++
@@ -622,6 +630,14 @@ func (a *Agent) innerLoop(taskCtx context.Context, t *taskState) (out result) {
 			continue
 		}
 		t.appendAssistant(llm.Assistant(resp.Text))
+
+		// 4b. the reply is live in the chat the moment it parses — this
+		// is the agent's answer channel: a speech-only reply IS the
+		// answer, and it once reached the user only as a transient
+		// tooltip near the cursor
+		for _, s := range m.Speech {
+			a.deps.Bus.Publish(bus.Said{Text: s})
+		}
 
 		// 5. speech - /D turns defer their speech to the interrupting
 		// completion speak inside dispatch
@@ -703,6 +719,9 @@ func (a *Agent) retryOrFail(retries *int, what, msg string, t *taskState) bool {
 		t.appendUser(llm.UserText(fmt.Sprintf("[system: %s failed 3 times (%s); stopping]", what, msg)))
 		return true
 	}
+	// retries were once invisible in the chat (only spoken/spoken-
+	// tooltip): a failing model looked like a hung agent
+	a.deps.Bus.Publish(bus.Notice{Text: fmt.Sprintf("%s failed (%s) — retrying %d/3", what, msg, *retries)})
 	a.deps.Speaker.SayUrgent(fmt.Sprintf("[retrying: %s error]", what))
 	t.appendUser(llm.UserText(fmt.Sprintf("[system: %s failed (%s); retrying]", what, msg)))
 	time.Sleep(time.Duration(*retries) * 300 * time.Millisecond)
@@ -726,10 +745,16 @@ func (a *Agent) dispatch(ctx context.Context, t *taskState, act *protocol.Action
 		a.deps.Bus.Publish(bus.StepDone{Index: step, Action: act.Wire(), Executed: executed})
 	}
 
-	// pre-click diff (observation-bound action): fresh capture compared
-	// against the frame the model actually saw
+	// pre-click diff (observation-bound action): the target box in the
+	// CURRENT screen compared against the frame the model saw. The
+	// check requires the change to PERSIST across re-samples: a slow
+	// local VLM spends seconds per turn, and one flicker in the box
+	// (blinking caret, hover highlight, spinner, video thumbnail) once
+	// aborted perfectly valid clicks as "target moved" — re-sampling
+	// costs ~300 ms and only a change that is still there on the
+	// second look cancels the click.
 	if preClickAction(act) && t.lastImage != nil {
-		fresh, err := a.deps.Capture.Capture(ctx)
+		stale, err := a.targetGoneStale(ctx, t, act)
 		if err != nil {
 			// the staleness check could not run: never click blind —
 			// proceeding here once executed an unverifiable click with
@@ -738,14 +763,14 @@ func (a *Agent) dispatch(ctx context.Context, t *taskState, act *protocol.Action
 			broadcast(false)
 			return false
 		}
-		if a.staleTarget(t, act, fresh) {
+		if stale {
 			a.deps.Speaker.SayUrgent("[target moved — re-looking]")
 			t.appendUser(llm.UserText("[wingtip: the target area changed while you were generating; the click was cancelled; a fresh frame follows]"))
 			broadcast(false)
 			return false
 		}
-		// a barge-in or stop that landed during the capture must still
-		// cancel the click — the dispatch gate above ran before it
+		// a barge-in or stop that landed during the captures must still
+		// cancel the click — the dispatch gate above ran before them
 		if ctx.Err() != nil || a.holdGeneration() != gen {
 			broadcast(false)
 			return false
@@ -818,6 +843,32 @@ func (a *Agent) dispatch(ctx context.Context, t *taskState, act *protocol.Action
 	return false
 }
 
+// targetGoneStale reports whether the target box PERSISTENTLY changed
+// since the frame the model saw. One changed sample triggers a
+// confirmation re-sample ~300 ms later (flicker-tolerant); only a box
+// that is still changed on the second look counts as moved.
+func (a *Agent) targetGoneStale(ctx context.Context, t *taskState, act *protocol.Action) (bool, error) {
+	fresh, err := a.deps.Capture.Capture(ctx)
+	if err != nil {
+		return false, err
+	}
+	if !a.staleTarget(t, act, fresh) {
+		return false, nil
+	}
+	select {
+	case <-ctx.Done():
+		return false, ctx.Err()
+	case <-time.After(300 * time.Millisecond):
+	}
+	fresh2, err := a.deps.Capture.Capture(ctx)
+	if err != nil {
+		// the first sample said changed and the check cannot confirm:
+		// fall back to the conservative verdict
+		return true, nil
+	}
+	return a.staleTarget(t, act, fresh2), nil
+}
+
 // staleTarget reports whether the target box changed since the frame the
 // model saw (t.lastImage).
 func (a *Agent) staleTarget(t *taskState, act *protocol.Action, fresh *Frame) bool {
@@ -840,13 +891,21 @@ func preClickAction(act *protocol.Action) bool {
 	return false
 }
 
-// settle waits a short window, ending early when two quick frames match,
-// so animations and page fades are not misread as failed clicks.
+// settle waits for the action to land and the screen to go quiet.
+// Phase 1 waits for the frame to LEAVE the pre-action state — slow apps
+// (browsers, Electron, heavy menus) can take the better part of a second
+// to react, and the old code declared "settled" on the first quick
+// frame that still matched the pre-action screen, capturing before the
+// click landed and burning a whole model turn on an "unchanged" frame.
+// Phase 2 then waits for two consecutive quick frames to match (fade-
+// and animation-safe quiet), as before.
 func (a *Agent) settle(ctx context.Context, t *taskState, before *Frame) {
-	deadline := time.Now().Add(a.deps.Settle)
+	changeDeadline := time.Now().Add(a.deps.Settle)
 	time.Sleep(60 * time.Millisecond) // let the action land first
-	var prev []byte
-	for time.Now().Before(deadline) {
+	beforeThumb := diff.Thumbnail(before.Image)
+	var changedThumb []byte
+	// phase 1: the action must land (or the window says it never will)
+	for time.Now().Before(changeDeadline) {
 		select {
 		case <-ctx.Done():
 			return
@@ -857,11 +916,31 @@ func (a *Agent) settle(ctx context.Context, t *taskState, before *Frame) {
 			return
 		}
 		th := diff.Thumbnail(f.Image)
-		if prev != nil && !diff.Gate(th, prev, a.maskRect(f)) {
-			return // two consecutive quick frames match: settled
+		if diff.Gate(th, beforeThumb, a.maskRect(f)) {
+			continue // still the pre-action screen: not landed yet
 		}
-		if prev == nil && !diff.Gate(th, diff.Thumbnail(before.Image), a.maskRect(f)) {
-			return // first quick frame already matches pre-action state
+		changedThumb = th
+		break
+	}
+	if changedThumb == nil {
+		return // nothing ever changed: a no-op action; nothing to wait out
+	}
+	// phase 2: quiet — two consecutive quick frames that match each other
+	quietDeadline := time.Now().Add(600 * time.Millisecond)
+	prev := changedThumb
+	for time.Now().Before(quietDeadline) {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(90 * time.Millisecond):
+		}
+		f, err := a.deps.Capture.Capture(ctx)
+		if err != nil {
+			return
+		}
+		th := diff.Thumbnail(f.Image)
+		if !diff.Gate(th, prev, a.maskRect(f)) {
+			return // two consecutive quick frames match: settled
 		}
 		prev = th
 	}
@@ -946,6 +1025,9 @@ func (a *Agent) shell(ctx context.Context, t *taskState, act *protocol.Action) {
 // retained in context even if the screen shifted meanwhile (the pre-click
 // diff still protects stale clicks).
 func (a *Agent) think(ctx context.Context, t *taskState, why string) {
+	// the loop guard's reasoning pass was once invisible: the agent
+	// stalled mid-task for a model roundtrip and the chat said nothing
+	a.deps.Bus.Publish(bus.Notice{Text: why})
 	a.deps.Speaker.SayUrgent("[thinking]")
 	prompt := buildReasoningPrompt(t, why)
 	resp, err := a.deps.ModelIface.Complete(ctx, llm.Request{Messages: prompt, Reasoning: true, MaxTokens: 600})
@@ -981,6 +1063,9 @@ func buildReasoningPrompt(t *taskState, why string) []llm.Message {
 
 // compact performs an explicit compaction pass: GOAL/DONE/STATE/OPEN.
 func (a *Agent) compact(ctx context.Context, t *taskState) {
+	// compaction is a visible model roundtrip in the middle of a task:
+	// say so, or the chat looks stuck for no reason the user can see
+	a.deps.Bus.Publish(bus.Notice{Text: "context is nearly full — summarizing the task so far…"})
 	prompt := append([]llm.Message(nil), t.transcript...)
 	prompt = append(prompt, llm.Sys(
 		"Compress the task history above into exactly four lines, each starting with the exact label, no extra formatting:\n"+
@@ -1086,7 +1171,12 @@ func (t *taskState) appendAssistant(m llm.Message) { t.append(m) }
 
 func (t *taskState) append(m llm.Message) {
 	t.transcript = append(t.transcript, m)
-	// keep only the last 2 live screenshots; older ones become markers
+	// Keep only the LAST live screenshot; older ones become text
+	// markers. The model only ever acts on the newest frame, and every
+	// extra live image in the history both re-prefills ~1200 tokens and
+	// invalidates the server's prompt cache from that turn onward — on
+	// a small local VLM two live images roughly tripled the per-turn
+	// prefill for nothing.
 	seen := 0
 	for i := len(t.transcript) - 1; i >= 0; i-- {
 		msg := &t.transcript[i]
@@ -1094,7 +1184,7 @@ func (t *taskState) append(m llm.Message) {
 			continue
 		}
 		seen++
-		if seen > 2 {
+		if seen > 1 {
 			for j := range msg.Parts {
 				if msg.Parts[j].Image != nil {
 					msg.Parts[j] = llm.Part{Text: "[older screenshot omitted]"}
