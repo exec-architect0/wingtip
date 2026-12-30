@@ -129,11 +129,33 @@ XVFB_BIN=$(command -v Xvfb || ls /tmp/kwin/ux/usr/bin/Xvfb 2>/dev/null | head -1
 XWININFO_BIN=$(command -v xwininfo || ls /tmp/kwin/ux/usr/bin/xwininfo 2>/dev/null | head -1)
 [ -x "$XVFB_BIN" ] || FAIL "Xvfb not found"
 rm -f /tmp/.X99-lock /tmp/.X11-unix/X99
-"$XVFB_BIN" :99 -screen 0 1280x1024x24 >/dev/null 2>&1 &
+# Xvfb's output goes to a LOG, never the void: a CI run once lost its
+# sixth launch to "gtk cannot open the display" with the server's own
+# death cry discarded — an invisible crash is undebuggable
+"$XVFB_BIN" :99 -screen 0 1280x1024x24 >"$WORK/xvfb.log" 2>&1 &
+XVFB_PID=$!
 export DISPLAY=:99
 for i in $(seq 1 40); do if "$WORK/xdriver" getfocus >/dev/null 2>&1; then break; fi; sleep 0.25; done
 "$WORK/xdriver" getfocus >/dev/null 2>&1 || FAIL "Xvfb never answered"
 echo "== Xvfb up on :99"
+
+# xvfb_alive (and its report form): the suite's whole GUI surface hangs
+# off one X server started once; every launch must be able to tell
+# "wingtip broke" from "the display itself went away" — and a display
+# that went away gets ONE restart, since the runner's Xvfb proved
+# able to die mid-suite while nothing else did.
+xvfb_alive() { kill -0 "$XVFB_PID" 2>/dev/null; }
+restart_xvfb() {
+  echo "== Xvfb DIED mid-suite — restarting it once:" >&2
+  tail -5 "$WORK/xvfb.log" >&2 || true
+  pkill -x Xvfb 2>/dev/null || true
+  rm -f /tmp/.X99-lock /tmp/.X11-unix/X99
+  "$XVFB_BIN" :99 -screen 0 1280x1024x24 >>"$WORK/xvfb.log" 2>&1 &
+  XVFB_PID=$!
+  for i in $(seq 1 40); do if "$WORK/xdriver" getfocus >/dev/null 2>&1; then return 0; fi; sleep 0.25; done
+  echo "Xvfb restart failed:" >&2; tail -5 "$WORK/xvfb.log" >&2
+  return 1
+}
 
 # reset_stack brings up a FRESH audio/video/portal stack, and it keeps
 # the VIDEO and VOICE graphs on SEPARATE DAEMONS. The videotestsrc
@@ -403,7 +425,24 @@ EOF
 
   GEOM=""
   for i in $(seq 1 80); do
-    kill -0 "$WINGTIP_PID" 2>/dev/null || { cat "$WORK/wingtip-$n.log"; FAIL "wingtip died at startup (phase $n)"; }
+    if ! kill -0 "$WINGTIP_PID" 2>/dev/null; then
+      # the launch died: tell "wingtip broke" apart from "the display
+      # went away" — a CI runner's Xvfb once died under the suite and
+      # took six launches' worth of diagnosis with it. A dead display
+      # gets ONE restart and the launch one retry; anything else is a
+      # real failure with its evidence printed.
+      if ! xvfb_alive; then
+        restart_xvfb || FAIL "the X display died and its restart failed (phase $n)"
+        echo "== retrying launch $n after the Xvfb restart" >&2
+        "$WORK/wingtip" >>"$WORK/stdout-all.log" 2>"$WORK/wingtip-$n.log" &
+        WINGTIP_PID=$!
+        exec 9>"$WORK/takeover.fifo"
+        continue
+      fi
+      cat "$WORK/wingtip-$n.log"
+      tail -3 "$WORK/xvfb.log" >&2 || true
+      FAIL "wingtip died at startup (phase $n)"
+    fi
     FOUND=$(find_win || true)
     [ -n "$FOUND" ] && { GEOM=$(awk '{print $1}' <<<"$FOUND"); WID=$(awk '{print $2}' <<<"$FOUND"); break; }
     sleep 0.5
