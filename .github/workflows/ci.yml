@@ -303,7 +303,7 @@ jobs:
         run: dbus-run-session -- env PORTAL_BIN=/tmp/xdp-plain/usr/libexec/xdg-desktop-portal scripts/run-gui-e2e.sh
 
   e2e-daily-use:
-    name: DAILY-USE (person at a laptop: GUI + mic, typed + spoken + buttons + slow model)
+    name: "DAILY-USE (person at a laptop: GUI + mic, typed + spoken + buttons + slow model)"
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
