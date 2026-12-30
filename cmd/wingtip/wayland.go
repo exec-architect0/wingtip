@@ -133,18 +133,19 @@ func runWayland(ctx context.Context, c config.Config, client *llm.Client) error 
 	})
 	registerOutcomeRecorder(ag, dirs)
 
-	if c.Voice.Enabled {
-		if err := startVoice(ctx, c, ag, tts, router); err != nil {
-			fmt.Fprintf(os.Stderr, "voice disabled: %v\n", err)
-		}
-	}
+	// the SAME session-start wiring as the X11 path: phase boundary,
+	// stream timing, the startup warm-up. This block once drifted (the
+	// Wayland assembly had none of it), and the user's real machine is
+	// Wayland — the bugs only appeared there.
+	wireSessionStart(ctx, client, ag)
+	startVoiceIfEnabled(ctx, c, ag, tts, router)
 
 	// hardware takeover: evdev is the only source on Wayland (there is no
 	// global pointer to poll), and it is ignored for wingtip's own device
 	if !c.Agent.NoTakeover {
-		if m := takeover.New("/dev/input/event*"); m != nil {
+		if m := takeover.New(takeoverPattern()); m != nil {
 			go m.Run(ctx)
-			go relayTakeover(m.Events(), ag)
+			go relayTakeover(m.Events(), ag, selfInputOf(fe))
 		}
 	}
 	return serveLoop(ctx, ag, fe)

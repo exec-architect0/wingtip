@@ -716,13 +716,15 @@ type BargeIn struct {
 // NewBargeIn wires the detector.
 func NewBargeIn(stt STTEngine, onConfirmed func(string)) *BargeIn {
 	return &BargeIn{
-		STT:                stt,
-		VAD:                NewVAD(),
-		OnConfirmed:        onConfirmed,
-		HoldFrames:         3,   // ~90 ms of speech → hold
-		SilenceFrames:      10,  // ~300 ms pause → the utterance ends
-		MinSpeechFrames:    8,   // ~240ms of speech → worth transcribing
-		MaxUtteranceFrames: 200, // ~6s per utterance (a 3s cap cut normal sentences mid-thought)
+		STT:             stt,
+		VAD:             NewVAD(),
+		OnConfirmed:     onConfirmed,
+		HoldFrames:      3,  // ~90 ms of speech → hold
+		SilenceFrames:   24, // ~720 ms pause → the utterance ends. 300 ms split every sentence mid-thought (people pause 300–600 ms between words): the agent got a fragment, interrupted its own model turn, got another fragment — the "thrown a short phrase, then interrupted, then another short phrase" report
+		MinSpeechFrames: 8,  // ~240ms of speech → worth transcribing
+		// ~9s per utterance: with the longer hangover the buffer needs
+		// headroom for a genuinely long spoken instruction
+		MaxUtteranceFrames: 300,
 	}
 }
 

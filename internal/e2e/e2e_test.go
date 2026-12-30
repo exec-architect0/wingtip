@@ -300,13 +300,22 @@ completed:
 			t.Fatalf("turn request without the wingtip grammar: %q", req.Grammar)
 		}
 	}
-	// 6. the first turn carried a real screenshot
-	imgCount := 0
-	for _, m := range reqs[probes].Messages {
-		imgCount += m.Images
+	// 6. the explicit-vision protocol: the FIRST turn is text-only (the
+	// model has not asked to look yet — the report's own words: why
+	// pass the image into a text turn?), and the turn AFTER a UI verb
+	// carries the real screenshot
+	if imgCount := imagesIn(reqs[probes]); imgCount != 0 {
+		t.Fatalf("the first request must be text-only under the explicit-vision protocol, got %d images", imgCount)
 	}
-	if imgCount == 0 {
-		t.Fatal("no screenshot in first request")
+	sawScreenshot := false
+	for _, req := range reqs[probes:] {
+		if imagesIn(req) > 0 {
+			sawScreenshot = true
+			break
+		}
+	}
+	if !sawScreenshot {
+		t.Fatal("no screenshot ever reached the model — the /C turn must earn one")
 	}
 	// 7. the overlay stayed visible (bounds non-empty), and its rect was
 	// wired into the agent's diff mask — only where the overlay exists
@@ -396,6 +405,15 @@ func stringContains(s, sub string) bool {
 		}
 		return false
 	})()
+}
+
+// imagesIn counts the screenshots one recorded request carried.
+func imagesIn(req llmtest.Recorded) int {
+	n := 0
+	for _, m := range req.Messages {
+		n += m.Images
+	}
+	return n
 }
 
 type askRecorder struct{}

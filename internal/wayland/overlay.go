@@ -5,6 +5,7 @@ import (
 	"image"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/exec-architect0/wingtip/internal/render"
@@ -53,6 +54,16 @@ type Overlay struct {
 	// loop reads Bounds; the wire reader also flips visible on the
 	// closed event — every field access takes the lock
 	mu sync.Mutex
+
+	// snapshot mirrors the geometry for Bounds() WITHOUT taking mu: a
+	// Show can legitimately sit in its bounded configure wait for
+	// seconds (a slow compositor; kwin --virtual does exactly that on
+	// re-map), and Bounds is on the AGENT's capture-diff path — the
+	// agent must never queue behind a cosmetic tooltip update. The
+	// snapshot may lag one operation behind; that is invisible to a
+	// diff mask.
+	snapX, snapY, snapW, snapH atomic.Int32
+	snapVisible                atomic.Bool
 }
 
 // NewOverlay builds the layer-shell tooltip.
@@ -87,6 +98,7 @@ func NewOverlay(c *Client) (*Overlay, error) {
 			o.visible = false
 			o.closed = true
 			o.mu.Unlock()
+			o.snapVisible.Store(false)
 		}
 	})
 	// get_layer_surface: BOUND TO A REAL OUTPUT (the first bound one).
@@ -240,6 +252,11 @@ func (o *Overlay) Show(text string, x, y int) error {
 	b.used = true
 	o.x, o.y = x, y
 	o.visible = true
+	o.snapX.Store(int32(x))
+	o.snapY.Store(int32(y))
+	o.snapW.Store(int32(w))
+	o.snapH.Store(int32(h))
+	o.snapVisible.Store(true)
 	return nil
 }
 
@@ -262,17 +279,22 @@ func (o *Overlay) Hide() error {
 	}
 	o.visible = false
 	o.unmapped = true
+	o.snapVisible.Store(false)
 	return nil
 }
 
 // Bounds returns the overlay rectangle for diff masking.
 func (o *Overlay) Bounds() image.Rectangle {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	if !o.visible {
+	// the SNAPSHOT, never mu: the agent's diff loop calls this on every
+	// capture, and a Show sitting out its bounded configure wait holds
+	// mu for seconds — Bounds must not queue the agent behind a
+	// cosmetic tooltip update (the r12 daily-use stall)
+	if !o.snapVisible.Load() {
 		return image.Rectangle{}
 	}
-	return image.Rect(o.x, o.y, o.x+o.w, o.y+o.h)
+	x, y := int(o.snapX.Load()), int(o.snapY.Load())
+	w, h := int(o.snapW.Load()), int(o.snapH.Load())
+	return image.Rect(x, y, x+w, y+h)
 }
 
 // Close destroys the overlay: buffers, pool, layer surface, region and

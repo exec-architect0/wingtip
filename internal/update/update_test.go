@@ -14,13 +14,15 @@ import (
 	"testing"
 )
 
-// buildReleaseTar creates a wingtip tar.gz and returns its bytes.
+// buildReleaseTar creates a wingtip tar.gz and returns its bytes. The
+// inner binary carries the RUNNING flavor's release name — the desktop
+// sweep must exercise the real desktop path, not the headless layout.
 func buildReleaseTar(t *testing.T, binary string) []byte {
 	t.Helper()
 	var buf bytes.Buffer
 	gz := gzip.NewWriter(&buf)
 	tw := tar.NewWriter(gz)
-	hdr := &tar.Header{Name: "wingtip", Mode: 0o755, Size: int64(len(binary))}
+	hdr := &tar.Header{Name: binaryName(), Mode: 0o755, Size: int64(len(binary))}
 	if err := tw.WriteHeader(hdr); err != nil {
 		t.Fatal(err)
 	}
@@ -103,13 +105,18 @@ func mockReleaseServer(t *testing.T, binary string) *httptest.Server {
 	t.Helper()
 	tarBytes := buildReleaseTar(t, binary)
 	sum := sha256.Sum256(tarBytes)
-	sumsFile := fmt.Sprintf("%s  wingtip-linux-amd64.tar.gz\n", hex.EncodeToString(sum[:]))
+	// the mock release lists the RUNNING flavor's asset: a desktop-tag
+	// test run must not fail because the stub only listed the headless
+	// tarball (the updater refuses cross-flavor assets by design —
+	// TestExtractBinaryRejectsOtherFlavors pins that)
+	tarName := assetName()
+	sumsFile := fmt.Sprintf("%s  %s\n", hex.EncodeToString(sum[:]), tarName)
 	mux := http.NewServeMux()
 	mux.HandleFunc("/repos/exec-architect0/wingtip/releases/latest", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, `{"tag_name":"v0.2.0","assets":[
-                        {"name":"SHA256SUMS","browser_download_url":"%s/sums"},
-                        {"name":"wingtip-linux-amd64.tar.gz","browser_download_url":"%s/tar"}
-                ]}`, "http://"+r.Host, "http://"+r.Host)
+                        {"name":"SHA256SUMS","browser_download_url":"%[1]s/sums"},
+                        {"name":"%[3]s","browser_download_url":"%[2]s/tar"}
+                ]}`, "http://"+r.Host, "http://"+r.Host, tarName)
 	})
 	mux.HandleFunc("/sums", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, sumsFile)
@@ -187,12 +194,12 @@ func TestApplyRejectsBadChecksum(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/repos/exec-architect0/wingtip/releases/latest", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, `{"tag_name":"v9.9.9","assets":[
-                        {"name":"SHA256SUMS","browser_download_url":"http://%s/sums"},
-                        {"name":"wingtip-linux-amd64.tar.gz","browser_download_url":"http://%s/tar"}
-                ]}`, r.Host, r.Host)
+                        {"name":"SHA256SUMS","browser_download_url":"http://%[1]s/sums"},
+                        {"name":"%[3]s","browser_download_url":"http://%[2]s/tar"}
+                ]}`, r.Host, r.Host, assetName())
 	})
 	mux.HandleFunc("/sums", func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprintf(w, "%s  wingtip-linux-amd64.tar.gz\n", hex.EncodeToString(wrong[:]))
+		fmt.Fprintf(w, "%s  %s\n", hex.EncodeToString(wrong[:]), assetName())
 	})
 	mux.HandleFunc("/tar", func(w http.ResponseWriter, r *http.Request) {
 		w.Write(tarBytes)

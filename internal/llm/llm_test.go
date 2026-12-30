@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -269,4 +270,36 @@ func TestStalledStreamAborts(t *testing.T) {
 		t.Fatalf("abort took %v — the watchdog never fired", elapsed)
 	}
 	t.Logf("stalled stream aborted after %v: %v", time.Since(start), err)
+}
+
+// TestStreamFirstBytePhase pins the processing/thinking boundary: a
+// server that holds its whole reply before the first byte (a CPU
+// prefill) must leave OnFirstByte unfired, and it must fire the
+// moment the first content arrives — the event the UI uses to flip
+// "processing" to "thinking". The field report demanded the split:
+// a minutes-long prefill read as "thinking forever".
+func TestStreamFirstBytePhase(t *testing.T) {
+	// a server that waits, then streams
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(250 * time.Millisecond)
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n")
+		fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	var fired atomic.Int64
+	c := &Client{BaseURL: srv.URL, OnFirstByte: func() { fired.Store(time.Now().UnixNano()) }}
+	start := time.Now()
+	if _, err := c.Complete(context.Background(), Request{Messages: []Message{UserText("x")}}); err != nil {
+		t.Fatal(err)
+	}
+	at := fired.Load()
+	if at == 0 {
+		t.Fatal("OnFirstByte never fired — the UI can never leave the processing state")
+	}
+	elapsed := time.Duration(at - start.UnixNano())
+	if elapsed < 200*time.Millisecond {
+		t.Errorf("OnFirstByte fired after %v, but the server held the reply 250ms — it must fire on the FIRST byte, not the request", elapsed)
+	}
 }

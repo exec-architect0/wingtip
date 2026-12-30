@@ -491,6 +491,7 @@ import (
 	"fmt"
 	"image"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -508,14 +509,32 @@ type Capture struct {
 	w, h     int
 	stride   int
 	format   uint32
-	gotFrame bool
+	gotFrame atomic.Bool
 	closeOne sync.Once
 
 	// opMu serializes the grab loop against Close: an in-flight
 	// pw_capture_grab must never race pw_capture_free (a NULL/in-use pointer in the cgo call once segfaulted the exit path)
 	opMu   sync.Mutex
-	closed bool
+	closed atomic.Bool
+
+	// dead is set when a grab missed its HARD deadline: the grab's own
+	// timeout runs on the stream's data loop, and a source whose data
+	// loop died (an SPA teardown assertion, a compositor restart, a
+	// monitor replug) never fires it — the cgo call then parks FOREVER
+	// and the agent reads it as thinking forever. A poisoned capture
+	// fails every later grab fast so the task fails honestly.
+	dead atomic.Pointer[error]
+
+	// grabHook replaces the cgo grab under test (nil in production).
+	grabHook func() (*agent.Frame, error)
 }
+
+// the hard bounds around one grab. Package vars so the deadline test
+// can shorten them; a healthy grab is far under either bound.
+var (
+	hardGrabBound  = 5 * time.Second  // after the first frame
+	firstGrabBound = 15 * time.Second // first frame: slow negotiation is legal
+)
 
 // New connects to the portal's private PipeWire remote on fd (from
 // portal.Actor.OpenPipeWireRemote) and captures the stream targeted by
@@ -565,19 +584,70 @@ func (cap *Capture) Capture(ctx context.Context) (*agent.Frame, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if p := cap.dead.Load(); p != nil {
+		return nil, *p
+	}
+	// hard deadline around the cgo grab. The grab's own timeout (10 s
+	// for the first frame, 400 ms after) is armed on the stream's data
+	// loop — which is exactly what dies when a source goes dead — so a
+	// dead source never times out and the call parks forever. Bound it
+	// here: a healthy grab is far under the bound, a dead one gets
+	// poisoned and every later capture fails fast.
+	hard := hardGrabBound
+	if !cap.gotFrame.Load() {
+		hard = firstGrabBound // first frame: slow negotiation is legal
+	}
+	if !cap.opMu.TryLock() {
+		// the previous grab is still parked in cgo (or a concurrent
+		// caller): never queue behind a possibly-dead grab
+		return nil, errors.New("pipewire: the previous grab never returned (the source appears dead)")
+	}
+	type grabResult struct {
+		f   *agent.Frame
+		err error
+	}
+	ch := make(chan grabResult, 1)
+	go func() {
+		defer cap.opMu.Unlock()
+		f, err := cap.grabOnce()
+		select {
+		case ch <- grabResult{f, err}:
+		default:
+		}
+	}()
+	select {
+	case r := <-ch:
+		if r.err == nil {
+			cap.gotFrame.Store(true)
+		}
+		return r.f, r.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-time.After(hard):
+		reason := errors.New("pipewire: the screen source stopped delivering frames (the grab deadline was missed — the source died mid-stream); restart the screen session or relaunch wingtip")
+		cap.dead.Store(&reason)
+		return nil, reason
+	}
+}
+
+// grabOnce is one bounded grab attempt series — the pre-deadline body
+// of Capture. Runs on a helper goroutine; it may park forever on a
+// dead source, which is why Capture wraps it in a hard deadline.
+func (cap *Capture) grabOnce() (*agent.Frame, error) {
+	if cap.grabHook != nil {
+		return cap.grabHook() // test injection: no cgo involved
+	}
 	// first frame: negotiation can take seconds; after that, a static
 	// screen produces no buffers at all, so fall back to the last frame
 	timeout := 10000
-	if cap.gotFrame {
+	if cap.gotFrame.Load() {
 		timeout = 400
 	}
 	if cap.buf == nil {
 		cap.buf = make([]byte, 1<<20)
 	}
-	cap.opMu.Lock()
-	defer cap.opMu.Unlock()
 	for attempt := 0; attempt < 3; attempt++ {
-		if cap.closed {
+		if cap.closed.Load() {
 			return nil, errors.New("pipewire: stream closed")
 		}
 		var w, h, stride, format C.uint32_t
@@ -586,7 +656,6 @@ func (cap *Capture) Capture(ctx context.Context) (*agent.Frame, error) {
 		switch rc {
 		case 0:
 			cap.w, cap.h, cap.stride, cap.format = int(w), int(h), int(stride), uint32(format)
-			cap.gotFrame = true
 			return cap.frame()
 		case 2: // renegotiated larger: grow and retry
 			need := int(stride) * int(h)
@@ -629,12 +698,17 @@ func (cap *Capture) Size() (int, int) {
 // Close tears the stream and connection down.
 func (cap *Capture) Close() {
 	cap.closeOne.Do(func() {
-		// wait out any in-flight grab before freeing, and mark closed
-		// so a Capture that starts later returns instead of touching
-		// the freed pointer
-		cap.opMu.Lock()
+		// mark closed FIRST so a grab that starts later never touches
+		// the freed pointer, and never block on a parked grab: a dead
+		// source's grab never returns, and an exit that waits for it
+		// would hang the process. When the lock is held the free is
+		// skipped entirely — the stream leaks (the capture is poisoned
+		// anyway) but nothing races pw_capture_free.
+		cap.closed.Store(true)
+		if !cap.opMu.TryLock() {
+			return
+		}
 		defer cap.opMu.Unlock()
-		cap.closed = true
 		C.pw_capture_free(cap.c)
 		cap.c = nil
 	})

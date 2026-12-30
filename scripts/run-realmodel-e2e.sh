@@ -20,7 +20,7 @@
 #   2. the same for a SPOKEN question (real mic → STT → real server)
 #   3. the thinking status shows the elapsed counter — a slow real
 #      turn is legible, not a dead window
-#   4. the status always returns to listening
+#   4. the status always returns to ready
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -115,17 +115,28 @@ export DISPLAY=:99
 for i in $(seq 1 40); do if "$WORK/xdriver" getfocus >/dev/null 2>&1; then break; fi; sleep 0.25; done
 "$WORK/xdriver" getfocus >/dev/null 2>&1 || FAIL "Xvfb never answered"
 
-# ---- pipewire + wireplumber + the video source + the mic loopback
-mkdir -p "$WORK/pw/pipewire.conf.d"
+# ---- pipewire: VIDEO and VOICE on SEPARATE daemons + the mic loopback
+# (the r9 lesson: any stream teardown on a shared daemon can race the
+# videotestsrc adapter's data loop dead — and pw_capture_grab then
+# parks forever, read as "thinking forever". The video daemon hosts
+# ONLY the node, managed by a MONITOR-FREE wireplumber; all audio lives
+# on pipewire-e2e-voice.)
+mkdir -p "$WORK/pw-video/pipewire.conf.d" "$WORK/pw-voice/pipewire.conf.d" "$WORK/wp-video/wireplumber.conf.d"
 PW_SHARE=$(dirname "$(dirname "$PW_BIN")")/share/pipewire
-cp "$PW_SHARE"/*.conf "$WORK/pw/" 2>/dev/null || true
-cat > "$WORK/pw/pipewire.conf.d/10-e2e-src.conf" <<'EOF'
+cp "$PW_SHARE"/*.conf "$WORK/pw-video/" 2>/dev/null || true
+cp "$PW_SHARE"/*.conf "$WORK/pw-voice/" 2>/dev/null || true
+# THE video source. NOTE: pipewire reads pipewire.conf.d exactly ONCE at
+# startup — every conf file must exist BEFORE its daemon starts (writing
+# it afterwards produces a daemon that never creates the node, and the
+# capture then waits forever).
+cat > "$WORK/pw-video/pipewire.conf.d/10-e2e-src.conf" <<'EOF'
 context.spa-libs = { "videotestsrc" = "videotestsrc/libspa-videotestsrc" }
 context.objects = [ { factory = adapter
   args = { factory.name = videotestsrc node.name = "e2e-video-src"
            media.type = "Video" media.category = "Capture" media.role = "Screen" } } ]
 EOF
-cat > "$WORK/pw/pipewire.conf.d/20-e2e-mic.conf" <<'EOF'
+sed -i 's/core.name   = pipewire-0/core.name   = pipewire-e2e-voice/' "$WORK/pw-voice/pipewire.conf"
+cat > "$WORK/pw-voice/pipewire.conf.d/20-e2e-mic.conf" <<'EOF'
 context.modules = [
   { name = libpipewire-module-loopback
     args = {
@@ -146,26 +157,59 @@ context.modules = [
   }
 ]
 EOF
-export PIPEWIRE_CONFIG_DIR="$WORK/pw"
+# the video daemon's session manager: the POLICY ENGINE ONLY (no
+# device-monitor churn anywhere near the video node)
+WP_SHARE=$(dirname "$(dirname "$WP_BIN")")/share/wireplumber
+[ -f "$WP_SHARE/wireplumber.conf" ] || WP_SHARE=/tmp/kwin/ux/usr/share/wireplumber
+cp "$WP_SHARE/wireplumber.conf" "$WORK/wp-video/wireplumber.conf"
+cat > "$WORK/wp-video/wireplumber.conf.d/99-e2e-video.conf" <<'EOF'
+wireplumber.profiles = {
+  e2e-video = {
+    inherits = [ base ]
+    metadata.sm-settings = required
+    metadata.sm-objects = required
+    policy.standard = required
+  }
+}
+EOF
 pkill -x pipewire 2>/dev/null || true
 pkill -x wireplumber 2>/dev/null || true
 sleep 0.5
-rm -f "$XDG_RUNTIME_DIR"/pipewire-0*
-"$PW_BIN" >"$WORK/pw.log" 2>&1 &
-"$WP_BIN" $WP_ARGS >"$WORK/wp.log" 2>&1 &
+rm -f "$XDG_RUNTIME_DIR"/pipewire-0* "$XDG_RUNTIME_DIR"/pipewire-e2e-voice*
+PIPEWIRE_CONFIG_DIR="$WORK/pw-video" "$PW_BIN" >"$WORK/pw.log" 2>&1 &
+# never race the socket binds: a session manager that starts before
+# its daemon's socket exists dies with "Failed to connect to PipeWire"
+# and the daemon then runs with NO session manager — the capture
+# connects but no frame ever flows
+for i in $(seq 1 50); do if [ -S "$XDG_RUNTIME_DIR/pipewire-0" ]; then break; fi; sleep 0.1; done
+[ -S "$XDG_RUNTIME_DIR/pipewire-0" ] || { cat "$WORK/pw.log"; FAIL "video daemon never bound its socket"; }
+# PIPEWIRE_REMOTE points module-loopback (a CLIENT to the default
+# remote) at the voice daemon's OWN socket — otherwise the mic
+# loopback lands on the VIDEO daemon, the exact churn the split exists
+# to prevent
+PIPEWIRE_REMOTE=pipewire-e2e-voice PIPEWIRE_CONFIG_DIR="$WORK/pw-voice" "$PW_BIN" >"$WORK/pw-voice.log" 2>&1 &
+VP_PID=$!
+for i in $(seq 1 50); do if [ -S "$XDG_RUNTIME_DIR/pipewire-e2e-voice" ]; then break; fi; sleep 0.1; done
+[ -S "$XDG_RUNTIME_DIR/pipewire-e2e-voice" ] || { cat "$WORK/pw-voice.log"; FAIL "voice daemon never bound its socket"; }
+PIPEWIRE_REMOTE=pipewire-0 "$WP_BIN" -c "$WORK/wp-video/wireplumber.conf" -p e2e-video >"$WORK/wp-video.log" 2>&1 &
+WPV_PID=$!
+PIPEWIRE_REMOTE=pipewire-e2e-voice "$WP_BIN" $WP_ARGS >"$WORK/wp.log" 2>&1 &
 WP_PID=$!
 sleep 4
+kill -0 "$VP_PID" 2>/dev/null || { cat "$WORK/pw-voice.log"; FAIL "voice pipewire died"; }
+kill -0 "$WPV_PID" 2>/dev/null || { cat "$WORK/wp-video.log"; FAIL "wireplumber (e2e-video profile) died"; }
 kill -0 "$WP_PID" 2>/dev/null || { cat "$WORK/wp.log"; FAIL "wireplumber died"; }
 sleep 2
 NODE=""
 for i in $(seq 1 50); do
-  NODE=$("$PWCLI_BIN" ls Node 2>/dev/null | awk '$1=="id"{id=$2} /e2e-video-src/{print id}' | head -1 | tr -d ',')
-  [ -n "$NODE" ] && break; sleep 0.2
+  NODE=$(PIPEWIRE_REMOTE=pipewire-0 PIPEWIRE_CONFIG_DIR="$WORK/pw-video" "$PWCLI_BIN" ls Node 2>/dev/null | awk '$1=="id"{id=$2} /e2e-video-src/{print id}' | head -1 | tr -d ',')
+  if [ -n "$NODE" ]; then break; fi
+  sleep 0.2
 done
 [ -n "$NODE" ] || FAIL "no video node"
 SINK_ID=""; SRC_ID=""
 for i in $(seq 1 60); do
-  IDS=$(python3 - "$PWDUMP_BIN" <<'PYEOF' 2>/dev/null
+  IDS=$(PIPEWIRE_REMOTE=pipewire-e2e-voice PIPEWIRE_CONFIG_DIR="$WORK/pw-voice" python3 - "$PWDUMP_BIN" <<'PYEOF' 2>/dev/null
 import json, subprocess, sys
 dump = subprocess.run([sys.argv[1]], capture_output=True, text=True).stdout
 for o in json.loads(dump or "[]"):
@@ -184,9 +228,13 @@ PYEOF
   sleep 0.25
 done
 [ -n "$SINK_ID" ] && [ -n "$SRC_ID" ] || FAIL "virtual mic nodes never appeared"
-"$WPCTL_BIN" set-default "$SINK_ID" || FAIL "wpctl set-default sink"
-"$WPCTL_BIN" set-default "$SRC_ID" || FAIL "wpctl set-default source"
-echo "== pipewire up (video node $NODE, virtual mic ready)"
+PIPEWIRE_REMOTE=pipewire-e2e-voice PIPEWIRE_CONFIG_DIR="$WORK/pw-voice" "$WPCTL_BIN" set-default "$SINK_ID" || FAIL "wpctl set-default sink"
+PIPEWIRE_REMOTE=pipewire-e2e-voice PIPEWIRE_CONFIG_DIR="$WORK/pw-voice" "$WPCTL_BIN" set-default "$SRC_ID" || FAIL "wpctl set-default source"
+# wingtip's audio (pw-record mic, piper TTS) lives on the voice daemon;
+# its video capture travels the portal fd to the video daemon
+export PIPEWIRE_REMOTE=pipewire-e2e-voice
+export PIPEWIRE_CONFIG_DIR="$WORK/pw-voice"
+echo "== pipewire up (video node $NODE alone; virtual mic ready on the voice daemon)"
 
 # ---- kwin
 rm -f "$XDG_RUNTIME_DIR/kwin-realmodel"*
@@ -214,7 +262,13 @@ rm -f "$WORK/stub.log"
 STUB_NAME=org.freedesktop.impl.portal.desktop.wingtiptest
 for i in $(seq 1 50); do if gdbus wait --session --timeout 1 "$STUB_NAME" 2>/dev/null; then break; fi; sleep 0.2; done
 gdbus wait --session --timeout 2 "$STUB_NAME" 2>/dev/null || FAIL "stub backend never claimed its name"
-"$PORTAL_CAND" >"$WORK/xdp.log" 2>&1 &
+# PINNED to the VIDEO daemon's config and remote: OpenPipeWireRemote
+# makes the PORTAL create a PipeWire context (needs a reachable
+# client.conf — this stack has no /usr/share/pipewire) on the DEFAULT
+# socket, where the capture stream node lives. Inline env, never an
+# export — the voice env exported for wingtip below must not leak here.
+PIPEWIRE_CONFIG_DIR="$WORK/pw-video" PIPEWIRE_REMOTE=pipewire-0 \
+  "$PORTAL_CAND" >"$WORK/xdp.log" 2>&1 &
 for i in $(seq 1 50); do if gdbus wait --session --timeout 1 org.freedesktop.portal.Desktop 2>/dev/null; then break; fi; sleep 0.2; done
 gdbus wait --session --timeout 2 org.freedesktop.portal.Desktop 2>/dev/null || { cat "$WORK/xdp.log"; FAIL "portal core never came up"; }
 echo "== portal up"
@@ -313,14 +367,14 @@ sleep 0.2
 echo "== typed question sent to the real llama-server"
 wait_terminal "$WORK/transcript.log" "the typed question"
 grep -q "You: can you see my screen" "$WORK/transcript.log" || { cat "$WORK/transcript.log"; FAIL "the typed question never appeared in the chat"; }
-# back to listening: the task loop must have ENDED, not be wedged
+# back to ready: the task loop must have ENDED, not be wedged
 for i in $(seq 1 120); do
-  tail -1 "$WORK/transcript.log" | grep -q "\[status\] listening" && break
+  tail -1 "$WORK/transcript.log" | grep -q "\[status\] ready" && break
   sleep 0.5
 done
-tail -1 "$WORK/transcript.log" | grep -q "\[status\] listening" \
+tail -1 "$WORK/transcript.log" | grep -q "\[status\] ready" \
   || { cat "$WORK/transcript.log"; FAIL "the status never returned to listening after the typed question"; }
-echo "TYPED PASS: terminal state reached — no wedge, back to listening"
+echo "TYPED PASS: terminal state reached — no wedge, back to ready"
 
 # ---- 2. a spoken question (the mic → STT → REAL server chain)
 echo "hello there, can you see my screen" | "$PIPER_DIR/piper" \
@@ -338,12 +392,12 @@ done
 [ -n "$SPOKEN_SEEN" ] || { cat "$WORK/transcript.log"; cat "$WORK/wingtip.log"; FAIL "the spoken question never reached the chat (mic → STT → task)"; }
 wait_terminal "$WORK/transcript.log" "the spoken question"
 for i in $(seq 1 120); do
-  tail -1 "$WORK/transcript.log" | grep -q "\[status\] listening" && break
+  tail -1 "$WORK/transcript.log" | grep -q "\[status\] ready" && break
   sleep 0.5
 done
-tail -1 "$WORK/transcript.log" | grep -q "\[status\] listening" \
+tail -1 "$WORK/transcript.log" | grep -q "\[status\] ready" \
   || { cat "$WORK/transcript.log"; FAIL "the status never returned to listening after the spoken question"; }
-echo "SPOKEN PASS: spoken question through the real server — no wedge, back to listening"
+echo "SPOKEN PASS: spoken question through the real server — no wedge, back to ready"
 
 kill "$WINGTIP_PID" 2>/dev/null || true
 echo

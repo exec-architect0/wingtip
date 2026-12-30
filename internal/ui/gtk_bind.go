@@ -54,7 +54,9 @@ type funcTable struct {
 	gtkCssProviderLoadFromString, gtkStyleContextAddProviderForDisplay,
 	gdkDisplayGetDefault, gtkLabelSetWrap, gtkWindowSetTitlebar,
 	gtkButtonSetLabel, gtkButtonGetLabel,
-	gtkLabelSetMarkup, gtkLabelGetText uintptr
+	gtkLabelSetMarkup, gtkLabelGetText,
+	gtkGestureClickNew, gtkEventControllerKeyNew, gtkWidgetAddController,
+	gtkSetPropPhase uintptr
 }
 
 // loadGTK resolves libgtk-4 and its GObject/GLib companions once. A nil
@@ -179,6 +181,13 @@ func doLoadGTK() error {
 		"gtk_button_get_label": &gtkFn.gtkButtonGetLabel,
 		"gtk_label_set_markup": &gtkFn.gtkLabelSetMarkup,
 		"gtk_label_get_text":   &gtkFn.gtkLabelGetText,
+		// the self-input controllers: clicks and key presses on wingtip's
+		// own window are UI interaction, NOT desktop grabs — the takeover
+		// guard correlates its raw evdev events against these timestamps
+		// (the "clicking the window pauses the agent. why?" report)
+		"gtk_gesture_click_new":        &gtkFn.gtkGestureClickNew,
+		"gtk_event_controller_key_new": &gtkFn.gtkEventControllerKeyNew,
+		"gtk_widget_add_controller":    &gtkFn.gtkWidgetAddController,
 	}
 	for name, slot := range syms {
 		f, err := purego.Dlsym(gtk, name)
@@ -205,6 +214,12 @@ func doLoadGTK() error {
 		"gdk_display_get_default":                    &gtkFn.gdkDisplayGetDefault,
 		"gtk_label_set_wrap":                         &gtkFn.gtkLabelSetWrap,
 		"gtk_window_set_titlebar":                    &gtkFn.gtkWindowSetTitlebar,
+		// gtk_event_controller_set_phase (≤4.17) / set_propagation_phase
+		// (4.18+): needed for the takeover correlation to ever fire (see
+		// build()); optional only because the table must keep loading on
+		// stacks that have neither
+		"gtk_event_controller_set_phase":             &gtkFn.gtkSetPropPhase,
+		"gtk_event_controller_set_propagation_phase": &gtkFn.gtkSetPropPhase,
 	}
 	for name, slot := range opt {
 		if f, err := purego.Dlsym(gtk, name); err == nil {

@@ -98,10 +98,39 @@ for i in $(seq 1 40); do if "$WORK/xdriver" click 1,1 >/dev/null 2>&1; then brea
 "$WORK/xdriver" click 1,1 >/dev/null 2>&1 || FAIL "Xvfb never answered"
 echo "== Xvfb up on :99"
 
-# ---- 2. real pipewire + wireplumber + a real video node
-mkdir -p "$WORK/pw/pipewire.conf.d"
+# ---- 2. real pipewire + a MONITOR-FREE wireplumber + the video node
+# The session manager's linking is what makes frames flow (proven: a
+# bare daemon connects but never delivers a frame) — but wireplumber's
+# DEVICE MONITORS are exactly the churn that kills the adapter node
+# (the upstream SPA teardown assert — r9's "thinking forever" freeze:
+# any stream teardown on the shared daemon races the video node's data
+# loop dead, and pw_capture_grab then parks forever). This suite uses
+# no audio at all, so the harness carries an e2e-video profile with
+# the POLICY ENGINE ONLY: linking without a single device monitor.
+mkdir -p "$WORK/pw/pipewire.conf.d" "$WORK/wp/wireplumber.conf.d"
 PW_SHARE=$(dirname "$(dirname "$PW_BIN")")/share/pipewire
 cp "$PW_SHARE"/*.conf "$WORK/pw/" 2>/dev/null || true
+WP_SHARE=$(dirname "$(dirname "$WP_BIN")")/share/wireplumber
+[ -f "$WP_SHARE/wireplumber.conf" ] || WP_SHARE=/tmp/kwin/ux/usr/share/wireplumber
+cp "$WP_SHARE/wireplumber.conf" "$WORK/wp/wireplumber.conf"
+cat > "$WORK/wp/wireplumber.conf.d/99-e2e-video.conf" <<'EOF'
+# the e2e video profile: the POLICY ENGINE only. policy.standard is
+# what links a portal capture stream to its source node; the hardware.*
+# features are pure device-monitor churn on a daemon hosting a single
+# videotestsrc node.
+wireplumber.profiles = {
+  e2e-video = {
+    inherits = [ base ]
+    metadata.sm-settings = required
+    metadata.sm-objects = required
+    policy.standard = required
+  }
+}
+EOF
+# THE video source. NOTE: pipewire reads pipewire.conf.d exactly ONCE at
+# startup — this file must exist BEFORE the daemon starts (writing it
+# afterwards produces a daemon that never creates the node, and the
+# capture then waits forever).
 cat > "$WORK/pw/pipewire.conf.d/10-e2e-src.conf" <<'EOF'
 context.spa-libs = { "videotestsrc" = "videotestsrc/libspa-videotestsrc" }
 context.objects = [ { factory = adapter
@@ -114,17 +143,24 @@ pkill -x wireplumber 2>/dev/null || true
 sleep 0.5
 rm -f "$XDG_RUNTIME_DIR"/pipewire-0*
 "$PW_BIN" >"$WORK/pw.log" 2>&1 &
-"$WP_BIN" $WP_ARGS >"$WORK/wp.log" 2>&1 &
+# never race the socket bind: a session manager that starts before the
+# daemon's socket exists dies with "Failed to connect to PipeWire" and
+# the daemon then runs with NO session manager — the capture connects
+# but no frame ever flows
+for i in $(seq 1 50); do if [ -S "$XDG_RUNTIME_DIR/pipewire-0" ]; then break; fi; sleep 0.1; done
+[ -S "$XDG_RUNTIME_DIR/pipewire-0" ] || { cat "$WORK/pw.log"; FAIL "pipewire never bound its socket"; }
+"$WP_BIN" -c "$WORK/wp/wireplumber.conf" -p e2e-video >"$WORK/wp.log" 2>&1 &
 WP_PID=$!
-sleep 3
-kill -0 "$WP_PID" 2>/dev/null || { cat "$WORK/wp.log"; FAIL "wireplumber died"; }
+sleep 2
+kill -0 "$WP_PID" 2>/dev/null || { cat "$WORK/wp.log"; FAIL "wireplumber (e2e-video profile) died"; }
 NODE=""
 for i in $(seq 1 50); do
   NODE=$("$PWCLI_BIN" ls Node 2>/dev/null | awk '$1=="id"{id=$2} /e2e-video-src/{print id}' | head -1 | tr -d ',')
-  [ -n "$NODE" ] && break; sleep 0.2
+  if [ -n "$NODE" ]; then break; fi
+  sleep 0.2
 done
 [ -n "$NODE" ] || FAIL "no video node"
-echo "== pipewire up, node $NODE"
+echo "== pipewire up (monitor-free session manager, video node $NODE)"
 
 # ---- 3. real kwin (the tooltip's layer-shell lives there)
 rm -f "$XDG_RUNTIME_DIR/kwin-gui"*

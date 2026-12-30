@@ -56,83 +56,164 @@ func (f *gtkFE) Serve(ctx context.Context, ag *agent.Agent) error {
 }
 
 // feedGUI translates bus events into the conversation and the status
-// header. The formatting lives here so the chat reads as a
-// conversation — the model's speech lines appear as the agent's
-// replies (they once reached only a transient tooltip, which read as
-// the agent answering with silence), and every silent path (retries,
-// protocol errors, the thinking turn itself) now shows something.
+// header. The status line is a STATE MACHINE with its own elapsed
+// clock per state, per the field report's exact spec:
 //
-// The thinking ticker exists because "thinking…" with no elapsed time
-// is indistinguishable from a dead app: a slow local VLM can spend
-// minutes on image prefill, and the user must be able to TELL a live
-// long turn ("thinking… 40s") from a hang ("thinking… 300s") — the
-// field report was "it just shows thinking at the top infinitely".
-func feedGUI(events <-chan bus.Event, g *ui.GTKFrontend) {
-	var turnTicker *time.Ticker
-	var turnStart time.Time
-	stopTicker := func() {
-		if turnTicker != nil {
-			turnTicker.Stop()
-			turnTicker = nil
-		}
+//	ready       waiting for a command (idle)
+//	processing  the request is in flight, no byte back — the server is
+//	            digesting the prompt and the screenshot (PREFILL)
+//	thinking    the first content byte arrived — the model is actually
+//	            generating
+//	waiting     a timer is running (/W screen watch, /P pause)
+//	paused      the takeover guard tripped
+//	stopped     the user stopped the task
+//
+// …each with the exact seconds since it was entered. And ONLY while a
+// job is actually running, "working… <elapsed>" is appended beside the
+// state — the total clock since the job started.
+//
+// Why processing and thinking are separate: on a CPU-only box a big
+// vision prefill can take minutes with ZERO bytes flowing. Before this
+// split that state read "thinking" forever and the user had no way to
+// tell a slow-but-alive prefill from a dead request — the report asked,
+// in caps, WHY IS IT THINKING.
+type guiPhase struct {
+	phase   string
+	phaseAt time.Time
+	job     bool
+	jobAt   time.Time
+}
+
+// fmtDur renders an elapsed time: "7s", "1m 5s", "2m 0s".
+func fmtDur(d time.Duration) string {
+	s := int(d.Seconds())
+	if s < 60 {
+		return fmt.Sprintf("%ds", s)
 	}
-	defer stopTicker()
-	for e := range events {
-		// any of these events means the turn produced something —
-		// "thinking" is over the moment the agent has news
-		switch e.(type) {
-		case bus.Said, bus.Notice, bus.StepDone, bus.TaskDone,
-			bus.TaskFailed, bus.Stopped, bus.Paused, bus.Resumed:
-			stopTicker()
-		}
-		switch v := e.(type) {
-		case bus.TaskStarted:
-			g.UserSaid(v.Objective)
-			g.SetStatus("on it — looking at your screen…")
-		case bus.TurnStarted:
-			stopTicker() // a previous turn's ticker, if any
-			turnStart = time.Now()
-			g.SetStatus("thinking…")
-			turnTicker = time.NewTicker(10 * time.Second)
-			go func(t *time.Ticker) {
-				for range t.C {
-					g.SetStatus(fmt.Sprintf("thinking… %ds", int(time.Since(turnStart).Seconds())))
+	return fmt.Sprintf("%dm %ds", s/60, s%60)
+}
+
+// compose renders the status text: "<state> <elapsed>" plus
+// " · working… <elapsed>" — but the working clock appears ONLY AND
+// ONLY IF a job is running (the warm-up at startup must not read as
+// work; it is preparation).
+func (p *guiPhase) compose() string {
+	s := p.phase + " " + fmtDur(time.Since(p.phaseAt))
+	if p.job {
+		s += " · working… " + fmtDur(time.Since(p.jobAt))
+	}
+	return s
+}
+
+func (p *guiPhase) set(phase string) {
+	p.phase, p.phaseAt = phase, time.Now()
+}
+
+func feedGUI(events <-chan bus.Event, g *ui.GTKFrontend) {
+	p := &guiPhase{phase: "ready", phaseAt: time.Now()}
+	render := func() { g.SetStatus(p.compose()) }
+	// the 1-second clock: every state's elapsed ticks, and a long
+	// prefill ("processing 40s") is visibly ALIVE instead of reading
+	// as a hang. One ticker, always running — status rendering is
+	// cheap, and a state machine that forgets to tick is the bug this
+	// whole redesign exists to kill.
+	ticker := time.NewTicker(1 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case t := <-ticker.C:
+			_ = t
+			// skip identical repeats only for the seconds-less states
+			render()
+		case e, ok := <-events:
+			if !ok {
+				return
+			}
+			dirty := true
+			switch v := e.(type) {
+			case bus.TaskStarted:
+				g.UserSaid(v.Objective)
+				p.job, p.jobAt = true, time.Now()
+				p.set("processing")
+			case bus.TurnStarted:
+				// the pipeline is running: capture+settle then the model
+				// call — ModelPhase refines processing→thinking the
+				// moment the server emits
+				if p.phase != "thinking" && p.phase != "processing" {
+					p.set("processing")
 				}
-			}(turnTicker)
-		case bus.Said:
-			g.Say(v.Text)
-			g.SetStatus("listening")
-		case bus.Notice:
-			g.NoticeLine(v.Text)
-		case bus.UserSteered:
-			// words that steer a running (or paused) task are the
-			// user's words and belong in the conversation — they once
-			// vanished into the task transcript with no signal at all
-			g.UserSaid(v.Text)
-		case bus.StepDone:
-			g.Action(v.Action, v.Executed)
-			g.SetStatus(v.Action)
-		case bus.TaskDone:
-			// the reply itself already scrolled past as Said lines;
-			// this is the completion mark
-			g.Outcome(true, "done")
-			g.SetStatus("listening")
-		case bus.TaskFailed:
-			g.Outcome(false, "failed: "+v.Reason)
-			g.SetStatus("listening")
-		case bus.Stopped:
-			g.Outcome(true, "stopped")
-			g.SetStatus("listening")
-		case bus.Paused:
-			g.NoticeLine("paused — you have control")
-			g.SetStatus("paused")
-			g.SetPaused(true)
-		case bus.Resumed:
-			g.SetStatus("listening")
-			g.SetPaused(false)
+			case bus.ModelPhase:
+				// processing (in flight, no bytes) vs thinking (first
+				// byte arrived) — the report's core demand. "ready"
+				// ends the startup warm-up.
+				switch v.Phase {
+				case "processing", "thinking":
+					p.set(v.Phase)
+				case "ready":
+					// the warm-up finished; never overwrite a live
+					// task's phase with it
+					if !p.job {
+						p.set("ready")
+					}
+				}
+			case bus.Waiting:
+				g.NoticeLine(v.Label)
+				p.set("waiting")
+			case bus.Said:
+				g.Say(v.Text)
+				dirty = false // speech does not change the phase
+			case bus.Notice:
+				g.NoticeLine(v.Text)
+				dirty = false
+			case bus.UserSteered:
+				// words that steer a running (or paused) task are the
+				// user's words and belong in the conversation — they
+				// once vanished into the task transcript silently
+				g.UserSaid(v.Text)
+			case bus.StepDone:
+				g.Action(v.Action, v.Executed)
+				// the next model turn begins immediately; processing
+				// will arrive on its own event. Don't flicker here.
+				dirty = false
+			case bus.TaskDone:
+				// the reply already scrolled past as Said lines; this
+				// is the completion mark
+				g.Outcome(true, "done")
+				p.job = false
+				p.set("ready")
+			case bus.TaskFailed:
+				g.Outcome(false, "failed: "+v.Reason)
+				p.job = false
+				p.set("ready")
+			case bus.Stopped:
+				g.Outcome(true, "stopped")
+				p.job = false
+				p.set("stopped")
+			case bus.Paused:
+				g.NoticeLine("paused — you have control")
+				p.set("paused")
+				g.SetPaused(true)
+			case bus.Resumed:
+				p.set("processing")
+				g.SetPaused(false)
+			default:
+				dirty = false
+			}
+			if dirty {
+				render()
+			}
 		}
 	}
 }
 
 // Label names the GTK front end in the startup log.
 func (f *gtkFE) Label() string { return "gtk chat window" }
+
+// LastSelfInput forwards the window's self-input timestamps to the
+// takeover guard's correlation filter. The wrapper struct does not
+// embed the frontend, and without this method the guard's selfInputOf
+// type assertion silently returned nil — the correlation was NEVER live
+// in the real binary (unit tests passed against the bare frontend), and
+// every click on wingtip's own window paused the agent. This forwarding
+// method is what makes the filter exist at all.
+func (f *gtkFE) LastSelfInput() (time.Time, bool) { return f.g.LastSelfInput() }

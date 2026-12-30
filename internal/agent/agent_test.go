@@ -21,12 +21,13 @@ import (
 // --- fakes --------------------------------------------------------------
 
 type fakeModel struct {
-	mu           sync.Mutex
-	scripts      []string // normal-turn responses, consumed in order
-	requests     []llm.Request
-	blocking     bool // first call blocks until ctx.Done (simulates long inference)
-	failing      bool // all calls error (non-ctx)
-	promptTokens int  // usage reported on every normal turn (0 = none)
+	mu             sync.Mutex
+	scripts        []string // normal-turn responses, consumed in order
+	requests       []llm.Request
+	blocking       bool   // first call blocks until ctx.Done (simulates long inference)
+	failing        bool   // all calls error (non-ctx)
+	promptTokens   int    // usage reported on every normal turn (0 = none)
+	imageSummaries string // the reply to the image-summarization request (type-1 compaction)
 }
 
 func newFakeModel(scripts ...string) *fakeModel {
@@ -47,10 +48,24 @@ func (f *fakeModel) Complete(ctx context.Context, req llm.Request) (llm.Response
 		return llm.Response{}, fmt.Errorf("boom: no model")
 	}
 
+	// the warm-up and the post-swap re-prefill are 1-token cache primes:
+	// same contract as the real mock server — no script consumed
+	if req.MaxTokens == 1 && !req.Reasoning {
+		return llm.Response{}, nil
+	}
+
 	if req.Reasoning {
 		for _, m := range req.Messages {
 			if strings.Contains(m.Text(), "Compress the task history") {
 				return llm.Response{Text: "GOAL: the objective\nDONE: /C 1 1\nSTATE: something on screen\nOPEN: next steps"}, nil
+			}
+		}
+		for _, m := range req.Messages {
+			if strings.Contains(m.Text(), "numbered screenshots") {
+				if f.imageSummaries != "" {
+					return llm.Response{Text: f.imageSummaries}, nil
+				}
+				return llm.Response{Text: "1: the desktop with a red square\n2: the red square clicked, a menu is open"}, nil
 			}
 		}
 		return llm.Response{Text: "Try a different target and verify the result."}, nil
@@ -293,6 +308,7 @@ func countImages(req llm.Request) int {
 
 func TestHappyPath(t *testing.T) {
 	h := newHarness(t,
+		"\"let me look first\" /V\n",
 		"\"opening the app\" /C 500 500\n",
 		"\"typing now\" /I \"hello world\"\n",
 		"\"all done\" /D\n",
@@ -308,33 +324,42 @@ func TestHappyPath(t *testing.T) {
 		t.Fatalf("actor calls: %v", calls)
 	}
 	said, _, intr := h.speak.snap()
-	if len(said) != 2 {
+	if len(said) != 3 { // /V + /C + /I speech lines (/D speaks as completion)
 		t.Fatalf("speech: %v", said)
 	}
 	if len(intr) == 0 || !strings.Contains(intr[0], "all done") {
 		t.Fatalf("completion speech: %v", intr)
 	}
-	if n := countImages(h.model.requestAt(0)); n != 1 {
-		t.Fatalf("first request should carry 1 image, got %d", n)
+	// the FIRST request is text-only (no screenshot until the model
+	// asks), so request 0 carries the objective and zero images…
+	if n := countImages(h.model.requestAt(0)); n != 0 {
+		t.Fatalf("first request must be text-only under the explicit-vision policy, got %d images", n)
 	}
 	if !strings.Contains(requestTexts(h.model.requestAt(0)), "open the app and type hello world") {
 		t.Fatal("objective missing from first request")
 	}
+	// …and the request AFTER the /V turn carries the earned screenshot
+	if n := countImages(h.model.requestAt(1)); n != 1 {
+		t.Fatalf("the turn after /V must carry the earned screenshot, got %d", n)
+	}
 }
 
 func TestUnchangedFrameNotResent(t *testing.T) {
-	h := newHarness(t, "/C 100 100\n", "/S 0 100\n", "/D\n")
+	// /V earns the first screenshot, /C earns the second — but the
+	// screen is static, so the /C turn sees the UNCHANGED marker, not
+	// a re-sent image
+	h := newHarness(t, "/V\n", "/C 100 100\n", "/S 0 100\n", "/D\n")
 	stop := runAgent(t, h)
 	defer stop()
 	h.agent.Submit("scroll test")
 	waitEvent(t, h.events, "task.done")
 
-	req := h.model.requestAt(1)
+	req := h.model.requestAt(2)
 	last := req.Messages[len(req.Messages)-1]
 	if last.Text() != "[screen unchanged]" {
-		t.Fatalf("second turn should send the unchanged marker, got %q", last.Text())
+		t.Fatalf("the post-/C turn should send the unchanged marker, got %q", last.Text())
 	}
-	if n := countImages(req); n != 1 { // only the first turn's image
+	if n := countImages(req); n != 1 { // only the /V turn's image
 		t.Fatalf("unchanged turn must not resend images, found %d total", n)
 	}
 }
@@ -348,13 +373,17 @@ func TestPreClickDiffCancelsStaleClick(t *testing.T) {
 			}
 		}
 	})
-	h := newHarness(t, "/C 500 500\n", "/C 500 500\n", "/D\n")
+	// /V first: the model must have SEEN a frame before a staleness
+	// check is even possible (under the explicit-vision policy a blind
+	// click has no reference frame — and the pre-click guard skips)
+	h := newHarness(t, "/V\n", "/C 500 500\n", "/C 500 500\n", "/D\n")
 	h.cap.set(frameA)
-	h.cap.push(frameA) // turn-1 capture
-	h.cap.push(frameB) // pre-click fresh capture (target changed → cancel)
-	h.cap.push(frameB) // turn-2 capture
-	h.cap.push(frameB) // turn-2 settle
-	h.cap.push(frameB) // turn-2 pre-click fresh capture (matches seen frame)
+	h.cap.push(frameA) // /V capture (the earned screenshot: frameA)
+	h.cap.push(frameA) // turn-2 capture (unchanged vs the /V frame)
+	h.cap.push(frameB) // turn-2 pre-click fresh capture (target changed → cancel)
+	h.cap.push(frameB) // turn-3 capture (frameB is sent: the model sees the change)
+	h.cap.push(frameB) // turn-3 settle
+	h.cap.push(frameB) // turn-3 pre-click fresh capture (matches seen frame)
 	h.cap.set(frameB)
 
 	stop := runAgent(t, h)
@@ -371,7 +400,7 @@ func TestPreClickDiffCancelsStaleClick(t *testing.T) {
 	if clicks != 1 {
 		t.Fatalf("want exactly 1 executed click, got %d (%v)", clicks, h.actor.strings())
 	}
-	if !strings.Contains(requestTexts(h.model.requestAt(1)), "the click was cancelled") {
+	if !strings.Contains(requestTexts(h.model.requestAt(2)), "the click was cancelled") {
 		t.Fatal("stale-click note missing from follow-up request")
 	}
 	_, urg, _ := h.speak.snap()
@@ -455,6 +484,139 @@ func TestCompactionFiresOnce(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("compacted summary missing from post-compaction request: %q", requestTexts(req))
+	}
+}
+
+// TYPE-1 compaction: with the images at or above the cutoff, the agent
+// summarizes every screenshot, swaps each for its one-line summary —
+// NO text is rewritten — and re-prefills the smaller history (a 1-token
+// cache prime) so the next turn starts fast.
+func TestCompactionBySummarizingImages(t *testing.T) {
+	h := newHarness(t, "/V\n", "/C 1 1\n", "/D\n")
+	h.model.imageSummaries = "1: the desktop with a red square"
+	h.agent.deps.ContextWindow = 1500 // threshold 1200; cutoff 1: any image → type 1
+	stop := runAgent(t, h)
+	defer stop()
+	h.agent.Submit("click things")
+	waitEvent(t, h.events, "task.done")
+
+	// 0=turn1 (text-only), 1=turn2 (the /V image), 2=summary, 3=reprefill, 4=turn3
+	sum := h.model.requestAt(2)
+	if !sum.Reasoning {
+		t.Fatalf("the summary request must be free text (no grammar): %+v", sum)
+	}
+	if n := countImages(sum); n != 1 {
+		t.Fatalf("summary request images = %d, want 1 (the one in-context screenshot)", n)
+	}
+	if !strings.Contains(requestTexts(sum), "SCREENSHOT 1") {
+		t.Fatalf("the images must be numbered for the summaries: %q", requestTexts(sum))
+	}
+	re := h.model.requestAt(3)
+	if re.MaxTokens != 1 {
+		t.Fatalf("the re-prefill must be a 1-token cache prime, got max_tokens %d", re.MaxTokens)
+	}
+	if n := countImages(re); n != 0 {
+		t.Fatalf("the re-prefilled transcript must carry no images, got %d", n)
+	}
+	reText := requestTexts(re)
+	if !strings.Contains(reText, "[screenshot 1 summarized: the desktop with a red square]") {
+		t.Fatalf("the swapped-in summary is missing from the re-prefill: %q", reText)
+	}
+	if !strings.Contains(reText, "TASK OBJECTIVE: click things") {
+		t.Fatal("type 1 must keep every word of text — the objective was rewritten")
+	}
+	// the post-compaction turn still runs on the swapped transcript
+	post := h.model.requestAt(4)
+	if n := countImages(post); n > 1 {
+		t.Fatalf("the post-compaction turn must not re-send the old image, got %d", n)
+	}
+	if !strings.Contains(requestTexts(post), "[screenshot 1 summarized:") {
+		t.Fatalf("the swap did not persist into the next turn: %q", requestTexts(post))
+	}
+}
+
+// TYPE-2 compaction: when the in-context images sit BELOW the cutoff,
+// summarizing them would free almost nothing — the full GOAL/DONE/
+// STATE/OPEN pass must run instead.
+func TestCompactionFullWhenImagesFewForWindow(t *testing.T) {
+	h := newHarness(t, "/V\n", "/C 1 1\n", "/D\n")
+	h.agent.deps.ContextWindow = 16384 // cutoff 5: one image is far below it
+	h.model.promptTokens = 15000       // server-side count forces the trigger
+	stop := runAgent(t, h)
+	defer stop()
+	h.agent.Submit("long task")
+	waitEvent(t, h.events, "task.done")
+
+	// 0=turn1, 1=the compaction request — the FULL pass, not the
+	// image summarizer
+	req := h.model.requestAt(1)
+	if !req.Reasoning || !strings.Contains(requestTexts(req), "Compress the task history") {
+		t.Fatalf("few images must trigger the full pass: %q", requestTexts(req))
+	}
+	if strings.Contains(requestTexts(req), "numbered screenshots") {
+		t.Fatal("the image summarizer must not run below the cutoff")
+	}
+	if !strings.Contains(requestTexts(h.model.requestAt(2)), "CONTEXT SUMMARY") {
+		t.Fatalf("compacted summary missing from post-compaction request: %q", requestTexts(h.model.requestAt(2)))
+	}
+}
+
+// A type-1 attempt whose reply cannot be parsed falls back to the full
+// pass — the context must still be compacted that turn.
+func TestCompactionImageSummaryFallsBackToFull(t *testing.T) {
+	h := newHarness(t, "/V\n", "/C 1 1\n", "/D\n")
+	h.model.imageSummaries = "I refuse to number anything"
+	h.agent.deps.ContextWindow = 1500 // cutoff 1 → type 1 attempted
+	stop := runAgent(t, h)
+	defer stop()
+	h.agent.Submit("click things")
+	waitEvent(t, h.events, "task.done")
+
+	var full *llm.Request
+	for i, req := range h.model.snapshot() {
+		if req.Reasoning && strings.Contains(requestTexts(req), "Compress the task history") {
+			full = &h.model.snapshot()[i]
+			break
+		}
+	}
+	if full == nil {
+		t.Fatal("an unusable summary reply must fall back to the full compaction pass")
+	}
+}
+
+func TestImageCutoff(t *testing.T) {
+	// the cutoff answers: how many screenshots must be in context
+	// before their bulk is worth summarizing (30% of the window)?
+	for _, tc := range []struct{ window, want int }{
+		{1500, 1},  // one image is 80% of this window — clearly worth it
+		{8192, 3},  // ceil(2457/1200)
+		{16384, 5}, // ceil(4915/1200)
+		{32768, 9}, // ceil(9830/1200)
+	} {
+		if c := imageCutoff(tc.window); c != tc.want {
+			t.Errorf("imageCutoff(%d) = %d, want %d", tc.window, c, tc.want)
+		}
+	}
+	if c := imageCutoff(0); c < 1<<20 {
+		t.Error("without window info the full pass must be the only choice (cutoff must be unreachable)")
+	}
+}
+
+func TestParseNumberedLines(t *testing.T) {
+	got := parseNumberedLines("1: the desktop\n2) the menu open\n\n3 - the file saved", 3)
+	if len(got) != 3 || got[0] != "the desktop" || got[1] != "the menu open" || got[2] != "the file saved" {
+		t.Fatalf("parseNumberedLines = %q", got)
+	}
+	if parseNumberedLines("1: only one", 2) != nil {
+		t.Error("a missing number must reject the whole reply")
+	}
+	if parseNumberedLines("", 1) != nil {
+		t.Error("an empty reply must be rejected")
+	}
+	// duplicated numbers are tolerated — the first wins, the rest of
+	// the coverage must still be complete
+	if got := parseNumberedLines("1: first\n1: dup\n2: second", 2); got == nil || got[0] != "first" || got[1] != "second" {
+		t.Errorf("duplicates must not break coverage: %q", got)
 	}
 }
 
@@ -848,17 +1010,17 @@ func TestDoneSpeechIsInterrupting(t *testing.T) {
 
 // A reply with speech and no verb is the answer: the task ends at once,
 // with no further screenshots and no task loop.
+// The NEW semantics (the field redesign): bare speech is NOT an
+// implicit /D — it speaks and the loop continues; the answer reaches
+// task.done only when it is packed in quotes WITH /D.
 func TestTextOnlyReplyEndsTheTask(t *testing.T) {
-	h := newHarness(t, "\"the answer is 42\"\n", "/D\n")
+	h := newHarness(t, "\"the answer is 42\"\n", "\"wrapping up\" \"the answer is 42\" /D\n", "/D\n")
 	stop := runAgent(t, h)
 	defer stop()
 	h.agent.Submit("what is the answer")
 	ev := waitEvent(t, h.events, "task.done")
-	if td, ok := ev.(bus.TaskDone); !ok || td.Summary != "the answer is 42" {
+	if td, ok := ev.(bus.TaskDone); !ok || !strings.Contains(td.Summary, "the answer is 42") {
 		t.Fatalf("task.done summary = %+v", ev)
-	}
-	if n := len(h.cap.snapshotCalls()); n > 1 {
-		t.Fatalf("a text answer must not loop over screenshots, captures = %d", n)
 	}
 	if calls := h.actor.strings(); len(calls) != 0 {
 		t.Fatalf("a text answer must act on nothing, got %v", calls)
@@ -1126,4 +1288,196 @@ func TestLenientNeverExecutesGarbage(t *testing.T) {
 			t.Fatalf("request %d lacks the protocol error note: %q", i+1, txt)
 		}
 	}
+}
+
+// TestWarmupPrefetchesBeforeAnyTask pins the startup fix: the system
+// prompt + one screenshot fire at the server BEFORE any user task —
+// with max_tokens 1 (cache-warming, no generation) and no objective.
+// The field report named the root cause exactly: wingtip "waits for
+// the user to say something" before sending anything, so the first
+// task silently paid the whole cold cost.
+func TestWarmupPrefetchesBeforeAnyTask(t *testing.T) {
+	h := newHarness(t, "/D\n")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = h.agent.Run(ctx) }()
+	h.agent.Warmup(ctx)
+	deadline := time.After(10 * time.Second)
+	for len(h.model.snapshot()) == 0 {
+		select {
+		case <-deadline:
+			t.Fatal("the warm-up never reached the model")
+		default:
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	req := h.model.snapshot()[0]
+	if req.MaxTokens != 1 {
+		t.Errorf("warm-up max_tokens = %d, want 1 (warm the cache, generate nothing)", req.MaxTokens)
+	}
+	if n := countImages(req); n != 0 {
+		t.Errorf("warm-up images = %d, want 0 — under the explicit-vision policy no screenshot is sent until the model asks (the report: why pass the image into a text turn?)", n)
+	}
+	if strings.Contains(requestTexts(req), "TASK OBJECTIVE") {
+		t.Error("the warm-up must not carry a task objective — no task exists yet")
+	}
+	if !strings.Contains(requestTexts(req), "SYSTEM PROMPT") {
+		t.Error("the warm-up must carry the system prompt")
+	}
+}
+
+// TestFirstTurnIsTextOnly pins the core of the explicit-vision
+// redesign: the first request carries the objective and NO screenshot
+// — the model has not asked to look yet. Eyes are earned with /V or a
+// UI verb, never defaulted.
+func TestFirstTurnIsTextOnly(t *testing.T) {
+	h := newHarness(t, "/V\n", "/D\n")
+	stop := runAgent(t, h)
+	defer stop()
+	h.agent.Submit("open the settings")
+	waitRequestWith(t, h, "TASK OBJECTIVE: open the settings")
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		for _, r := range h.model.snapshot() {
+			if strings.Contains(requestTexts(r), "TASK OBJECTIVE: open the settings") {
+				if n := countImages(r); n != 0 {
+					t.Errorf("first request images = %d, want 0 — the first turn is text-only until the model asks to look", n)
+				}
+				return
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("the first request never appeared")
+}
+
+// TestVerbvPushesScreenshot pins the earning rule: after a /V turn the
+// next request carries exactly one screenshot.
+func TestVerbvPushesScreenshot(t *testing.T) {
+	h := newHarness(t, "\"looking at the screen\" /V\n", "\"enough, done\" /D\n")
+	stop := runAgent(t, h)
+	defer stop()
+	h.agent.Submit("look around")
+	waitEvent(t, h.events, "task.step") // the /V dispatched
+	// the request AFTER the /V turn must carry the image
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		for _, r := range h.model.snapshot() {
+			if strings.Contains(requestTexts(r), "one-shot look") && countImages(r) == 1 {
+				return
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("no request after /V carried a screenshot")
+}
+
+// TestSpeechOnlyDoesNotEndTask pins the protocol change: bare quoted
+// speech (no verb) just SPEAKS — the loop continues and only speech
+// packed with /D finishes the task.
+func TestSpeechOnlyDoesNotEndTask(t *testing.T) {
+	h := newHarness(t, "\"just talking here\"\n", "\"now wrapping up\" /D\n")
+	stop := runAgent(t, h)
+	defer stop()
+	h.agent.Submit("say hi")
+	waitEvent(t, h.events, "task.said")
+	// the loop CONTINUED past the speech-only turn: a second model
+	// request happened (the old code ENDED the task on bare speech —
+	// with it, this count would stall at 1 forever)
+	waitForRequests(t, h, 2)
+	// and the /D reply then finishes the task
+	waitEvent(t, h.events, "task.done")
+}
+
+// TestTimerImagePolicy pins the timer rule: a RUN of timers carries a
+// fresh screenshot only when the turn before the run started was a UI
+// verb or /V; a run that follows speech (or nothing) gets none.
+func TestTimerImagePolicy(t *testing.T) {
+	// a UI verb before the timer -> the timer turn sees the screen
+	h := newHarness(t, "\"clicking first\" /C 250 250\n", "\"waiting now\" /P 1\n", "\"done\" /D\n")
+	stop := runAgent(t, h)
+	defer stop()
+	h.agent.Submit("click then wait")
+	waitRequestWith(t, h, "waiting now")
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		for _, r := range h.model.snapshot() {
+			if strings.Contains(requestTexts(r), "waiting now") && countImages(r) == 1 {
+				goto afterUI
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("the timer run after a UI verb never received a screenshot")
+afterUI:
+	stop()
+
+	// speech before the timer -> NO screenshot for the run
+	h2 := newHarness(t, "\"just talking\"\n", "\"waiting now\" /P 1\n", "\"done\" /D\n")
+	stop2 := runAgent(t, h2)
+	defer stop2()
+	h2.agent.Submit("talk then wait")
+	waitRequestWith(t, h2, "waiting now")
+	for _, r := range h2.model.snapshot() {
+		if strings.Contains(requestTexts(r), "waiting now") && countImages(r) != 0 {
+			t.Fatal("a timer run that followed speech received a screenshot — the run earns eyes only after UI//V")
+		}
+	}
+	waitEvent(t, h2.events, "task.done")
+}
+
+// TestTimerPublishesWaiting pins the timer state: /P (and /W) publish
+// task.waiting — a running timer is its own visible state, not a model
+// phase.
+func TestTimerPublishesWaiting(t *testing.T) {
+	h := newHarness(t, "/P 2\n", "/D\n")
+	stop := runAgent(t, h)
+	defer stop()
+	h.agent.Submit("wait a bit then finish")
+	waitEvent(t, h.events, "task.waiting")
+	waitEvent(t, h.events, "task.done")
+}
+
+// TestModelPhasesPublished pins the phase split: processing before the
+// request is in flight, thinking on the first byte — the two states the
+// field report demanded be told apart.
+func TestModelPhasesPublished(t *testing.T) {
+	h := newHarness(t, "/D\n")
+	stop := runAgent(t, h)
+	defer stop()
+	h.agent.Submit("do the thing")
+	ev := waitEvent(t, h.events, "model.phase")
+	if v, ok := ev.(bus.ModelPhase); !ok || v.Phase != "processing" {
+		t.Fatalf("first model phase = %#v, want processing", ev)
+	}
+	waitEvent(t, h.events, "task.done")
+}
+
+// TestHoldIsBounded pins the anti-hang rule: a stage-1 barge-in hold
+// that never releases (a stalled mic stream) must NOT block a dispatch
+// forever — after holdMax the turn proceeds. The unbounded hold was
+// the mechanism behind a stuck "thinking" agent that did nothing.
+func TestHoldIsBounded(t *testing.T) {
+	h := newHarness(t, "/C 100 100\n", "/D\n")
+	stop := runAgent(t, h)
+	defer stop()
+	h.agent.Submit("click something")
+	// hold and NEVER release it
+	h.agent.Hold()
+	start := time.Now()
+	// the dispatch of the /C must complete within holdMax + margin even
+	// though nothing releases the hold
+	deadline := time.Now().Add(holdMax + 5*time.Second)
+	for time.Now().Before(deadline) {
+		if len(h.actor.strings()) > 0 {
+			took := time.Since(start)
+			if took < 2*time.Second {
+				t.Fatalf("the dispatch ran after %v — it must wait out the hold first (testing for the hold semantics)", took)
+			}
+			t.Logf("dispatch proceeded after %v with the hold never released (bounded)", took)
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("the dispatch stayed blocked %v past the hold with no release — an unbounded hold hangs the agent", holdMax)
 }

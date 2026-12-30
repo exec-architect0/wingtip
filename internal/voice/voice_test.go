@@ -611,3 +611,53 @@ func TestDetectPlayerFallback(t *testing.T) {
 		t.Fatal("player detection must return a fallback")
 	}
 }
+
+// TestBargeInDefaultHangoverSegmentsSentences pins the DEFAULT
+// segmentation: a ~500 ms mid-sentence pause (people pause 300–600 ms
+// between words and phrases) must NOT close the utterance — the 300 ms
+// default once shredded every sentence into fragments, each fragment
+// interrupting the model mid-turn ("thrown a short phrase, then
+// interrupted, then another short phrase"). Only a real sentence pause
+// (~800 ms) closes it.
+func TestBargeInDefaultHangoverSegmentsSentences(t *testing.T) {
+	stt := &fakeSTT{text: "please click the green square over there"}
+	confirms := make(chan string, 4)
+	b := NewBargeIn(stt, func(text string) { confirms <- text })
+	b.MinSpeechFrames = 5
+	ctx := context.Background()
+
+	// "please click the …" — six voiced frames
+	for i := 0; i < 6; i++ {
+		b.Feed(ctx, mkFrame(5000))
+	}
+	// …a 500 ms mid-sentence pause: 16 frames at ~30 ms must NOT close
+	for i := 0; i < 16; i++ {
+		if !b.Feed(ctx, silence()) {
+			t.Fatal("a 500ms mid-sentence pause closed the utterance — the default hangover is too short")
+		}
+	}
+	// "…green square over there" — the rest of the sentence
+	for i := 0; i < 6; i++ {
+		b.Feed(ctx, mkFrame(5000))
+	}
+	select {
+	case <-confirms:
+		t.Fatal("the utterance closed early — the sentence was split")
+	default:
+	}
+	// a real sentence pause (~840 ms: 28 frames) closes it
+	for i := 0; i < 28; i++ {
+		b.Feed(ctx, silence())
+	}
+	select {
+	case txt := <-confirms:
+		if txt != "please click the green square over there" {
+			t.Fatalf("confirmed %q", txt)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the sentence pause never closed the utterance")
+	}
+	if len(stt.got) != 1 {
+		t.Fatalf("got %d utterances, want exactly 1 — the sentence must arrive as ONE piece", len(stt.got))
+	}
+}

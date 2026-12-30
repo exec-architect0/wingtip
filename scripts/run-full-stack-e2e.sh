@@ -21,10 +21,12 @@
 # scripts/run-full-stack-e2e.sh compact  — the AUTO-COMPACTION run:
 # phase B runs with a small context_window (1500 tokens; each
 # screenshot estimates ~1200) so the agent's context really fills up
-# mid-task. The compaction pass must fire (a free-text summarize
-# request to the model), the four-label summary must replace the
-# history, and the task must run to completion on the compacted
-# transcript — asserted from the agent's log, the model's request
+# mid-task. With one screenshot claiming 80% of that window the image
+# cutoff routes this to the TYPE-1 pass: a free-text request
+# summarizing every in-context screenshot, the summaries swapped in
+# for the images (no text rewritten), the smaller history re-prefilled,
+# and the task must run to completion on the swapped history —
+# asserted from the agent's log, the model's request
 # log, and the terminal transcript.
 #
 # scripts/run-full-stack-e2e.sh voice  — the VOICE end-to-end run:
@@ -115,16 +117,26 @@ PKG_CONFIG_PATH="$PKGDIR" CGO_CFLAGS="$CGO_INCS" CGO_LDFLAGS="$CGO_LIBDIR" \
 "$GO" build -o "$WORK/stub-backend" ./internal/portal/testdata/stub-backend/ || FAIL "stub build"
 "$GO" build -o "$WORK/mock-model" ./internal/llm/llmtest/testdata/mock-model/ || FAIL "mock build"
 
-# ---- 1. real pipewire daemon with a real video source node.
-# The STOCK daemon config verbatim (proven to run in this environment)
-# plus a pipewire.conf.d drop-in adding the video source node — pipewire
-# merges drop-in sections, so nothing else about the daemon changes.
-mkdir -p "$WORK/pw/pipewire.conf.d"
+# ---- 1. real pipewire daemons: VIDEO and VOICE on SEPARATE daemons.
+# The videotestsrc adapter node dies on an upstream SPA teardown assert
+# whenever ANY consumer on its daemon is torn down mid-stream (r9's
+# "thinking forever" freeze: a finished piper TTS utterance, device-
+# monitor churn, a killed wingtip) — so the video daemon hosts ONLY the
+# adapter node, managed by a MONITOR-FREE wireplumber (linking needs
+# the policy engine; the hardware monitors are pure churn), while the
+# mic loopback, full wireplumber, piper and pw-record live on the
+# pipewire-e2e-voice daemon where teardowns cannot touch the video
+# source. The stock daemon config verbatim (proven in this environment)
+# plus pipewire.conf.d drop-ins — written BEFORE each daemon starts
+# (pipewire reads pipewire.conf.d exactly once).
+mkdir -p "$WORK/pw-video/pipewire.conf.d" "$WORK/pw-voice/pipewire.conf.d" "$WORK/wp-video/wireplumber.conf.d"
 PW_SHARE=${PW_SHARE:-$(dirname "$(dirname "$PW_BIN")")/share/pipewire}
 [ -d "$PW_SHARE" ] || PW_SHARE=/tmp/kwin/ux/usr/share/pipewire
-cp "$PW_SHARE"/*.conf "$WORK/pw/" 2>/dev/null || true
-cp -r "$PW_SHARE"/filter-chain "$WORK/pw/" 2>/dev/null || true
-cat > "$WORK/pw/pipewire.conf.d/10-e2e-src.conf" <<'EOF'
+cp "$PW_SHARE"/*.conf "$WORK/pw-video/" 2>/dev/null || true
+cp -r "$PW_SHARE"/filter-chain "$WORK/pw-video/" 2>/dev/null || true
+cp "$PW_SHARE"/*.conf "$WORK/pw-voice/" 2>/dev/null || true
+cp -r "$PW_SHARE"/filter-chain "$WORK/pw-voice/" 2>/dev/null || true
+cat > "$WORK/pw-video/pipewire.conf.d/10-e2e-src.conf" <<'EOF'
 context.spa-libs = {
   "videotestsrc" = "videotestsrc/libspa-videotestsrc"
 }
@@ -140,7 +152,24 @@ context.objects = [
   }
 ]
 EOF
-export PIPEWIRE_CONFIG_DIR="$WORK/pw"
+# the voice daemon: its own core.name/socket so no audio data loop is
+# ever shared with the video node
+sed -i 's/core.name   = pipewire-0/core.name   = pipewire-e2e-voice/' "$WORK/pw-voice/pipewire.conf"
+# the video daemon's session manager: the POLICY ENGINE ONLY (the
+# harness-carried e2e-video profile — no device monitors at all)
+WP_SHARE=$(dirname "$(dirname "$(command -v wireplumber || echo /tmp/kwin/ux/usr/bin/wireplumber)")")/share/wireplumber
+[ -f "$WP_SHARE/wireplumber.conf" ] || WP_SHARE=/tmp/kwin/ux/usr/share/wireplumber
+cp "$WP_SHARE/wireplumber.conf" "$WORK/wp-video/wireplumber.conf"
+cat > "$WORK/wp-video/wireplumber.conf.d/99-e2e-video.conf" <<'EOF'
+wireplumber.profiles = {
+  e2e-video = {
+    inherits = [ base ]
+    metadata.sm-settings = required
+    metadata.sm-objects = required
+    policy.standard = required
+  }
+}
+EOF
 
 # ---- voice mode: the virtual microphone + the real voice engines
 # The null-audio-sink is a REAL pipewire graph object: whatever plays
@@ -185,7 +214,7 @@ exec "$REAL_PW_REC" "\$@"
 EOF
   chmod +x "$SHIM_DIR/pw-play" "$SHIM_DIR/pw-record"
   export PATH="$SHIM_DIR:$STT_BIN_DIR:$PIPER_DIR:$PATH"
-  cat > "$WORK/pw/pipewire.conf.d/20-e2e-mic.conf" <<'EOF'
+  cat > "$WORK/pw-voice/pipewire.conf.d/20-e2e-mic.conf" <<'EOF'
 # the virtual microphone, the sanctioned pipewire pattern: the loopback
 # module turns a virtual SINK into a virtual SOURCE. The harness plays
 # speech into the sink; wingtip's pw-record captures the source.
@@ -217,43 +246,56 @@ pkill -x pipewire 2>/dev/null || true
 pkill -x wireplumber 2>/dev/null || true
 pkill -f '/xdg-desktop-portal$' 2>/dev/null || true
 sleep 0.5
-rm -f "$XDG_RUNTIME_DIR"/pipewire-0*
-"$PW_BIN" >"$WORK/pw.log" 2>&1 &
+rm -f "$XDG_RUNTIME_DIR"/pipewire-0* "$XDG_RUNTIME_DIR"/pipewire-e2e-voice*
+# the VIDEO daemon: the default socket, hosting ONLY the adapter node
+PIPEWIRE_CONFIG_DIR="$WORK/pw-video" "$PW_BIN" >"$WORK/pw.log" 2>&1 &
 for i in $(seq 1 50); do if [ -S "$XDG_RUNTIME_DIR/pipewire-0" ]; then break; fi; sleep 0.2; done
-[ -S "$XDG_RUNTIME_DIR/pipewire-0" ] || { cat "$WORK/pw.log"; FAIL "pipewire daemon never came up"; }
-# the SESSION MANAGER: on a real desktop wireplumber is what links a
+[ -S "$XDG_RUNTIME_DIR/pipewire-0" ] || { cat "$WORK/pw.log"; FAIL "pipewire video daemon never came up"; }
+# the VOICE daemon: its own socket; absent in non-voice modes, when no
+# conf drop-in exists — start it anyway (an idle daemon is harmless and
+# keeps the phases uniform). PIPEWIRE_REMOTE points module-loopback
+# (which connects as a CLIENT to the default remote) at the daemon's
+# OWN socket — otherwise the mic loopback lands on the VIDEO daemon,
+# the exact churn the split exists to prevent.
+PIPEWIRE_REMOTE=pipewire-e2e-voice PIPEWIRE_CONFIG_DIR="$WORK/pw-voice" "$PW_BIN" >"$WORK/pw-voice.log" 2>&1 &
+for i in $(seq 1 50); do if [ -S "$XDG_RUNTIME_DIR/pipewire-e2e-voice" ]; then break; fi; sleep 0.1; done
+[ -S "$XDG_RUNTIME_DIR/pipewire-e2e-voice" ] || { cat "$WORK/pw-voice.log"; FAIL "voice daemon never bound its socket"; }
+# the session managers: on a real desktop wireplumber is what links a
 # portal capture stream to its source node — without it the link is
-# never created and no frames ever flow. Same software here.
+# never created and no frames ever flow (proven by the bare-daemon
+# experiment). The VIDEO daemon gets the MONITOR-FREE e2e-video profile;
+# the VOICE daemon gets the full session manager for the audio graph.
 WP_BIN=${WP_BIN:-$(command -v wireplumber || echo /tmp/kwin/ux/usr/bin/wireplumber)}
-WP_ARGS=""
 if [ -d /tmp/kwin/ux ]; then
   export WIREPLUMBER_MODULE_DIR=/tmp/kwin/ux/usr/lib/x86_64-linux-gnu/wireplumber-0.5
   export WIREPLUMBER_DATA_DIR=/tmp/kwin/ux/usr/share/wireplumber
-  # the extracted binary's built-in conf/script paths point at /usr/share,
-  # which does not exist here — without the explicit -c (and DATA_DIR)
-  # wireplumber dies instantly and the audio graph never gets its links.
-  # (Video capture survives without a session manager — the node-id
-  # target links directly — but audio stream linking needs one.)
-  WP_ARGS="-c /tmp/kwin/ux/usr/share/wireplumber/wireplumber.conf"
 fi
-"$WP_BIN" $WP_ARGS >"$WORK/wp.log" 2>&1 &
-WP_PID=$!
+PIPEWIRE_REMOTE=pipewire-0 "$WP_BIN" -c "$WORK/wp-video/wireplumber.conf" -p e2e-video >"$WORK/wp-video.log" 2>&1 &
+WP_VIDEO_PID=$!
+if [ "$MODE" = voice ]; then
+  PIPEWIRE_REMOTE=pipewire-e2e-voice "$WP_BIN" -c "$WP_SHARE/wireplumber.conf" >"$WORK/wp.log" 2>&1 &
+  WP_PID=$!
+fi
 sleep 4
 # wireplumber exits instantly on config/module errors — a dead session
 # manager must fail the run, not silently degrade it
-if ! kill -0 "$WP_PID" 2>/dev/null; then
+if ! kill -0 "$WP_VIDEO_PID" 2>/dev/null; then
+  cat "$WORK/wp-video.log"
+  FAIL "wireplumber (e2e-video profile) died at startup"
+fi
+if [ "$MODE" = voice ] && ! kill -0 "$WP_PID" 2>/dev/null; then
   cat "$WORK/wp.log"
-  FAIL "wireplumber (session manager) died at startup"
+  FAIL "wireplumber (voice daemon session manager) died at startup"
 fi
 sleep 2
 NODE=""
 for i in $(seq 1 50); do
-  NODE=$("$PWCLI_BIN" ls Node 2>/dev/null | awk '$1=="id"{id=$2} /e2e-video-src/{print id}' | head -1 | tr -d ',')
+  NODE=$(PIPEWIRE_REMOTE=pipewire-0 PIPEWIRE_CONFIG_DIR="$WORK/pw-video" "$PWCLI_BIN" ls Node 2>/dev/null | awk '$1=="id"{id=$2} /e2e-video-src/{print id}' | head -1 | tr -d ',')
   if [ -n "$NODE" ]; then break; fi
   sleep 0.2
 done
 [ -n "$NODE" ] || { echo "PWCLI sees:"; "$PWCLI_BIN" ls Node 2>&1 | head; echo "processes:"; ps aux | grep pipewire | grep -v grep; echo "runtime dir: $XDG_RUNTIME_DIR"; ls -la "$XDG_RUNTIME_DIR" | head; FAIL "no e2e-video-src node in the real daemon"; }
-echo "== pipewire: real daemon up, video node id $NODE"
+echo "== pipewire: video daemon up (node $NODE, monitor-free SM), voice daemon up"
 
 # voice mode: the loopback's source must be the default source (wingtip's
 # pw-record captures the default) and its sink the default target
@@ -267,7 +309,7 @@ if [ "$MODE" = voice ]; then
   for i in $(seq 1 60); do
     # resolve node ids by node.name (wpctl status shows only display
     # descriptions, which drift)
-    IDS=$(python3 - "$PWDUMP" <<'PYEOF' 2>/dev/null
+    IDS=$(PIPEWIRE_REMOTE=pipewire-e2e-voice PIPEWIRE_CONFIG_DIR="$WORK/pw-voice" python3 - "$PWDUMP" <<'PYEOF' 2>/dev/null
 import json, subprocess, sys
 dump = subprocess.run([sys.argv[1]], capture_output=True, text=True).stdout
 for o in json.loads(dump or "[]"):
@@ -287,8 +329,8 @@ PYEOF
   done
   [ -n "$SINK_ID" ] && [ -n "$SRC_ID" ] \
     || { "$WPCTL" status 2>&1 || true; FAIL "virtual mic nodes (e2e-mic / e2e-mic-source) never appeared in the real graph"; }
-  "$WPCTL" set-default "$SINK_ID" || FAIL "wpctl set-default sink"
-  "$WPCTL" set-default "$SRC_ID" || FAIL "wpctl set-default source"
+  PIPEWIRE_REMOTE=pipewire-e2e-voice PIPEWIRE_CONFIG_DIR="$WORK/pw-voice" "$WPCTL" set-default "$SINK_ID" || FAIL "wpctl set-default sink"
+  PIPEWIRE_REMOTE=pipewire-e2e-voice PIPEWIRE_CONFIG_DIR="$WORK/pw-voice" "$WPCTL" set-default "$SRC_ID" || FAIL "wpctl set-default source"
   echo "== voice: virtual speaker+mic up (sink $SINK_ID, source $SRC_ID)"
 fi
 
@@ -321,7 +363,13 @@ for i in $(seq 1 50); do if gdbus wait --session --timeout 1 "$STUB_NAME" 2>/dev
 gdbus wait --session --timeout 2 "$STUB_NAME" 2>/dev/null || FAIL "stub backend never claimed its name"
 # no bus activation: only the harness starts a portal
 sudo rm -f /usr/share/dbus-1/services/org.freedesktop.portal.Desktop.service 2>/dev/null || rm -f /usr/share/dbus-1/services/org.freedesktop.portal.Desktop.service 2>/dev/null || true
-"$PORTAL_BIN" >"$WORK/xdp.log" 2>&1 &
+# PINNED to the VIDEO daemon's config and remote: OpenPipeWireRemote
+# makes the PORTAL create a PipeWire context (needs a reachable
+# client.conf — this stack has no /usr/share/pipewire) on the DEFAULT
+# socket, where the capture stream node lives. Inline env, never an
+# export — the voice-mode wingtip export below must not leak here.
+PIPEWIRE_CONFIG_DIR="$WORK/pw-video" PIPEWIRE_REMOTE=pipewire-0 \
+  "$PORTAL_BIN" >"$WORK/xdp.log" 2>&1 &
 PORTAL_PID=$!
 for i in $(seq 1 50); do if gdbus wait --session --timeout 1 org.freedesktop.portal.Desktop 2>/dev/null; then break; fi; sleep 0.2; done
 gdbus wait --session --timeout 2 org.freedesktop.portal.Desktop 2>/dev/null || { cat "$WORK/xdp.log"; FAIL "portal core never came up"; }
@@ -347,6 +395,10 @@ export WAYLAND_DISPLAY=kwin-e2e
 
 # ---- Phase A: library-level assertions on the live stack
 echo "== PHASE A: library assertions (real frames, overlay, input wire)"
+# the phase-A library tests open their own PipeWire CLIENT against the
+# video daemon's default socket — a client context needs client.conf,
+# which only exists in the harness's config dir on this extracted stack
+export PIPEWIRE_CONFIG_DIR="$WORK/pw-video"
 WINGTIP_TEST_FULL_E2E=1 WINGTIP_STUB_NODE_ID="$NODE" WINGTIP_STUB_LOG="$WORK/stub.log" \
   PKG_CONFIG_PATH="$PKGDIR" CGO_CFLAGS="$CGO_INCS" CGO_LDFLAGS="$CGO_LIBDIR" \
   CGO_CFLAGS_ALLOW=".*" CGO_LDFLAGS_ALLOW=".*" \
@@ -383,6 +435,12 @@ EOF
 fi
 export HOME="$WORK/home"
 export XDG_CONFIG_HOME="$WORK/home/.config"
+# wingtip's AUDIO (pw-record mic, piper TTS) lives on the voice daemon;
+# its VIDEO capture travels the portal fd to the video daemon. Both env
+# vars: the remote picks the daemon, the config dir supplies client.conf
+# (the extracted stack has no /usr/share/pipewire).
+export PIPEWIRE_REMOTE=pipewire-e2e-voice
+export PIPEWIRE_CONFIG_DIR="$WORK/pw-voice"
 # fresh stub log for phase B: restart the backend (the portal re-resolves
 # it by name; the old instance dies with the portal's proxy)
 pkill -x stub-backend 2>/dev/null || true
@@ -483,25 +541,29 @@ PYEOF
   [ "$N_TASKS" -le "$N_MIC" ] || FAIL "$N_TASKS tasks from $N_MIC spoken utterances (AEC/barge-in self-hear)"
   echo "FULL-STACK VOICE E2E: PASSED — spoken task → real STT → agent → real stack → spoken replies, no self-interrupt"
 elif [ "$MODE" = compact ]; then
-  # 1. the auto-compaction pass fired for real (the agent logs it)
-  grep -q "compacted transcript" "$WORK/wingtip.err" \
+  # 1. the auto-compaction pass fired for real (the agent logs it).
+  #    On a 1500-token window ONE screenshot is 80% of the context, so
+  #    the cutoff rule routes this to TYPE 1: summarize the images,
+  #    swap the summaries in, re-prefill.
+  grep -q "image compaction:" "$WORK/wingtip.err" \
     || FAIL "compaction never fired (context_window=1500, threshold 1200 tokens)"
-  # 2. the compaction request really went to the model (free text, no
-  #    grammar), and the compacted history really served later turns
+  # 2. the image-summarization request really went to the model (free
+  #    text, no grammar, images attached and numbered), and the swapped
+  #    history really served later turns
   python3 - "$WORK/mock-requests.log" <<'PYEOF' \
-    || FAIL "the compaction pass never reached the model / never replaced the history"
+    || FAIL "the image-summarization pass never reached the model / the swap never served the history"
 import json, sys
 reqs = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
 texts = [m.get("text", "") for r in reqs for m in r]
-saw_compress = any("Compress the task history" in t for t in texts)
-saw_summary = any("[CONTEXT SUMMARY]" in t for t in texts)
-sys.exit(0 if (saw_compress and saw_summary) else 1)
+saw_summarize = any("numbered screenshots" in t for t in texts)
+saw_swapped = any("[screenshot 1 summarized:" in t for t in texts)
+sys.exit(0 if (saw_summarize and saw_swapped) else 1)
 PYEOF
-  # 3. the task ran to completion ON the compacted transcript
+  # 3. the task ran to completion ON the swapped transcript
   grep -q "· /C 250 250" "$WORK/transcript.out" || FAIL "the /C action never executed"
   grep -q '· /I "hello e2e"' "$WORK/transcript.out" || FAIL "the /I typing action never executed after compaction"
   grep -q "✓ done" "$WORK/transcript.out" || FAIL "the task never completed on the compacted history"
-  echo "FULL-STACK COMPACT E2E: PASSED — context filled → compaction fired → summary served the rest of the task → completion"
+  echo "FULL-STACK COMPACT E2E: PASSED — context filled → images summarized and swapped in → re-prefill → completion"
 else
   grep -q "full stack" "$WORK/transcript.out" || FAIL "task never produced output"
   grep -q '· /I "hello e2e"' "$WORK/transcript.out" || FAIL "the /I typing action never executed"

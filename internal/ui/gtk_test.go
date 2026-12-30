@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/exec-architect0/wingtip/internal/x11"
 )
 
 // TestGTKSmoke builds the real chat window under a real GTK4 stack and
@@ -52,7 +54,7 @@ func TestGTKSmoke(t *testing.T) {
 	g.Action("/C 250 250", true)
 	g.NoticeLine("model failed (timeout) — retrying 1/3")
 	g.Outcome(true, "done")
-	g.SetStatus("listening")
+	g.SetStatus("ready")
 	// give the 50 ms poller wall-clock time to fire, then pump
 	time.Sleep(150 * time.Millisecond)
 	for i := 0; i < 6; i++ {
@@ -69,7 +71,7 @@ func TestGTKSmoke(t *testing.T) {
 		"· /C 250 250",
 		"· model failed (timeout) — retrying 1/3",
 		"✓ done",
-		"[status] listening",
+		"[status] ready",
 	} {
 		if !strings.Contains(string(got), want) {
 			t.Errorf("conversation missing %q; got:\n%s", want, got)
@@ -101,8 +103,8 @@ func TestGTKSmoke(t *testing.T) {
 
 	// the status header renders its state dot as Pango markup; get_text
 	// strips the markup, so assert on the visible words
-	if got := goString(call(gtkFn.gtkLabelGetText, g.statusLbl)); !strings.Contains(got, "listening") {
-		t.Errorf("status label = %q, want it to read listening", got)
+	if got := goString(call(gtkFn.gtkLabelGetText, g.statusLbl)); !strings.Contains(got, "ready") {
+		t.Errorf("status label = %q, want it to read ready", got)
 	}
 
 	// prompts: cards build, resolve, and deliver
@@ -147,4 +149,151 @@ func TestGTKSmoke(t *testing.T) {
 	for i := 0; i < 4; i++ {
 		gMainIteration()
 	}
+}
+
+// TestGTKConfirmAnsweredByEntry pins the phase-D path: a CONFIRM card
+// is staged (a /X shell gate), the user types "y" into the entry and
+// presses Return, and the confirmation must resolve APPROVE — the typed
+// answer must never fall through to Submit and steer the task instead.
+func TestGTKConfirmAnsweredByEntry(t *testing.T) {
+	if os.Getenv("DISPLAY") == "" && os.Getenv("WAYLAND_DISPLAY") == "" {
+		t.Skip("no display")
+	}
+	g, err := NewGTKFrontend()
+	if err != nil {
+		t.Skipf("gtk stack unavailable: %v", err)
+	}
+	if !gtkInitCheck() {
+		t.Skip("gtk cannot open the display")
+	}
+	g.agent = fakeAgent{}
+	g.build()
+	gTimeoutAdd(50, g.cbPoll, 0)
+
+	p := &prompt{
+		confirm: true,
+		command: "touch /tmp/x",
+		risk:    "write",
+		boolCh:  make(chan bool, 1),
+	}
+	g.stage(p)
+	// the poller fires on the 50 ms tick: give it wall-clock time,
+	// then pump (the card is built on the GTK thread by the poller)
+	time.Sleep(200 * time.Millisecond)
+	for i := 0; i < 8; i++ {
+		gMainIteration()
+	}
+	g.mu.Lock()
+	shown := g.shown
+	g.mu.Unlock()
+	if shown != p {
+		t.Fatal("the staged confirm prompt never became the shown prompt — the poller never picked it up")
+	}
+	if got := goString(call(gtkFn.gtkEditableGetText, g.entry)); got != "" {
+		t.Fatalf("entry = %q, want empty", got)
+	}
+	// the card is on screen; type the answer the way a user does
+	withCStr("y", func(s uintptr) { call(gtkFn.gtkEditableSetText, g.entry, s) })
+	g.entryActivated()
+	select {
+	case v := <-p.boolCh:
+		if !v {
+			t.Fatal("the typed y DENIED the confirmation — the answer was misrouted")
+		}
+	default:
+		t.Fatal("the typed y never reached the confirm prompt")
+	}
+	call(gtkFn.gtkWindowDestroy, g.win)
+	for i := 0; i < 4; i++ {
+		gMainIteration()
+	}
+}
+
+// TestSelfInputRecordsWindowClick pins the takeover correlation's GTK
+// side: a REAL click delivered by XTEST through the X server onto the
+// conversation area must timestamp LastSelfInput. This is the unit form
+// of the daily-use phase-I pin — a click on wingtip's own window is
+// interaction, not a desktop grab ("clicking the window pauses the
+// agent. why?"). The first version of the correlation wired window-level
+// controllers in the default BUBBLE phase, where the text view claims
+// every click before the window ever sees it — the guard then paused on
+// its own window, exactly the report. Capture phase fixed it; this test
+// is why it can never come back.
+func TestSelfInputRecordsWindowClick(t *testing.T) {
+	if os.Getenv("DISPLAY") == "" {
+		t.Skip("no X display: the self-input test clicks through XTEST")
+	}
+	g, err := NewGTKFrontend()
+	if err != nil {
+		t.Skipf("gtk stack unavailable: %v", err)
+	}
+	if !gtkInitCheck() {
+		t.Skip("gtk cannot open the display")
+	}
+	conn, err := x11.Connect("")
+	if err != nil {
+		t.Skipf("no X server for XTEST: %v", err)
+	}
+	defer conn.Close()
+	actor, err := x11.NewActor(conn)
+	if err != nil {
+		t.Skipf("no XTEST extension: %v", err)
+	}
+
+	g.agent = fakeAgent{}
+	g.build()
+	gTimeoutAdd(50, g.cbPoll, 0)
+	// map the window exactly like Serve does — an unpresented window
+	// receives no events at all, and a click into nothing records
+	// nothing
+	call(gtkFn.gtkWindowPresent, g.win)
+	sw, sh := 0, 0
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		for i := 0; i < 4; i++ {
+			gMainIteration()
+		}
+		if w, h := actorScreen(conn); w > 0 {
+			sw, sh = w, h
+			// a couple of poller ticks for layout to settle
+			time.Sleep(150 * time.Millisecond)
+			for i := 0; i < 4; i++ {
+				gMainIteration()
+			}
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if sw == 0 {
+		t.Fatal("the X server never reported a screen size")
+	}
+
+	// click the conversation area: the window sits at the head of the
+	// root's stack at 0,0, 760x640 — its center in normalized 0..1000
+	if err := actor.Click(380*1000/sw, 300*1000/sh); err != nil {
+		t.Fatalf("XTEST click: %v", err)
+	}
+	// the click must round-trip through the X server into GTK
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		for i := 0; i < 4; i++ {
+			gMainIteration()
+		}
+		if _, ok := g.LastSelfInput(); ok {
+			call(gtkFn.gtkWindowDestroy, g.win)
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	call(gtkFn.gtkWindowDestroy, g.win)
+	t.Fatal("a real click on the window never reached LastSelfInput — the takeover guard would pause on wingtip's own window")
+}
+
+// actorScreen returns the X screen size (0,0 when unreachable).
+func actorScreen(conn *x11.Conn) (int, int) {
+	w, h := conn.Size()
+	if w <= 0 || h <= 0 {
+		return 0, 0
+	}
+	return w, h
 }

@@ -68,6 +68,18 @@ type Router struct {
 	t       *ttsDone    // completion signal for the active utterance
 	hidden  bool
 	ducked  bool // stage-1 barge-in: routine speech is suspended
+
+	// present is the compositor lane: every Overlay Show/Hide posts
+	// here and runs on one dedicated goroutine. The r12 daily-use stall
+	// was exactly this running on the AGENT's goroutine — a layer-shell
+	// re-map sits out its bounded configure wait for seconds (kwin
+	// --virtual services it at its leisure; a busy real compositor can
+	// too), and every speech line in a /D or /X dispatch stalled the
+	// agent for the whole wait. The tooltip is cosmetics: the agent
+	// must never block on it. Posts are serialized (order preserved)
+	// and dropped when the lane is backed up — a missed tooltip move
+	// is nothing next to a stalled agent.
+	present chan func()
 }
 
 type ttsDone chan struct{}
@@ -83,7 +95,9 @@ func NewRouter(ctx context.Context, tts TTS, overlay Overlay, cursor CursorSourc
 		Coalesce: 700 * time.Millisecond,
 		ctx:      ctx,
 		hidden:   true,
+		present:  make(chan func(), 64),
 	}
+	go r.presenter()
 	r.HoldFor = func(line string) time.Duration {
 		d := 1500*time.Millisecond + time.Duration(utf8.RuneCountInString(line))*40*time.Millisecond
 		if d > 2500*time.Millisecond {
@@ -92,6 +106,27 @@ func NewRouter(ctx context.Context, tts TTS, overlay Overlay, cursor CursorSourc
 		return d
 	}
 	return r
+}
+
+// presenter drains the compositor lane until the router's context ends.
+func (r *Router) presenter() {
+	for {
+		select {
+		case <-r.ctx.Done():
+			return
+		case f := <-r.present:
+			f()
+		}
+	}
+}
+
+// post hands one compositor operation to the lane; a full lane drops the
+// operation (cosmetics, never correctness).
+func (r *Router) post(f func()) {
+	select {
+	case r.present <- f:
+	default:
+	}
 }
 
 // Say routes one routine model speech line.
@@ -149,9 +184,25 @@ func (r *Router) stopSpeakingLocked() {
 		r.hold = nil
 	}
 	if !r.hidden {
-		_ = r.Overlay.Hide()
-		r.hidden = true
+		r.hideOverlayLocked()
 	}
+}
+
+// hideOverlayLocked posts the compositor Hide to the present lane and
+// records the intent. The compositor call must never run on the agent's
+// goroutine (see the present lane notes).
+func (r *Router) hideOverlayLocked() {
+	r.hidden = true
+	if r.Overlay == nil {
+		return
+	}
+	ov := r.Overlay
+	logger := r.Logger
+	r.post(func() {
+		if err := ov.Hide(); err != nil && logger != nil {
+			logger("tooltip hide failed: %v", err)
+		}
+	})
 }
 
 // stopSpeechOnlyLocked cancels the active utterance without touching the
@@ -213,6 +264,8 @@ func (r *Router) routeLocked(line string, urgent bool) {
 }
 
 // showLocked renders the tooltip near the cursor with edge-flipping.
+// The compositor call goes to the present lane — it must never run on
+// the agent's goroutine.
 func (r *Router) showLocked(line string) {
 	r.line = line
 	if r.Cursor == nil || r.Overlay == nil {
@@ -222,9 +275,14 @@ func (r *Router) showLocked(line string) {
 	// approximate the panel size for edge flipping
 	_, pw, ph := render.DrawTooltip(line, render.DefaultStyle())
 	x, y := render.EdgeFlip(cx, cy, pw, ph, sw, sh, r.DX, r.DY)
-	if err := r.Overlay.Show(line, x, y); err == nil {
-		r.hidden = false
-	}
+	r.hidden = false // the intent; the lane owns the actual surface
+	ov, lineCopy := r.Overlay, line
+	logger := r.Logger
+	r.post(func() {
+		if err := ov.Show(lineCopy, x, y); err != nil && logger != nil {
+			logger("tooltip show failed: %v", err)
+		}
+	})
 }
 
 // speakLocked starts an utterance; the tooltip hides when the audio ends.
@@ -263,8 +321,7 @@ func (r *Router) finishUtterance(token *ttsDone) {
 		return // a newer utterance, a stop or a duck owns the state now
 	}
 	if !r.hidden {
-		_ = r.Overlay.Hide()
-		r.hidden = true
+		r.hideOverlayLocked()
 	}
 	r.busy = false
 	r.speakCancel = nil
@@ -317,8 +374,7 @@ func (r *Router) armHoldLocked(line string) {
 		if r.busy || r.line != line || r.hidden {
 			return
 		}
-		_ = r.Overlay.Hide()
-		r.hidden = true
+		r.hideOverlayLocked()
 	})
 }
 

@@ -88,6 +88,30 @@ func (f *fakeOverlay) shownTexts() []string {
 	return append([]string(nil), f.shown...)
 }
 
+// waitShown polls until the present lane drained and the fake overlay
+// recorded the line (or the deadline hits). The compositor lane made
+// Show/Hide asynchronous BY DESIGN — the agent must never block on a
+// tooltip — so tests that assert the overlay state wait for the lane.
+func waitShown(t *testing.T, ov *fakeOverlay, want string) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && ov.last() != want {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if ov.last() != want {
+		t.Fatalf("tooltip %q, want %q", ov.last(), want)
+	}
+}
+
+func waitShownCount(t *testing.T, ov *fakeOverlay, want int) []string {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && len(ov.shownTexts()) < want {
+		time.Sleep(10 * time.Millisecond)
+	}
+	return ov.shownTexts()
+}
+
 func newTestRouter(tts TTS) (*Router, *fakeOverlay) {
 	ov := &fakeOverlay{}
 	r := NewRouter(context.Background(), tts, ov, func() (int, int, int, int) {
@@ -102,9 +126,7 @@ func TestFreeTTS_ShowsAndSpeaks_ThenHides(t *testing.T) {
 	r, ov := newTestRouter(tts)
 
 	r.Say("opening chrome")
-	if ov.last() != "opening chrome" {
-		t.Fatalf("tooltip %q", ov.last())
-	}
+	waitShown(t, ov, "opening chrome")
 	if !r.Busy() {
 		t.Fatal("TTS should be busy while speaking")
 	}
@@ -127,9 +149,7 @@ func TestBusyTTS_ShowsSilently_DoesNotCutSentence(t *testing.T) {
 	r.Say("first line") // spoken, busy for 300ms
 	time.Sleep(50 * time.Millisecond)
 	r.Say("second line") // TTS busy → silent update
-	if ov.last() != "second line" {
-		t.Fatalf("silent line must be shown immediately: %q", ov.last())
-	}
+	waitShown(t, ov, "second line")
 	if len(tts.spoken()) != 1 {
 		t.Fatalf("second line must NOT start a new utterance while busy: %v", tts.spoken())
 	}
@@ -181,9 +201,7 @@ func TestUrgentBypassesCoalescing(t *testing.T) {
 	r.Say("spoken line")
 	time.Sleep(30 * time.Millisecond)
 	r.SayUrgent("[thinking]")
-	if ov.last() != "[thinking]" {
-		t.Fatalf("urgent must render immediately: %q", ov.last())
-	}
+	waitShown(t, ov, "[thinking]")
 	// urgent must not have queued a second utterance while busy
 	if len(tts.spoken()) != 1 {
 		t.Fatalf("spoken %v", tts.spoken())
@@ -197,9 +215,7 @@ func TestInterruptAndSayCutsTTS(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	start := time.Now()
 	r.InterruptAndSay("Done. everything finished")
-	if ov.last() != "Done. everything finished" {
-		t.Fatalf("tooltip %q", ov.last())
-	}
+	waitShown(t, ov, "Done. everything finished")
 	// the long utterance must be canceled quickly
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) && tts.cancelCount() == 0 {
@@ -248,6 +264,10 @@ func TestEdgeFlipApplied(t *testing.T) {
 		return 1900, 1050, 1920, 1080
 	})
 	r.Say("tooltip near corner")
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && len(ov.rects) == 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
 	if len(ov.rects) == 0 {
 		t.Fatal("no tooltip shown")
 	}
@@ -271,9 +291,7 @@ func contains(list []string, s string) bool {
 func TestTooltipOnly_HidesAfterReadableHold(t *testing.T) {
 	r, ov := newTestRouter(nil)
 	r.Say("opening firefox and searching")
-	if ov.last() != "opening firefox and searching" {
-		t.Fatalf("tooltip %q", ov.last())
-	}
+	waitShown(t, ov, "opening firefox and searching")
 	if r.Busy() {
 		t.Fatal("no TTS engine means the router is never busy")
 	}
@@ -333,9 +351,7 @@ func TestUrgentBypassesPendingRoutineLine(t *testing.T) {
 	r.Say("routine one")
 	r.Say("routine two") // inside the guard window: coalesced
 	r.SayUrgent("[thinking]")
-	if ov.last() != "[thinking]" {
-		t.Fatalf("urgent line must be shown immediately, got %q", ov.last())
-	}
+	waitShown(t, ov, "[thinking]")
 }
 
 // Duck suspends routine speech for stage 1 of barge-in and cuts the
@@ -410,9 +426,7 @@ func TestStaleUtteranceFinishKeepsSuccessorState(t *testing.T) {
 	r.Say("first")
 	time.Sleep(50 * time.Millisecond) // let it become the active utterance
 	r.InterruptAndSay("second")
-	if ov.last() != "second" {
-		t.Fatalf("tooltip %q", ov.last())
-	}
+	waitShown(t, ov, "second")
 
 	// the FIRST utterance's Speak returns now, mid-second-speech
 	tts.release(0)

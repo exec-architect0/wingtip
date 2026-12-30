@@ -30,6 +30,13 @@ const (
 	// text only: the previous /X turn put its output in the transcript,
 	// so the same frame is not sent again.
 	TextOnlyMarker = "[no screenshot: the previous turn returned text only]"
+
+	// NoScreenshotMarker is the default turn under the explicit-vision
+	// policy: screenshots are sent ONLY after /V (ask to look) or a UI
+	// action verb. Every other turn carries this marker, which tells the
+	// model exactly how to get eyes back — small local models otherwise
+	// hallucinate a screen they were never shown.
+	NoScreenshotMarker = "[no screenshot this turn: run /V to look at the screen, or use a UI action verb]"
 )
 
 // Thumbnail computes a 160x100 grayscale box-average of an RGBA frame.
