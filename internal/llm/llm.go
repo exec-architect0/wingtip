@@ -117,9 +117,15 @@ type Client struct {
 
 	// StallTimeout aborts a stream that received no bytes for this long
 	// (a hung llama-server, a silently dropped cloud connection). 0
-	// defaults to 2 minutes. A stalled stream once hung the agent
+	// defaults to 5 minutes. A stalled stream once hung the agent
 	// forever: no overall request timeout can cover streaming (long
 	// generations run for minutes by design), so only inactivity can.
+	// The budget is deliberately generous: on a local VLM the time to
+	// the FIRST token includes the whole image prefill, which can
+	// legitimately run minutes on CPU hardware — a watchdog tighter
+	// than that killed healthy requests on real laptops and read as
+	// "thinking forever" (the retry loop re-paid the prefill each
+	// time, 3x over).
 	StallTimeout time.Duration
 
 	HTTP *http.Client
@@ -412,7 +418,7 @@ func (c *Client) doStream(ctx context.Context, wr wireRequest) (string, Usage, e
 	// machine
 	stall := c.StallTimeout
 	if stall <= 0 {
-		stall = 2 * time.Minute
+		stall = 5 * time.Minute
 	}
 	sbody := newStallReader(resp.Body, stall)
 	defer sbody.Close()

@@ -654,6 +654,63 @@ func TestMessageWhilePausedResumes(t *testing.T) {
 	waitEvent(t, h.events, "task.done")
 }
 
+// The words that steer a paused task are the USER's words and must
+// reach every front end. Before bus.UserSteered existed they fell into
+// the task transcript with no signal at all — the field report read
+// "the cli keeps on showing what i say using mic, but neither bot
+// response nor anything really shows up in the ui".
+func TestSteeringWordsAreVisible(t *testing.T) {
+	h := newHarness(t, "/D\n")
+	h.model.blocking = true
+	stop := runAgent(t, h)
+	defer stop()
+	h.agent.Submit("a task")
+	time.Sleep(300 * time.Millisecond)
+	h.agent.Pause()
+	waitEvent(t, h.events, "task.paused")
+	h.agent.Interrupt("also check the settings")
+	ev := waitEvent(t, h.events, "user.steered")
+	v, ok := ev.(bus.UserSteered)
+	if !ok || v.Text != "also check the settings" {
+		t.Fatalf("steering event = %#v, want the user's words", ev)
+	}
+	waitEvent(t, h.events, "task.resumed")
+	waitEvent(t, h.events, "task.done")
+}
+
+// Steering a RUNNING task must be visible too — an interrupt mid-turn
+// is the barge-in path (a spoken correction while the agent works).
+func TestBargeInWordsAreVisible(t *testing.T) {
+	h := newHarness(t, "/D\n")
+	h.model.blocking = true
+	stop := runAgent(t, h)
+	defer stop()
+	h.agent.Submit("a task")
+	waitEvent(t, h.events, "task.started")
+	h.agent.Interrupt("actually click the other one")
+	ev := waitEvent(t, h.events, "user.steered")
+	v, ok := ev.(bus.UserSteered)
+	if !ok || v.Text != "actually click the other one" {
+		t.Fatalf("steering event = %#v, want the user's words", ev)
+	}
+	waitRequestWith(t, h, "actually click the other one")
+	waitEvent(t, h.events, "task.done")
+}
+
+// Stopping a task must publish a verdict: the Stop button once ended
+// the task with the chat showing nothing at all — no ✓, no status
+// change, indistinguishable from a dead app.
+func TestStopPublishesVerdict(t *testing.T) {
+	h := newHarness(t, "/W 3\n/D\n")
+	h.model.blocking = true
+	stop := runAgent(t, h)
+	defer stop()
+	h.agent.Submit("a task")
+	time.Sleep(300 * time.Millisecond)
+	h.agent.StopTask()
+	waitEvent(t, h.events, "task.stopped")
+}
+
 // waitRequestWith returns the text of the first model request that
 // contains every subs.
 func waitRequestWith(t *testing.T, h *harness, subs ...string) string {

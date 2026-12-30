@@ -302,6 +302,101 @@ jobs:
       - name: GUI run (real window, typed question, answer in the chat)
         run: dbus-run-session -- env PORTAL_BIN=/tmp/xdp-plain/usr/libexec/xdg-desktop-portal scripts/run-gui-e2e.sh
 
+  e2e-daily-use:
+    name: DAILY-USE (person at a laptop: GUI + mic, typed + spoken + buttons + slow model)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with: { go-version: '1.27' }
+      # THE persona suite: the REAL binary's REAL GTK window driven the
+      # way a person drives their laptop — typed questions, SPOKEN
+      # questions timed from audio end to words in the chat (the
+      # "insane latency" report, pinned as a number), spoken tasks,
+      # command cards, choice cards, Pause by BUTTON, words spoken while
+      # PAUSED (they once vanished into the task transcript with no
+      # signal — "the cli keeps showing mic> but nothing shows up in
+      # the ui"), Stop by button with a verdict, a healthy-but-SLOW
+      # model waited out with a visible thinking… counter, and the
+      # window moved and kept working. Pinned per launch: the startup
+      # log must NAME the live STT engine (a silently slow machine
+      # looks identical to a healthy one).
+      - name: install the real Plasma + GTK stack
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y kwin-wayland pipewire wireplumber dbus libpipewire-0.3-dev pkg-config \
+            libgtk-4-1 xvfb dbus-x11 x11-utils imagemagick
+      - name: pin the Debian stable portal, disable bus activation
+        run: |
+          sudo rm -f /usr/share/dbus-1/services/org.freedesktop.portal.*.service \
+                     /usr/share/dbus-1/services/org.freedesktop.impl.portal.*.service
+          POOL=https://deb.debian.org/debian/pool/main/x/xdg-desktop-portal
+          ok=""
+          for f in xdg-desktop-portal_1.20.3+ds-1_amd64.deb xdg-desktop-portal_1.20.2-1_amd64.deb; do
+            if curl -sfL -o /tmp/xdp.deb "$POOL/$f"; then echo "pinned $f"; ok=1; break; fi
+          done
+          if [ -z "$ok" ]; then
+            echo "could not pin a Debian portal build"; exit 1
+          fi
+          mkdir -p /tmp/xdp-plain && dpkg -x /tmp/xdp.deb /tmp/xdp-plain
+          ldd /tmp/xdp-plain/usr/libexec/xdg-desktop-portal | grep 'not found' && exit 1 || true
+      - uses: actions/cache@v4
+        with:
+          path: /tmp/voicemodels
+          key: voicemodels-v2
+      - name: fetch the voice engines and models (idempotent)
+        run: scripts/fetch-voice-models.sh /tmp/voicemodels
+      - name: the daily-use run
+        run: dbus-run-session -- env PORTAL_BIN=/tmp/xdp-plain/usr/libexec/xdg-desktop-portal scripts/run-daily-use-e2e.sh
+
+  e2e-real-model:
+    name: REAL llama-server (real streaming + grammar against the full agent)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with: { go-version: '1.27' }
+      # THE hunt for the "it just shows thinking at the top infinitely"
+      # class: a REAL llama.cpp llama-server behind the full agent loop
+      # (real SSE chunking, real GBNF enforcement) with a chat window
+      # and a microphone. The first run of this harness already paid
+      # for itself: a server without a vision adapter refuses
+      # wingtip's screenshots with HTTP 500, and the suite PROVED the
+      # failure path is fast, visible and named — the server's real
+      # message in the chat, three retries, a red verdict, back to
+      # listening — instead of the silent wedge it used to be.
+      # WINGTIP_REAL_GGUF + WINGTIP_REAL_MMPROJ swap in a real vision
+      # model for the positive path when one is reachable.
+      - name: install the real Plasma + GTK stack
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y kwin-wayland pipewire wireplumber dbus libpipewire-0.3-dev pkg-config \
+            libgtk-4-1 xvfb dbus-x11 x11-utils imagemagick
+      - name: pin the Debian stable portal, disable bus activation
+        run: |
+          sudo rm -f /usr/share/dbus-1/services/org.freedesktop.portal.*.service \
+                     /usr/share/dbus-1/services/org.freedesktop.impl.portal.*.service
+          POOL=https://deb.debian.org/debian/pool/main/x/xdg-desktop-portal
+          ok=""
+          for f in xdg-desktop-portal_1.20.3+ds-1_amd64.deb xdg-desktop-portal_1.20.2-1_amd64.deb; do
+            if curl -sfL -o /tmp/xdp.deb "$POOL/$f"; then echo "pinned $f"; ok=1; break; fi
+          done
+          if [ -z "$ok" ]; then
+            echo "could not pin a Debian portal build"; exit 1
+          fi
+          mkdir -p /tmp/xdp-plain && dpkg -x /tmp/xdp.deb /tmp/xdp-plain
+          ldd /tmp/xdp-plain/usr/libexec/xdg-desktop-portal | grep 'not found' && exit 1 || true
+      - uses: actions/cache@v4
+        with:
+          path: /tmp/voicemodels
+          key: voicemodels-v2
+      - name: fetch the voice engines and models (idempotent)
+        run: scripts/fetch-voice-models.sh /tmp/voicemodels
+      - name: the real-model run
+        run: dbus-run-session -- env PORTAL_BIN=/tmp/xdp-plain/usr/libexec/xdg-desktop-portal scripts/run-realmodel-e2e.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
+
   e2e-kwin-contract:
     name: kwin 6.3.6 screencast contract (both negotiation branches)
     runs-on: ubuntu-latest

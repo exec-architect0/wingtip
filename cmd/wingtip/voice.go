@@ -8,7 +8,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -93,11 +92,75 @@ func voiceInit() error {
 		fmt.Println("sherpa parakeet: already downloaded")
 	}
 
-	// 4. sherpa-onnx CLI (expected by the STT engine)
-	if _, err := exec.LookPath("sherpa-onnx-offline"); err != nil {
-		fmt.Println("\nsherpa-onnx CLI missing. Install it:")
-		fmt.Println("  download a prebuilt linux binary from https://github.com/k2-fsa/sherpa-onnx/releases")
-		fmt.Println("  (or build: git clone --depth 1 https://github.com/k2-fsa/sherpa-onnx; cd sherpa-onnx; ./setup-installer.sh)")
+	// 4. the sherpa-onnx 1.13 shared library + CLI. The library is what
+	// makes STT fast: wingtip dlopens it and keeps the recognizer in
+	// process, so a spoken line decodes in ~1 s instead of cold-spawning
+	// the CLI (which reloads the whole 600M-parameter model from disk
+	// EVERY utterance, ~3-10 s). Machines that only ran the old steps
+	// 1-3 got the CLI fallback silently — the "insane latency between
+	// saying something and it showing up" report.
+	libDst := filepath.Join(vdir, "sherpa-lib", "libsherpa-onnx-c-api.so")
+	if _, err := os.Stat(libDst); err != nil {
+		fmt.Println("sherpa-onnx: downloading the shared library (v1.13.8)")
+		pkg := "https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.13.8/sherpa-onnx-v1.13.8-linux-x64-shared-no-tts-lib.tar.bz2"
+		dst := filepath.Join(vdir, "sherpa.tar.bz2")
+		if err := downloadTo(pkg, dst); err != nil {
+			return fmt.Errorf("sherpa-onnx download: %w", err)
+		}
+		extract := filepath.Join(vdir, "sherpa-unpack")
+		if err := os.RemoveAll(extract); err != nil {
+			return err
+		}
+		if err := extractArchive(dst, extract, true); err != nil {
+			return err
+		}
+		_ = os.Remove(dst)
+		// extractArchive hoists the wrapper dir, so lib/ sits directly
+		// under extract; the .so pair lands in sherpa-lib/ (the
+		// library's RPATH is $ORIGIN, so they must live together)
+		if err := os.MkdirAll(filepath.Dir(libDst), 0o755); err != nil {
+			return err
+		}
+		for _, so := range []string{"libsherpa-onnx-c-api.so", "libonnxruntime.so"} {
+			if err := copyFile(filepath.Join(extract, "lib", so), filepath.Join(vdir, "sherpa-lib", so)); err != nil {
+				return fmt.Errorf("sherpa-onnx lib %s: %w", so, err)
+			}
+		}
+		_ = os.RemoveAll(extract)
+		fmt.Printf("sherpa-onnx: %s\n", libDst)
+	} else {
+		fmt.Println("sherpa-onnx library: already installed")
+	}
+
+	// 5. sherpa-onnx CLI (the fallback when the library cannot load).
+	// Bundled beside the models: a PATH-only fallback is no fallback.
+	cliDst := filepath.Join(vdir, "sherpa-cli-bin", "sherpa-onnx-offline")
+	if _, err := os.Stat(cliDst); err != nil {
+		fmt.Println("sherpa-onnx: downloading the CLI (v1.13.8)")
+		pkg := "https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.13.8/sherpa-onnx-v1.13.8-linux-x64-static-no-tts.tar.bz2"
+		dst := filepath.Join(vdir, "sherpa-cli.tar.bz2")
+		if err := downloadTo(pkg, dst); err != nil {
+			return fmt.Errorf("sherpa-onnx CLI download: %w", err)
+		}
+		extract := filepath.Join(vdir, "sherpa-cli-unpack")
+		if err := os.RemoveAll(extract); err != nil {
+			return err
+		}
+		if err := extractArchive(dst, extract, true); err != nil {
+			return err
+		}
+		_ = os.Remove(dst)
+		if err := os.MkdirAll(filepath.Dir(cliDst), 0o755); err != nil {
+			return err
+		}
+		if err := copyFile(filepath.Join(extract, "bin", "sherpa-onnx-offline"), cliDst); err != nil {
+			return fmt.Errorf("sherpa-onnx CLI: %w", err)
+		}
+		_ = os.Chmod(cliDst, 0o755)
+		_ = os.RemoveAll(extract)
+		fmt.Printf("sherpa-onnx CLI: %s\n", cliDst)
+	} else {
+		fmt.Println("sherpa-onnx CLI: already installed")
 	}
 
 	fmt.Println("\nEnable voice in the config:")
@@ -113,6 +176,32 @@ func voiceModelsDir() (string, error) {
 		return "", err
 	}
 	return filepath.Join(base, "wingtip", "voice"), nil
+}
+
+// copyFile copies one regular file (used by the sherpa-onnx step to
+// place the .so pair and the CLI where the engines expect them).
+func copyFile(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	info, err := in.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file", src)
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	out, err := os.Create(dst)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		return err
+	}
+	return out.Close()
 }
 
 // dlClient bounds voice-model downloads: a stalled connection used to

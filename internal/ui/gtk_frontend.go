@@ -85,6 +85,7 @@ type agentAPI interface {
 	Pause()
 	Resume()
 	StopTask()
+	Active() bool
 }
 
 // NewGTKFrontend checks that the GTK4 stack is loadable on this
@@ -143,9 +144,16 @@ func (g *GTKFrontend) registerCallbacks() {
 		}
 		if g.paused.Load() {
 			g.agent.Resume()
-		} else {
-			g.agent.Pause()
+			return
 		}
+		// pausing with no task running is a no-op: the signal would be
+		// dropped by the agent and the button would never flip — which
+		// reads as a dead button. Say so instead.
+		if !g.agent.Active() {
+			g.NoticeLine("nothing to pause — no task is running")
+			return
+		}
+		g.agent.Pause()
 	})
 	g.cbStop = purego.NewCallback(func(widget, data uintptr) { g.agent.StopTask() })
 	g.cbSend = purego.NewCallback(func(widget, data uintptr) {
@@ -258,6 +266,12 @@ func (g *GTKFrontend) build() {
 	g.toggle = g.addControl(g.header, "Pause", g.cbToggle, "header-button")
 	g.lastToggle = "Pause"
 	stop := g.addControl(g.header, "Stop", g.cbStop, "header-button")
+	// fixed 100x36 header buttons: same size whether the label reads
+	// Pause or Resume, and a click target big enough to actually hit
+	// (the daily-use suite drives these buttons through real XTEST
+	// clicks — naturally-sized buttons put them a few pixels off)
+	call(gtkFn.gtkWidgetSetSizeRequest, g.toggle, 100, 36)
+	call(gtkFn.gtkWidgetSetSizeRequest, stop, 100, 36)
 	withCStr("destructive-action", func(s uintptr) {
 		call(gtkFn.gtkWidgetAddCssClass, stop, s)
 	})
@@ -305,6 +319,10 @@ func (g *GTKFrontend) build() {
 
 	call(gtkFn.gtkWindowSetChild, g.win, g.box)
 	signalConnect(g.win, "destroy", g.cbDestroy, 0)
+	// the header starts LIVE: an empty status area at boot read as a
+	// window that might be dead. "listening" is the truth the moment
+	// the window exists — voice is warmed separately in the background.
+	g.SetStatus("listening")
 }
 
 // applyCSS installs the stylesheet when the CSS symbols exist

@@ -81,6 +81,12 @@ func binDir() string {
 	return filepath.Join(base, "wingtip", "llamacpp")
 }
 
+// ModelsDir is where model files are cached (downloaded or generated).
+// The real-model e2e harness puts the tiny random GGUF there.
+func ModelsDir() string {
+	return filepath.Join(binDir(), "models")
+}
+
 // ServerBin returns the cached llama-server path ("" when absent).
 func ServerBin() string {
 	p := filepath.Join(binDir(), "llama-server")

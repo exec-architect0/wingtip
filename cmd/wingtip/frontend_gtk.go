@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"time"
 
 	"github.com/exec-architect0/wingtip/internal/agent"
 	"github.com/exec-architect0/wingtip/internal/bus"
@@ -60,19 +61,54 @@ func (f *gtkFE) Serve(ctx context.Context, ag *agent.Agent) error {
 // replies (they once reached only a transient tooltip, which read as
 // the agent answering with silence), and every silent path (retries,
 // protocol errors, the thinking turn itself) now shows something.
+//
+// The thinking ticker exists because "thinking…" with no elapsed time
+// is indistinguishable from a dead app: a slow local VLM can spend
+// minutes on image prefill, and the user must be able to TELL a live
+// long turn ("thinking… 40s") from a hang ("thinking… 300s") — the
+// field report was "it just shows thinking at the top infinitely".
 func feedGUI(events <-chan bus.Event, g *ui.GTKFrontend) {
+	var turnTicker *time.Ticker
+	var turnStart time.Time
+	stopTicker := func() {
+		if turnTicker != nil {
+			turnTicker.Stop()
+			turnTicker = nil
+		}
+	}
+	defer stopTicker()
 	for e := range events {
+		// any of these events means the turn produced something —
+		// "thinking" is over the moment the agent has news
+		switch e.(type) {
+		case bus.Said, bus.Notice, bus.StepDone, bus.TaskDone,
+			bus.TaskFailed, bus.Stopped, bus.Paused, bus.Resumed:
+			stopTicker()
+		}
 		switch v := e.(type) {
 		case bus.TaskStarted:
 			g.UserSaid(v.Objective)
 			g.SetStatus("on it — looking at your screen…")
 		case bus.TurnStarted:
+			stopTicker() // a previous turn's ticker, if any
+			turnStart = time.Now()
 			g.SetStatus("thinking…")
+			turnTicker = time.NewTicker(10 * time.Second)
+			go func(t *time.Ticker) {
+				for range t.C {
+					g.SetStatus(fmt.Sprintf("thinking… %ds", int(time.Since(turnStart).Seconds())))
+				}
+			}(turnTicker)
 		case bus.Said:
 			g.Say(v.Text)
 			g.SetStatus("listening")
 		case bus.Notice:
 			g.NoticeLine(v.Text)
+		case bus.UserSteered:
+			// words that steer a running (or paused) task are the
+			// user's words and belong in the conversation — they once
+			// vanished into the task transcript with no signal at all
+			g.UserSaid(v.Text)
 		case bus.StepDone:
 			g.Action(v.Action, v.Executed)
 			g.SetStatus(v.Action)
@@ -83,6 +119,9 @@ func feedGUI(events <-chan bus.Event, g *ui.GTKFrontend) {
 			g.SetStatus("listening")
 		case bus.TaskFailed:
 			g.Outcome(false, "failed: "+v.Reason)
+			g.SetStatus("listening")
+		case bus.Stopped:
+			g.Outcome(true, "stopped")
 			g.SetStatus("listening")
 		case bus.Paused:
 			g.NoticeLine("paused — you have control")

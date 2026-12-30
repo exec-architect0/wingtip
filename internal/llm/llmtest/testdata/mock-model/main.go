@@ -52,6 +52,43 @@ func scripts(scenario string) []llmtest.Script {
 		return []llmtest.Script{
 			{Text: "\"yes — I can see your screen and the colored test pattern\"\n"},
 		}
+	case "confirm":
+		// a task that must show the command confirmation card (/X with
+		// a write command asks first): the harness answers via the GUI
+		// and the marker file proves the command really ran
+		return []llmtest.Script{
+			{Text: "\"creating the marker file now\" /X \"touch /tmp/wingtip-e2e-marker\"\n"},
+			{Text: "\"the marker file is created\" /D\n"},
+		}
+	case "ask":
+		// a task where the model asks the user a multiple-choice
+		// question (/Q): the cards appear in the GUI, the harness
+		// answers through them, and the task finishes
+		return []llmtest.Script{
+			{Text: "\"which color should i click?\" /Q \"red\" \"blue\"\n"},
+			{Text: "\"clicking the chosen square\" /C 250 250\n"},
+			{Text: "\"done with the chosen color\" /D\n"},
+		}
+	case "long":
+		// a many-step task that is still running when the harness
+		// pauses and then stops it — the Pause/Resume/Stop flows need a
+		// task that does not finish on its own first. /P is a plain
+		// interruptible sleep, so four steps run ~20 s.
+		return []llmtest.Script{
+			{Text: "\"long run: sleeping, step one\" /P 5\n"},
+			{Text: "\"long run: sleeping, step two\" /P 5\n"},
+			{Text: "\"long run: sleeping, step three\" /P 5\n"},
+			{Text: "\"long run: sleeping, step four\" /P 5\n"},
+			{Text: "\"long run complete\" /D\n"},
+		}
+	case "slow":
+		// a HEALTHY-but-slow model: the whole reply (headers included)
+		// is held 12 s — a local VLM's image prefill. The client must
+		// wait it out, not abort: the status shows thinking… with a
+		// climbing elapsed counter and the reply lands whole.
+		return []llmtest.Script{
+			{Text: "\"slow server: finally answering after the long prefill\"\n", Delay: 12 * time.Second},
+		}
 	default: // fullstack
 		return []llmtest.Script{
 			{Text: "\"full stack: clicking\" /C 250 250\n"},
